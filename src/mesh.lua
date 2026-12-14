@@ -176,6 +176,97 @@ function M.addCylinder(mesh, radius, height, segments)
   return added
 end
 
+-- low-poly UV sphere: quads around, triangle fans at the poles
+function M.addSphere(mesh, radius, segments, rings)
+  segments, rings = segments or 8, rings or 6
+  local base = #mesh.verts
+  local function vid(r, i) return base + 2 + (r - 1) * segments + (i % segments) end
+  mesh.verts[#mesh.verts+1] = { 0, 0, 0 }                 -- bottom pole: base+1
+  mesh.verts[#mesh.verts+1] = { 0, radius * 2, 0 }        -- top pole:    base+2
+  for r = 1, rings - 1 do
+    local phi = math.pi * r / rings
+    local y = radius - math.cos(phi) * radius
+    local rr = math.sin(phi) * radius
+    for i = 0, segments - 1 do
+      local a = (i + 0.5) / segments * math.pi * 2
+      mesh.verts[#mesh.verts+1] = { math.sin(a) * rr, y, math.cos(a) * rr }
+    end
+  end
+  local added = {}
+  local function face(t) mesh.faces[#mesh.faces+1] = { v = t }; added[#added+1] = #mesh.faces end
+  for i = 0, segments - 1 do
+    face({ base + 1, vid(1, i + 1), vid(1, i) })
+    face({ base + 2, vid(rings - 1, i), vid(rings - 1, i + 1) })
+  end
+  for r = 1, rings - 2 do
+    for i = 0, segments - 1 do
+      face({ vid(r, i), vid(r, i + 1), vid(r + 1, i + 1), vid(r + 1, i) })
+    end
+  end
+  return added
+end
+
+function M.addCone(mesh, radius, height, segments)
+  segments = segments or 8
+  local base = #mesh.verts
+  for i = 0, segments - 1 do
+    local a = (i + 0.5) / segments * math.pi * 2
+    mesh.verts[#mesh.verts+1] = { math.sin(a) * radius, 0, math.cos(a) * radius }
+  end
+  mesh.verts[#mesh.verts+1] = { 0, height, 0 }
+  local tip = base + segments + 1
+  local added, bottom = {}, {}
+  for i = 0, segments - 1 do
+    local j = (i + 1) % segments
+    mesh.faces[#mesh.faces+1] = { v = { base + i + 1, base + j + 1, tip } }
+    added[#added+1] = #mesh.faces
+    table.insert(bottom, 1, base + i + 1)
+  end
+  mesh.faces[#mesh.faces+1] = { v = bottom }
+  added[#added+1] = #mesh.faces
+  return added
+end
+
+function M.addTorus(mesh, radius, tube, segments, sides)
+  segments, sides = segments or 8, sides or 4
+  local base = #mesh.verts
+  for i = 0, segments - 1 do
+    local a = (i + 0.5) / segments * math.pi * 2
+    for j = 0, sides - 1 do
+      local b = (j + 0.5) / sides * math.pi * 2
+      local r = radius + math.cos(b) * tube
+      mesh.verts[#mesh.verts+1] = { math.sin(a) * r, tube + math.sin(b) * tube, math.cos(a) * r }
+    end
+  end
+  local function vid(i, j) return base + (i % segments) * sides + (j % sides) + 1 end
+  local added = {}
+  for i = 0, segments - 1 do
+    for j = 0, sides - 1 do
+      mesh.faces[#mesh.faces+1] = { v = { vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1) } }
+      added[#added+1] = #mesh.faces
+    end
+  end
+  return added
+end
+
+function M.addPyramid(mesh, size, height)
+  local h = size / 2
+  local base = #mesh.verts
+  for _, p in ipairs({ { -h, 0, -h }, { h, 0, -h }, { h, 0, h }, { -h, 0, h }, { 0, height, 0 } }) do
+    mesh.verts[#mesh.verts+1] = p
+  end
+  local added = {}
+  for _, t in ipairs({ { 4, 3, 5 }, { 3, 2, 5 }, { 2, 1, 5 }, { 1, 4, 5 }, { 1, 2, 3, 4 } }) do
+    local f = { v = {} }
+    for k, i in ipairs(t) do f.v[k] = base + i end
+    mesh.faces[#mesh.faces+1] = f
+    added[#added+1] = #mesh.faces
+  end
+  return added
+end
+
+M.SHAPES = { "cube", "plane", "cylinder", "sphere", "cone", "pyramid", "torus" }
+
 -- adds a primitive to object `oi`, moved by `offset` ({x,y,z}); returns the new face indices
 function M.addPrimitive(mesh, kind, size, oi, offset)
   size = size or 16
@@ -184,6 +275,10 @@ function M.addPrimitive(mesh, kind, size, oi, offset)
   if kind == "cube" then added = M.addCube(mesh, size, size, size)
   elseif kind == "plane" then added = M.addPlane(mesh, size, size)
   elseif kind == "cylinder" then added = M.addCylinder(mesh, size / 2, size, 8)
+  elseif kind == "sphere" then added = M.addSphere(mesh, size / 2, 8, 6)
+  elseif kind == "cone" then added = M.addCone(mesh, size / 2, size, 8)
+  elseif kind == "pyramid" then added = M.addPyramid(mesh, size, size)
+  elseif kind == "torus" then added = M.addTorus(mesh, size / 2 - size / 8, size / 6, 8, 4)
   end
   for _, fi in ipairs(added) do mesh.faces[fi].o = oi or 1 end
   if offset then
@@ -299,6 +394,27 @@ function M.delete(mesh, sel)
   end
   mesh.faces = keep
   M.cleanup(mesh)
+end
+
+-- splits the given faces (set of face indices) into triangles (fan);
+-- UVs are kept, so the texture does not move
+function M.triangulate(mesh, faceSet)
+  local out = {}
+  local add = {}
+  for fi in pairs(faceSet) do
+    local f = mesh.faces[fi]
+    if f and #f.v > 3 then
+      local v, uv = f.v, f.uv
+      for k = 2, #v - 1 do
+        local nf = { v = { v[1], v[k], v[k + 1] }, o = f.o }
+        if uv then nf.uv = { { uv[1][1], uv[1][2] }, { uv[k][1], uv[k][2] }, { uv[k+1][1], uv[k+1][2] } } end
+        for key, val in pairs(f) do if nf[key] == nil and key ~= "v" and key ~= "uv" then nf[key] = val end end
+        if k == 2 then mesh.faces[fi] = nf; out[fi] = true else add[#add+1] = nf end
+      end
+    end
+  end
+  for _, nf in ipairs(add) do mesh.faces[#mesh.faces+1] = nf; out[#mesh.faces] = true end
+  return out
 end
 
 function M.flip(mesh, sel)
@@ -912,27 +1028,37 @@ end
 -- Loop cut: split the ring of quads that crosses edge `start` in the middle.
 -- UVs are split too, so painted pixels stay exactly where they were.
 -- Returns the new loop's edge keys (or nil).
-function M.loopCut(mesh, start, faceFilter)
+function M.loopCut(mesh, start, faceFilter, cuts)
+  cuts = math.max(1, math.floor(cuts or 1))
   local ringEdges, ringFaces = M.edgeRing(mesh, start, faceFilter)
   if not next(ringFaces) then return nil end
-  local mid = {}
-  local function midpoint(key)
-    if not mid[key] then
-      local a, b = M.edgeVerts(key)
-      local p, q = mesh.verts[a], mesh.verts[b]
-      mesh.verts[#mesh.verts+1] = { (p[1]+q[1])/2, (p[2]+q[2])/2, (p[3]+q[3])/2 }
-      mid[key] = #mesh.verts
+  -- pts[key][k] = vertex at k/(cuts+1) from the edge's lower vertex index
+  local pts = {}
+  local function along(a, b)
+    local key = M.ekey(a, b)
+    if not pts[key] then
+      local lo, hi = M.edgeVerts(key)
+      local p, q = mesh.verts[lo], mesh.verts[hi]
+      local list = {}
+      for k = 1, cuts do
+        local t = k / (cuts + 1)
+        mesh.verts[#mesh.verts+1] = { p[1] + (q[1]-p[1])*t, p[2] + (q[2]-p[2])*t, p[3] + (q[3]-p[3])*t }
+        list[k] = #mesh.verts
+      end
+      pts[key] = list
     end
-    return mid[key]
+    local list = pts[key]
+    if a < b then return list end
+    local r = {}
+    for k = #list, 1, -1 do r[#r+1] = list[k] end
+    return r
   end
-  local function avg(u, v) return { (u[1]+v[1])/2, (u[2]+v[2])/2 } end
+  local function lerp2(u, v, t) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t } end
   local newEdges = {}
   local nf = #mesh.faces
   for fi = 1, nf do
     local f = mesh.faces[fi]
-    local n = #f.v
-    if ringFaces[fi] and n == 4 then
-      -- rotate so the ring edges are (1,2) and (3,4)
+    if ringFaces[fi] and #f.v == 4 then
       local k0
       for k = 1, 4 do
         if ringEdges[M.ekey(f.v[k], f.v[k % 4 + 1])] and ringEdges[M.ekey(f.v[(k + 1) % 4 + 1], f.v[(k + 2) % 4 + 1])] then k0 = k break end
@@ -943,42 +1069,320 @@ function M.loopCut(mesh, start, faceFilter)
           v[i + 1] = f.v[(k0 - 1 + i) % 4 + 1]
           if uv then uv[i + 1] = f.uv[(k0 - 1 + i) % 4 + 1] end
         end
-        local m12, m34 = midpoint(M.ekey(v[1], v[2])), midpoint(M.ekey(v[3], v[4]))
-        f.v = { v[1], m12, m34, v[4] }
-        local g = { v = { m12, v[2], v[3], m34 }, o = f.o }
+        -- columns: v1 -> v2 on one side, v4 -> v3 on the other
+        local A = { v[1] }; for _, x in ipairs(along(v[1], v[2])) do A[#A+1] = x end; A[#A+1] = v[2]
+        local B = { v[4] }; for _, x in ipairs(along(v[4], v[3])) do B[#B+1] = x end; B[#B+1] = v[3]
+        local UA, UB
         if uv then
-          local u12, u34 = avg(uv[1], uv[2]), avg(uv[3], uv[4])
-          f.uv = { uv[1], u12, u34, uv[4] }
-          g.uv = { { u12[1], u12[2] }, uv[2], uv[3], { u34[1], u34[2] } }
+          UA, UB = {}, {}
+          for k = 0, cuts + 1 do
+            UA[k + 1] = lerp2(uv[1], uv[2], k / (cuts + 1))
+            UB[k + 1] = lerp2(uv[4], uv[3], k / (cuts + 1))
+          end
         end
-        mesh.faces[#mesh.faces+1] = g
-        newEdges[M.ekey(m12, m34)] = true
+        for k = 1, cuts + 1 do
+          local g = { v = { A[k], A[k + 1], B[k + 1], B[k] }, o = f.o }
+          if uv then g.uv = { UA[k], UA[k + 1], UB[k + 1], UB[k] } end
+          if k == 1 then f.v, f.uv = g.v, g.uv else mesh.faces[#mesh.faces+1] = g end
+          if k <= cuts then newEdges[M.ekey(A[k + 1], B[k + 1])] = true end
+        end
       end
     end
   end
-  -- faces that touch a cut edge without being split get the new vertex too
+  -- faces that touch a cut edge without being split get the new vertices too
   for fi = 1, nf do
     local f = mesh.faces[fi]
     if not ringFaces[fi] then
       local nv, nuv = {}, f.uv and {} or nil
       local n = #f.v
+      local changed = false
       for k = 1, n do
         local a, b = f.v[k], f.v[k % n + 1]
         nv[#nv+1] = a
         if nuv then nuv[#nuv+1] = f.uv[k] end
-        local key = M.ekey(a, b)
-        if mid[key] then
-          nv[#nv+1] = mid[key]
-          if nuv then nuv[#nuv+1] = avg(f.uv[k], f.uv[k % n + 1]) end
+        if pts[M.ekey(a, b)] then
+          changed = true
+          local list = along(a, b)
+          for i, x in ipairs(list) do
+            nv[#nv+1] = x
+            if nuv then nuv[#nuv+1] = lerp2(f.uv[k], f.uv[k % n + 1], i / (cuts + 1)) end
+          end
         end
       end
-      f.v, f.uv = nv, nuv
+      if changed then f.v, f.uv = nv, nuv end
     end
   end
   return newEdges
 end
 
+-- the segments a loop cut would add (for the preview): list of {p, q}
+function M.loopCutPreview(mesh, start, faceFilter, cuts)
+  cuts = math.max(1, math.floor(cuts or 1))
+  local ringEdges, ringFaces = M.edgeRing(mesh, start, faceFilter)
+  local segs = {}
+  for fi in pairs(ringFaces) do
+    local f = mesh.faces[fi]
+    local k0
+    for k = 1, 4 do
+      if ringEdges[M.ekey(f.v[k], f.v[k % 4 + 1])] and ringEdges[M.ekey(f.v[(k + 1) % 4 + 1], f.v[(k + 2) % 4 + 1])] then k0 = k break end
+    end
+    if k0 then
+      local v = {}
+      for i = 0, 3 do v[i + 1] = mesh.verts[f.v[(k0 - 1 + i) % 4 + 1]] end
+      for k = 1, cuts do
+        local t = k / (cuts + 1)
+        local p = { v[1][1] + (v[2][1]-v[1][1])*t, v[1][2] + (v[2][2]-v[1][2])*t, v[1][3] + (v[2][3]-v[1][3])*t }
+        local q = { v[4][1] + (v[3][1]-v[4][1])*t, v[4][2] + (v[3][2]-v[4][2])*t, v[4][3] + (v[3][3]-v[4][3])*t }
+        segs[#segs+1] = { p, q }
+      end
+    end
+  end
+  return segs
+end
+
 -------------------------------------------------------------------------------
+-- subdivide / inset / symmetry
+-------------------------------------------------------------------------------
+-- Splits each selected face into smaller ones (quads into 4). UVs are split
+-- too, so the painted pixels stay. Returns the new face set.
+function M.subdivide(mesh, faceSet)
+  local mids = {}
+  local function mid(a, b)
+    local key = M.ekey(a, b)
+    if not mids[key] then
+      local p, q = mesh.verts[a], mesh.verts[b]
+      mesh.verts[#mesh.verts+1] = { (p[1]+q[1])/2, (p[2]+q[2])/2, (p[3]+q[3])/2 }
+      mids[key] = #mesh.verts
+    end
+    return mids[key]
+  end
+  local function avg2(u, v) return { (u[1]+v[1])/2, (u[2]+v[2])/2 } end
+  local list = {}
+  for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
+  table.sort(list)
+  local out = {}
+  for _, fi in ipairs(list) do
+    local f = mesh.faces[fi]
+    local n = #f.v
+    local m, mu = {}, {}
+    for k = 1, n do
+      m[k] = mid(f.v[k], f.v[k % n + 1])
+      if f.uv then mu[k] = avg2(f.uv[k], f.uv[k % n + 1]) end
+    end
+    local pieces = {}
+    if n == 3 then
+      pieces = { { { f.v[1], m[1], m[3] }, f.uv and { f.uv[1], mu[1], mu[3] } },
+                 { { m[1], f.v[2], m[2] }, f.uv and { mu[1], f.uv[2], mu[2] } },
+                 { { m[3], m[2], f.v[3] }, f.uv and { mu[3], mu[2], f.uv[3] } },
+                 { { m[1], m[2], m[3] }, f.uv and { mu[1], mu[2], mu[3] } } }
+    else
+      local c = M.faceCenter(mesh, f)
+      mesh.verts[#mesh.verts+1] = c
+      local ci = #mesh.verts
+      local cu
+      if f.uv then
+        cu = { 0, 0 }
+        for _, u in ipairs(f.uv) do cu[1] = cu[1] + u[1] / n; cu[2] = cu[2] + u[2] / n end
+      end
+      for k = 1, n do
+        local prev = (k - 2) % n + 1
+        pieces[#pieces+1] = { { f.v[k], m[k], ci, m[prev] }, f.uv and { f.uv[k], mu[k], cu, mu[prev] } }
+      end
+    end
+    for i, pc in ipairs(pieces) do
+      local g = { v = pc[1], o = f.o }
+      if pc[2] then
+        g.uv = {}
+        for k, u in ipairs(pc[2]) do g.uv[k] = { u[1], u[2] } end
+      end
+      if i == 1 then mesh.faces[fi] = g; out[fi] = true
+      else mesh.faces[#mesh.faces+1] = g; out[#mesh.faces] = true end
+    end
+  end
+  -- neighbours that share a split edge get the midpoint as well
+  for fi, f in ipairs(mesh.faces) do
+    if not out[fi] then
+      local nv, nuv = {}, f.uv and {} or nil
+      local changed = false
+      local n = #f.v
+      for k = 1, n do
+        nv[#nv+1] = f.v[k]
+        if nuv then nuv[#nuv+1] = f.uv[k] end
+        local mk = mids[M.ekey(f.v[k], f.v[k % n + 1])]
+        if mk then
+          changed = true
+          nv[#nv+1] = mk
+          if nuv then nuv[#nuv+1] = avg2(f.uv[k], f.uv[k % n + 1]) end
+        end
+      end
+      if changed then f.v, f.uv = nv, nuv end
+    end
+  end
+  return out
+end
+
+-- Inset each selected face: an inner copy plus a ring of side faces.
+-- Returns the inner faces and, per inner vertex, {outer vertex, face center}
+-- so the panel can change the inset amount interactively.
+function M.inset(mesh, faceSet)
+  local list = {}
+  for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
+  table.sort(list)
+  local inner, rig = {}, {}
+  for _, fi in ipairs(list) do
+    local f = mesh.faces[fi]
+    local c = M.faceCenter(mesh, f)
+    local n = #f.v
+    local iv = {}
+    for k = 1, n do
+      local p = mesh.verts[f.v[k]]
+      mesh.verts[#mesh.verts+1] = { p[1], p[2], p[3] }
+      iv[k] = #mesh.verts
+      rig[iv[k]] = { outer = f.v[k], center = c }
+    end
+    for k = 1, n do
+      local j = k % n + 1
+      mesh.faces[#mesh.faces+1] = { v = { f.v[k], f.v[j], iv[j], iv[k] }, o = f.o }
+    end
+    f.v = iv           -- the inner face keeps its UVs (and its painting)
+    inner[fi] = true
+  end
+  return inner, rig
+end
+
+-- vertex -> its mirror across x = 0 (only for vertices that have one)
+function M.mirrorMap(mesh, vset, axis)
+  axis = axis or 1
+  local function key(p)
+    local q = { p[1], p[2], p[3] }
+    q[axis] = -q[axis]
+    return string.format("%d,%d,%d", math.floor(q[1] * 64 + 0.5), math.floor(q[2] * 64 + 0.5), math.floor(q[3] * 64 + 0.5))
+  end
+  local function own(p) return string.format("%d,%d,%d", math.floor(p[1] * 64 + 0.5), math.floor(p[2] * 64 + 0.5), math.floor(p[3] * 64 + 0.5)) end
+  local index = {}
+  for vi in pairs(vset) do index[own(mesh.verts[vi])] = vi end
+  local map = {}
+  for vi in pairs(vset) do
+    local m = index[key(mesh.verts[vi])]
+    if m then map[vi] = m end
+  end
+  return map
+end
+
+-- Symmetrize object oi: everything on the -X side is replaced by a mirror of
+-- the +X side. Mirrored faces share the UVs (paint one side, both change).
+function M.symmetrize(mesh, oi, axis)
+  axis = axis or 1
+  local eps = 1e-4
+  local keep, mirrorSrc = {}, {}
+  for fi, f in ipairs(mesh.faces) do
+    if f.o == oi then
+      local c = M.faceCenter(mesh, f)
+      if c[axis] < -eps then
+        -- dropped
+      else
+        keep[#keep+1] = f
+        if c[axis] > eps then mirrorSrc[#mirrorSrc+1] = f end
+      end
+    else
+      keep[#keep+1] = f
+    end
+  end
+  mesh.faces = keep
+  -- snap near-center vertices onto the plane
+  for _, f in ipairs(mirrorSrc) do
+    for _, vi in ipairs(f.v) do
+      local p = mesh.verts[vi]
+      if math.abs(p[axis]) < 0.01 then p[axis] = 0 end
+    end
+  end
+  local mv = {}
+  local function mirrored(vi)
+    local p = mesh.verts[vi]
+    if math.abs(p[axis]) < eps then return vi end
+    if not mv[vi] then
+      local q = { p[1], p[2], p[3] }
+      q[axis] = -q[axis]
+      mesh.verts[#mesh.verts+1] = q
+      mv[vi] = #mesh.verts
+    end
+    return mv[vi]
+  end
+  local added = 0
+  for _, f in ipairs(mirrorSrc) do
+    local g = { v = {}, o = f.o }
+    local n = #f.v
+    for k = n, 1, -1 do g.v[#g.v+1] = mirrored(f.v[k]) end
+    if f.uv then
+      g.uv = {}
+      for k = n, 1, -1 do g.uv[#g.uv+1] = { f.uv[k][1], f.uv[k][2] } end
+    end
+    mesh.faces[#mesh.faces+1] = g
+    added = added + 1
+  end
+  M.cleanup(mesh)
+  return added
+end
+
+-- texel <-> 3D mapping of a face (affine, from its first non-degenerate
+-- triangle): used for mirrored painting
+function M.faceFrame(mesh, f)
+  if not f.uv or #f.uv < 3 then return nil end
+  local n = #f.v
+  for k = 2, n - 1 do
+    local P0, P1, P2 = mesh.verts[f.v[1]], mesh.verts[f.v[k]], mesh.verts[f.v[k + 1]]
+    local U0, U1, U2 = f.uv[1], f.uv[k], f.uv[k + 1]
+    local du1, dv1 = U1[1] - U0[1], U1[2] - U0[2]
+    local du2, dv2 = U2[1] - U0[1], U2[2] - U0[2]
+    local det = du1 * dv2 - du2 * dv1
+    if math.abs(det) > 1e-6 then
+      local e1, e2 = sub(P1, P0), sub(P2, P0)
+      -- Gram matrix for 3D -> (a, b)
+      local g11, g12, g22 = dot(e1, e1), dot(e1, e2), dot(e2, e2)
+      local gd = g11 * g22 - g12 * g12
+      if math.abs(gd) > 1e-9 then
+        return { P0 = P0, e1 = e1, e2 = e2, U0 = U0, du1 = du1, dv1 = dv1, du2 = du2, dv2 = dv2, det = det,
+                 g11 = g11, g12 = g12, g22 = g22, gd = gd }
+      end
+    end
+  end
+  return nil
+end
+
+function M.frameToWorld(fr, u, v)
+  local du, dv = u - fr.U0[1], v - fr.U0[2]
+  local a = (du * fr.dv2 - fr.du2 * dv) / fr.det
+  local b = (fr.du1 * dv - du * fr.dv1) / fr.det
+  return { fr.P0[1] + fr.e1[1]*a + fr.e2[1]*b, fr.P0[2] + fr.e1[2]*a + fr.e2[2]*b, fr.P0[3] + fr.e1[3]*a + fr.e2[3]*b }
+end
+
+function M.frameToUV(fr, p)
+  local d = sub(p, fr.P0)
+  local r1, r2 = dot(d, fr.e1), dot(d, fr.e2)
+  local a = (r1 * fr.g22 - r2 * fr.g12) / fr.gd
+  local b = (fr.g11 * r2 - fr.g12 * r1) / fr.gd
+  return fr.U0[1] + fr.du1 * a + fr.du2 * b, fr.U0[2] + fr.dv1 * a + fr.dv2 * b
+end
+
+-- the face of the same object that mirrors face fi across x = 0 (or nil)
+function M.mirrorFace(mesh, fi, axis)
+  axis = axis or 1
+  local f = mesh.faces[fi]
+  local c = M.faceCenter(mesh, f)
+  c[axis] = -c[axis]
+  local best, bd = nil, 0.25
+  for gi, g in ipairs(mesh.faces) do
+    if g.o == f.o and #g.v == #f.v then
+      local d = M.faceCenter(mesh, g)
+      local dd = math.abs(d[1] - c[1]) + math.abs(d[2] - c[2]) + math.abs(d[3] - c[3])
+      if dd < bd then best, bd = gi, dd end
+    end
+  end
+  return best
+end
+
+-------------------------------------------------------------------------------
+-- serialization-------------------------------------------------------------------------------
 -- serialization into sprite properties (plain nested number arrays: no
 -- 64K string limit, survives save/load, and is undoable by Aseprite)
 -------------------------------------------------------------------------------
@@ -1086,6 +1490,131 @@ function M.toOBJ(mesh, texW, texH, mtlName, unitScale)
     end
   end
   return table.concat(out, "\n") .. "\n"
+end
+
+-- faces as triangle fans, per object: { [oi] = { {p1,p2,p3, uv1,uv2,uv3, n} } }
+local function trianglesByObject(mesh, unitScale, texW, texH)
+  local out = {}
+  for _, f in ipairs(mesh.faces) do
+    local o = f.o or 1
+    out[o] = out[o] or {}
+    local n = M.faceNormal(mesh, f)
+    local function P(k) local v = mesh.verts[f.v[k]]; return { v[1]*unitScale, v[2]*unitScale, v[3]*unitScale } end
+    local function U(k) local uv = f.uv and f.uv[k] or { 0, 0 }; return { uv[1] / texW, uv[2] / texH } end
+    for k = 2, #f.v - 1 do
+      table.insert(out[o], { P(1), P(k), P(k + 1), U(1), U(k), U(k + 1), n })
+    end
+  end
+  return out
+end
+
+function M.toSTL(mesh, name, unitScale)
+  local out = { "solid " .. objName(name) }
+  for _, tris in pairs(trianglesByObject(mesh, unitScale or 1/16, 1, 1)) do
+    for _, t in ipairs(tris) do
+      out[#out+1] = string.format("facet normal %.5f %.5f %.5f", t[7][1], t[7][2], t[7][3])
+      out[#out+1] = "outer loop"
+      for k = 1, 3 do out[#out+1] = string.format("vertex %.5f %.5f %.5f", t[k][1], t[k][2], t[k][3]) end
+      out[#out+1] = "endloop"
+      out[#out+1] = "endfacet"
+    end
+  end
+  out[#out+1] = "endsolid " .. objName(name)
+  return table.concat(out, "\n") .. "\n"
+end
+
+function M.toPLY(mesh, texW, texH, texName, unitScale)
+  local verts, faces = {}, {}
+  for _, f in ipairs(mesh.faces) do
+    local idx = {}
+    for k, vi in ipairs(f.v) do
+      local v = mesh.verts[vi]
+      local uv = f.uv and f.uv[k] or { 0, 0 }
+      local s = unitScale or 1/16
+      verts[#verts+1] = string.format("%.5f %.5f %.5f %.6f %.6f", v[1]*s, v[2]*s, v[3]*s, uv[1] / texW, 1 - uv[2] / texH)
+      idx[#idx+1] = #verts - 1
+    end
+    faces[#faces+1] = #idx .. " " .. table.concat(idx, " ")
+  end
+  local head = { "ply", "format ascii 1.0", "comment Pixel 3D export", "comment TextureFile " .. texName,
+    "element vertex " .. #verts, "property float x", "property float y", "property float z",
+    "property float s", "property float t",
+    "element face " .. #faces, "property list uchar int vertex_indices", "end_header" }
+  return table.concat(head, "\n") .. "\n" .. table.concat(verts, "\n") .. "\n" .. table.concat(faces, "\n") .. "\n"
+end
+
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+function M.base64(data)
+  local out = {}
+  for i = 1, #data, 3 do
+    local a, b, c = data:byte(i, i + 2)
+    local n = a * 65536 + (b or 0) * 256 + (c or 0)
+    local c1 = (n >> 18) & 63; local c2 = (n >> 12) & 63; local c3 = (n >> 6) & 63; local c4 = n & 63
+    out[#out+1] = B64:sub(c1 + 1, c1 + 1) .. B64:sub(c2 + 1, c2 + 1)
+      .. (b and B64:sub(c3 + 1, c3 + 1) or "=") .. (c and B64:sub(c4 + 1, c4 + 1) or "=")
+  end
+  return table.concat(out)
+end
+
+-- glTF 2.0, one file: buffers and the texture (PNG bytes) embedded as data
+-- URIs; one node per object; nearest-neighbour sampling keeps pixels crisp
+function M.toGLTF(mesh, texW, texH, pngBytes, unitScale)
+  local tris = trianglesByObject(mesh, unitScale or 1/16, texW, texH)
+  local bin = {}
+  local binLen = 0
+  local bufferViews, accessors, meshes, nodes = {}, {}, {}, {}
+  local function addView(bytes, target)
+    bin[#bin+1] = bytes
+    bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":%d}', binLen, #bytes, target)
+    binLen = binLen + #bytes
+    return #bufferViews - 1
+  end
+  local oids = {}
+  for oi in pairs(tris) do oids[#oids+1] = oi end
+  table.sort(oids)
+  for _, oi in ipairs(oids) do
+    local pos, nrm, tex = {}, {}, {}
+    local mn, mx = { math.huge, math.huge, math.huge }, { -math.huge, -math.huge, -math.huge }
+    local count = 0
+    for _, t in ipairs(tris[oi]) do
+      for k = 1, 3 do
+        local p, u = t[k], t[k + 3]
+        pos[#pos+1] = string.pack("<fff", p[1], p[2], p[3])
+        nrm[#nrm+1] = string.pack("<fff", t[7][1], t[7][2], t[7][3])
+        tex[#tex+1] = string.pack("<ff", u[1], u[2])
+        for a = 1, 3 do mn[a] = math.min(mn[a], p[a]); mx[a] = math.max(mx[a], p[a]) end
+        count = count + 1
+      end
+    end
+    local vp = addView(table.concat(pos), 34962)
+    local vn = addView(table.concat(nrm), 34962)
+    local vt = addView(table.concat(tex), 34962)
+    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC3","min":[%.5f,%.5f,%.5f],"max":[%.5f,%.5f,%.5f]}',
+      vp, count, mn[1], mn[2], mn[3], mx[1], mx[2], mx[3])
+    local ap = #accessors - 1
+    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC3"}', vn, count)
+    local an = #accessors - 1
+    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC2"}', vt, count)
+    local at = #accessors - 1
+    meshes[#meshes+1] = string.format('{"name":"%s","primitives":[{"attributes":{"POSITION":%d,"NORMAL":%d,"TEXCOORD_0":%d},"material":0}]}',
+      objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), ap, an, at)
+    nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d}', objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1)
+  end
+  local nodeIdx = {}
+  for i = 0, #nodes - 1 do nodeIdx[#nodeIdx+1] = tostring(i) end
+  local data = table.concat(bin)
+  local json = '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
+    .. '"scenes":[{"nodes":[' .. table.concat(nodeIdx, ",") .. ']}],'
+    .. '"nodes":[' .. table.concat(nodes, ",") .. '],'
+    .. '"meshes":[' .. table.concat(meshes, ",") .. '],'
+    .. '"materials":[{"name":"texture","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"alphaMode":"MASK","alphaCutoff":0.5,"doubleSided":false}],'
+    .. '"textures":[{"sampler":0,"source":0}],'
+    .. '"samplers":[{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}],'
+    .. '"images":[{"uri":"data:image/png;base64,' .. M.base64(pngBytes or "") .. '"}],'
+    .. '"accessors":[' .. table.concat(accessors, ",") .. '],'
+    .. '"bufferViews":[' .. table.concat(bufferViews, ",") .. '],'
+    .. '"buffers":[{"byteLength":' .. #data .. ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"}]}'
+  return json
 end
 
 --[[

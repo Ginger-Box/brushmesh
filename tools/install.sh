@@ -5,7 +5,9 @@
 set -e
 cd "$(dirname "$0")/.."
 FILES="package.json plugin.lua mesh.lua render.lua panel.lua build.txt"
-date +%Y%m%d%H%M%S > src/build.txt
+# build.txt length changes every build (the size is the reload signature)
+N=$(( ($(cat src/build.txt 2>/dev/null | wc -c) % 40) + 1 ))
+printf "build %s %*s\n" "$(date +%Y%m%d%H%M%S)" "$N" "" > src/build.txt
 mkdir -p dist
 rm -f dist/pixel3d.aseprite-extension
 (cd src && zip -q -X ../dist/pixel3d.aseprite-extension $FILES)

@@ -89,6 +89,7 @@ local function loadTheme()
   T.y = Color { r = 130, g = 200, b = 40 }
   T.z = Color { r = 70, g = 140, b = 240 }
   T.error = Color { r = 200, g = 30, b = 30 }
+  T.loopCut = Color { r = 255, g = 220, b = 60 }
   local e = T.editorFace
   R.BG = R.rgba(e.red, e.green, e.blue)
   T.viewBg = R.BG
@@ -109,6 +110,8 @@ local THEME_ICONS = {
   draw = { "tool_pencil", 16, 16 }, erase = { "tool_eraser", 16, 16 },
   fill = { "tool_paint_bucket", 16, 16 }, pick = { "tool_eyedropper", 16, 16 },
   rotate = { "arrow_circle_cw", 10, 10 },
+  blur = { "tool_blur", 16, 16 }, spray = { "tool_spray", 16, 16 },
+  line = { "tool_line", 16, 16 }, rect = { "tool_rectangle", 16, 16 }, ellipse = { "tool_ellipse", 16, 16 },
 }
 
 -- draws a theme part image; false when the theme can't (headless, old API)
@@ -119,6 +122,15 @@ end
 
 -- pixel-art icons ('#' = pixel), drawn in the text color like Aseprite's own
 local ICONS = {
+  blur = { "..###..", ".#####.", "#######", "#######", "#######", ".#####.", "..###.." },
+  spray = { "#.#.#..", ".......", "#.#.#.#", ".......", "..#.#.#", ".......", "#.#.#.." },
+  line = { "......#", ".....#.", "....#..", "...#...", "..#....", ".#.....", "#......" },
+  rect = { "#######", "#.....#", "#.....#", "#.....#", "#.....#", "#.....#", "#######" },
+  ellipse = { "..###..", ".#...#.", "#.....#", "#.....#", "#.....#", ".#...#.", "..###.." },
+  loopcut = { "#########", "#...#...#", "#...#...#", "#...#...#", "#...#...#", "#...#...#", "#########" },
+  inset = { "#########", "#.......#", "#.#####.#", "#.#...#.#", "#.#####.#", "#.......#", "#########" },
+  mirror = { "#...#...#", "##..#..##", "###.#.###", "####.####", "###.#.###", "##..#..##", "#...#...#" },
+  magnet = { "##...##", "##...##", "##...##", "##...##", "##...##", ".##.##.", "..###.." },
   select = {
     "##.##.##.##..",
     "#..........#.",
@@ -1071,6 +1083,16 @@ end
 -- the layer a face's pixels live on: its object's layer, else the active layer
 function X.faceLayer(fi)
   local f = S.mesh.faces[fi]
+  -- one Layer object per object for the whole stroke (Layer userdata are
+  -- new objects on every lookup, so they can't be used as table keys)
+  local st = S.stroke
+  if st and f and st.layerOf and st.layerOf[f.o] then return st.layerOf[f.o] end
+  local l = X.faceLayer_(f)
+  if st and f then st.layerOf = st.layerOf or {}; st.layerOf[f.o] = l end
+  return l
+end
+
+function X.faceLayer_(f)
   local l = f and X.objLayer(f.o)
   if not l then
     l = app.layer
@@ -1085,7 +1107,7 @@ local function beginStroke()
   if app.sprite ~= S.sprite then error("switch to the model's tab first") end
   if S.sprite.colorMode ~= ColorMode.RGB then error("painting needs an RGB sprite") end
   local frame = app.frame or S.sprite.frames[1]
-  S.stroke = { frame = frame, layers = {}, changed = false }
+  S.stroke = { frame = frame, layers = {}, changed = false, orig = {}, frames = {}, mirrors = {}, rects = {} }
 end
 
 -- full-canvas working image of a layer for the current stroke
@@ -1099,46 +1121,249 @@ function X.strokeImage(layer)
   return e.img
 end
 
-local function strokePixel(x, y, value, rect, changed, fi)
+local function texFor(fi)
+  local f = S.mesh.faces[fi]
+  return (S.texByObj and S.texByObj[f.o]) or S.tex
+end
+
+-- writes one texel of face fi (clipped to the face's piece of the texture);
+-- remembers the old value so shape tools can redraw their preview
+function X.putTexel(x, y, value, fi, changed)
+  local f = S.mesh.faces[fi]
+  local rect = S.stroke.rects[fi]
+  if not rect then rect = M.uvRect(f); S.stroke.rects[fi] = rect end
   if x < rect.x or y < rect.y or x >= rect.x + rect.w or y >= rect.y + rect.h then return end
   if x < 0 or y < 0 or x >= S.tex.w or y >= S.tex.h then return end
   local layer = X.faceLayer(fi)
-  X.strokeImage(layer):drawPixel(x, y, value)
+  local img = X.strokeImage(layer)
   local ti = y * S.tex.w + x
-  local f = S.mesh.faces[fi]
-  local ot = S.texByObj and S.texByObj[f.o]
-  if ot then ot.pix[ti + 1] = value else S.tex.pix[ti + 1] = value end
+  local okey = tostring(layer) .. ":" .. ti
+  local st = S.stroke
+  if st.orig[okey] == nil then
+    st.orig[okey] = { layer = layer, x = x, y = y, ti = ti, v = img:getPixel(x, y), tex = texFor(fi) }
+  end
+  img:drawPixel(x, y, value)
+  texFor(fi).pix[ti + 1] = value
   changed[ti] = true
-  S.stroke.changed = true
+  st.changed = true
+end
+
+function X.getTexel(x, y, fi)
+  local img = X.strokeImage(X.faceLayer(fi))
+  if x < 0 or y < 0 or x >= img.width or y >= img.height then return 0 end
+  return img:getPixel(x, y)
+end
+
+-- mirrored painting: the texel on the face across x = 0
+function X.mirrorTexel(x, y, fi)
+  local st = S.stroke
+  local m = st.mirrors[fi]
+  if m == nil then
+    local gi = M.mirrorFace(S.mesh, fi, 1)
+    local fa = M.faceFrame(S.mesh, S.mesh.faces[fi])
+    local fb = gi and M.faceFrame(S.mesh, S.mesh.faces[gi])
+    m = (gi and fa and fb) and { gi = gi, fa = fa, fb = fb } or false
+    st.mirrors[fi] = m
+  end
+  if not m then return nil end
+  local p = M.frameToWorld(m.fa, x + 0.5, y + 0.5)
+  p[1] = -p[1]
+  local u, v = M.frameToUV(m.fb, p)
+  return floor(u), floor(v), m.gi
+end
+
+local function strokePixel(x, y, value, changed, fi)
+  X.putTexel(x, y, value, fi, changed)
+  if S.mirror then
+    local mx, my, gi = X.mirrorTexel(x, y, fi)
+    if mx and (gi ~= fi or mx ~= x or my ~= y) then X.putTexel(mx, my, value, gi, changed) end
+  end
+end
+
+function X.setBrushSize(n)
+  n = max(1, min(64, n))
+  S.brush = n
+  pcall(function()
+    local b = app.brush
+    if b.type ~= BrushType.IMAGE then app.brush = Brush { type = b.type, size = n, angle = b.angle } end
+  end)
+end
+
+-- the brush: Aseprite's own (size, circle / square / custom image brush)
+function X.brushMask()
+  local ok, b = pcall(function() return Panel._brush or app.brush end)
+  local size, kind, img = S.brush, "square", nil
+  if ok and b then
+    size = max(1, b.size or S.brush)
+    if b.type == BrushType.CIRCLE then kind = "circle"
+    elseif b.type == BrushType.IMAGE and b.image then kind = "image"; img = b.image end
+  end
+  S.brush = size
+  local pts = {}
+  if kind == "image" then
+    local w, h = img.width, img.height
+    for y = 0, h - 1 do
+      for x = 0, w - 1 do
+        local c = img:getPixel(x, y)
+        local a
+        if img.colorMode == ColorMode.RGB then a = (c >> 24) & 0xff else a = (c ~= 0) and 255 or 0 end
+        if a > 0 then
+          local col = img.colorMode == ColorMode.RGB and c or nil
+          pts[#pts+1] = { x - w // 2, y - h // 2, col }
+        end
+      end
+    end
+  else
+    local r0 = floor((size - 1) / 2)
+    local rr = (size / 2) ^ 2
+    for dy = 0, size - 1 do
+      for dx = 0, size - 1 do
+        local cx, cy = dx - (size - 1) / 2, dy - (size - 1) / 2
+        if kind ~= "circle" or size <= 2 or cx * cx + cy * cy <= rr + 0.25 then
+          pts[#pts+1] = { dx - r0, dy - r0 }
+        end
+      end
+    end
+  end
+  return pts
 end
 
 local function paintDab(hit, changed, faces)
   local f = S.mesh.faces[hit.face]
   if not f or not f.uv or not hit.tx then return end
-  local rect = M.uvRect(f)
-  local value = S.paintTool == "erase" and 0 or app.fgColor.rgbaPixel
-  local r0 = floor((S.brush - 1) / 2)
-  for dy = 0, S.brush - 1 do
-    for dx = 0, S.brush - 1 do
-      strokePixel(hit.tx - r0 + dx, hit.ty - r0 + dy, value, rect, changed, hit.face)
+  local tool = S.paintTool
+  local fg = app.fgColor.rgbaPixel
+  local mask = S.stroke.mask or X.brushMask()
+  S.stroke.mask = mask
+  if tool == "blur" then
+    -- average of the 3x3 neighbourhood inside the face
+    local rect = M.uvRect(f)
+    local out = {}
+    for _, d in ipairs(mask) do
+      local x, y = hit.tx + d[1], hit.ty + d[2]
+      local sr, sg, sb, sa, n = 0, 0, 0, 0, 0
+      for oy = -1, 1 do
+        for ox = -1, 1 do
+          local xx, yy = x + ox, y + oy
+          if xx >= rect.x and yy >= rect.y and xx < rect.x + rect.w and yy < rect.y + rect.h then
+            local c = X.getTexel(xx, yy, hit.face)
+            sr = sr + (c & 0xff); sg = sg + ((c >> 8) & 0xff); sb = sb + ((c >> 16) & 0xff); sa = sa + ((c >> 24) & 0xff)
+            n = n + 1
+          end
+        end
+      end
+      if n > 0 then
+        out[#out+1] = { x, y, app.pixelColor.rgba(sr // n, sg // n, sb // n, sa // n) }
+      end
+    end
+    for _, o in ipairs(out) do strokePixel(o[1], o[2], o[3], changed, hit.face) end
+  elseif tool == "spray" then
+    local r = max(1, S.brush)
+    for _ = 1, max(1, r // 2) do
+      local a, d = math.random() * math.pi * 2, math.random() * r
+      strokePixel(hit.tx + floor(math.cos(a) * d + 0.5), hit.ty + floor(math.sin(a) * d + 0.5), fg, changed, hit.face)
+    end
+  else
+    local erase = tool == "erase"
+    for _, d in ipairs(mask) do
+      local value = erase and 0 or (d[3] or fg)
+      strokePixel(hit.tx + d[1], hit.ty + d[2], value, changed, hit.face)
     end
   end
   faces[hit.face] = true
 end
 
 -- every face that shares changed texels must be recolored too (mirrored UVs etc.)
-local function paintLine(x0, y0, x1, y1)
-  local steps = max(1, floor(max(abs(x1 - x0), abs(y1 - y0)) / max(1, S.ps)))
-  local changed, faces = {}, {}
-  for i = 0, steps do
-    local t = i / steps
-    local hit = pickAt(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-    if hit then paintDab(hit, changed, faces) end
-  end
+local function recolorAll(changed)
   if next(changed) then
+    local faces = {}
     for fi in pairs(S.B.fbox) do faces[fi] = true end
     recolorTexels(changed, faces)
   end
+end
+
+local function paintLine(x0, y0, x1, y1)
+  local steps = max(1, floor(max(abs(x1 - x0), abs(y1 - y0)) / max(1, S.ps)))
+  local changed, faces = {}, {}
+  local lastT
+  for i = 0, steps do
+    local t = i / steps
+    local hit = pickAt(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+    -- one dab per texel (keeps blur / spray from piling up)
+    if hit and hit.tx then
+      local key = hit.face * 1e7 + hit.ty * 4096 + hit.tx
+      if key ~= lastT then paintDab(hit, changed, faces); lastT = key end
+    end
+  end
+  recolorAll(changed)
+end
+
+-- line / rectangle / ellipse: texels between two points of the same face
+function X.shapeTexels(kind, ax, ay, bx, by)
+  local pts = {}
+  if kind == "line" then
+    local dx, dy = abs(bx - ax), abs(by - ay)
+    local n = max(dx, dy)
+    for i = 0, n do
+      local t = n == 0 and 0 or i / n
+      pts[#pts+1] = { floor(ax + (bx - ax) * t + 0.5), floor(ay + (by - ay) * t + 0.5) }
+    end
+  elseif kind == "rect" then
+    local x0, x1, y0, y1 = min(ax, bx), max(ax, bx), min(ay, by), max(ay, by)
+    for x = x0, x1 do pts[#pts+1] = { x, y0 }; pts[#pts+1] = { x, y1 } end
+    for y = y0 + 1, y1 - 1 do pts[#pts+1] = { x0, y }; pts[#pts+1] = { x1, y } end
+  elseif kind == "ellipse" then
+    local x0, x1, y0, y1 = min(ax, bx), max(ax, bx), min(ay, by), max(ay, by)
+    local cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    local rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+    local seen = {}
+    local function put(x, y)
+      local k = y * 65536 + x
+      if not seen[k] then seen[k] = true; pts[#pts+1] = { x, y } end
+    end
+    -- sample the outline densely, snap to texels
+    local n = floor((rx + ry) * 8) + 8
+    for i = 0, n - 1 do
+      local a = i / n * math.pi * 2
+      put(floor(cx + math.cos(a) * rx + 0.5), floor(cy + math.sin(a) * ry + 0.5))
+    end
+  end
+  return pts
+end
+
+-- redraws the shape preview of the current stroke
+function X.updateShape(lx, ly)
+  local st = S.stroke
+  if not st or not st.shape then return end
+  -- put back what the previous preview changed
+  local changed = {}
+  for key, o in pairs(st.orig) do
+    st.layers[o.layer].img:drawPixel(o.x, o.y, o.v)
+    o.tex.pix[o.ti + 1] = o.v
+    changed[o.ti] = true
+  end
+  st.orig = {}
+  st.changed = false
+  local hit = pickAt(lx, ly)
+  local bx, by = st.shape.tx, st.shape.ty
+  local fi = st.shape.face
+  if hit and hit.face == fi and hit.tx then
+    bx, by = hit.tx, hit.ty
+  elseif hit and hit.tx then
+    -- another face: aim at the same spot through the start face's plane
+    local fr = M.faceFrame(S.mesh, S.mesh.faces[fi])
+    local hf = M.faceFrame(S.mesh, S.mesh.faces[hit.face])
+    if fr and hf then
+      local u, v = M.frameToUV(fr, M.frameToWorld(hf, hit.tx + 0.5, hit.ty + 0.5))
+      bx, by = floor(u), floor(v)
+    end
+  end
+  st.shape.bx, st.shape.by = bx, by
+  local value = app.fgColor.rgbaPixel
+  for _, p in ipairs(X.shapeTexels(st.shape.kind, st.shape.tx, st.shape.ty, bx, by)) do
+    strokePixel(p[1], p[2], value, changed, fi)
+  end
+  recolorAll(changed)
 end
 
 local function endStroke()
@@ -1156,27 +1381,46 @@ local function endStroke()
   sceneChanged()
 end
 
-local function fillAt(hit)
+-- bucket: contiguous area of the clicked color inside the face. With faces
+-- selected (Edit Mode) or Shift held, the color is replaced on all of them.
+local function fillAt(hit, global)
   local f = S.mesh.faces[hit.face]
   if not f or not f.uv or not hit.tx then return end
   beginStroke()
-  local rect = M.uvRect(f)
-  local img = X.strokeImage(X.faceLayer(hit.face))
-  local target = img:getPixel(hit.tx, hit.ty)
+  S.stroke.rects = {}
+  local target = X.getTexel(hit.tx, hit.ty, hit.face)
   local value = app.fgColor.rgbaPixel
   if target == value then S.stroke = nil return end
   local changed = {}
-  local stack, seen = { { hit.tx, hit.ty } }, {}
-  while #stack > 0 do
-    local p = table.remove(stack)
-    local x, y = p[1], p[2]
-    local k = y * 100000 + x
-    if not seen[k] and x >= rect.x and y >= rect.y and x < rect.x + rect.w and y < rect.y + rect.h
-      and x >= 0 and y >= 0 and x < img.width and y < img.height and img:getPixel(x, y) == target then
-      seen[k] = true
-      strokePixel(x, y, value, rect, changed, hit.face)
-      stack[#stack+1] = { x + 1, y }; stack[#stack+1] = { x - 1, y }
-      stack[#stack+1] = { x, y + 1 }; stack[#stack+1] = { x, y - 1 }
+  local targets = {}
+  if next(S.sel.faces) and S.sel.obj == f.o then
+    for fi in pairs(S.sel.faces) do if S.mesh.faces[fi] and S.mesh.faces[fi].uv then targets[#targets+1] = fi end end
+    global = true
+  end
+  if #targets == 0 then targets = { hit.face } end
+  if global then
+    for _, fi in ipairs(targets) do
+      local r = M.uvRect(S.mesh.faces[fi])
+      for y = r.y, r.y + r.h - 1 do
+        for x = r.x, r.x + r.w - 1 do
+          if X.getTexel(x, y, fi) == target then strokePixel(x, y, value, changed, fi) end
+        end
+      end
+    end
+  else
+    local rect = M.uvRect(f)
+    local stack, seen = { { hit.tx, hit.ty } }, {}
+    while #stack > 0 do
+      local p = table.remove(stack)
+      local x, y = p[1], p[2]
+      local k = y * 100000 + x
+      if not seen[k] and x >= rect.x and y >= rect.y and x < rect.x + rect.w and y < rect.y + rect.h
+        and X.getTexel(x, y, hit.face) == target then
+        seen[k] = true
+        strokePixel(x, y, value, changed, hit.face)
+        stack[#stack+1] = { x + 1, y }; stack[#stack+1] = { x - 1, y }
+        stack[#stack+1] = { x, y + 1 }; stack[#stack+1] = { x, y - 1 }
+      end
     end
   end
   endStroke()
@@ -1184,7 +1428,8 @@ end
 
 local function pickColor(hit)
   if not hit.tx then return end
-  local p = S.tex.pix[hit.ty * S.tex.w + hit.tx + 1] or 0
+  local tex = texFor(hit.face)
+  local p = tex.pix[hit.ty * tex.w + hit.tx + 1] or 0
   app.fgColor = Color { r = p & 0xff, g = (p >> 8) & 0xff, b = (p >> 16) & 0xff, a = (p >> 24) & 0xff }
 end
 
@@ -1422,6 +1667,16 @@ local function startModal(kind, opts)
   local orig = {}
   for vi in pairs(set) do local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
   local center = M.center(S.mesh, set)
+  -- mirror X: the twins of moved vertices follow, mirrored
+  local twins
+  if S.mirror and S.mode == "edit" and S.active and kind ~= "inset" then
+    twins = {}
+    local map = M.mirrorMap(S.mesh, M.objectVerts(S.mesh, { [S.active] = true }), 1)
+    for vi in pairs(set) do
+      local t = map[vi]
+      if t and t ~= vi and not set[t] then twins[vi] = t end
+    end
+  end
   local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
   local csx, csy, cz = R.project(V, center)
   local ps = S.ps
@@ -1431,8 +1686,13 @@ local function startModal(kind, opts)
     csx = (csx or S.B.w / 2) * ps, csy = (csy or S.B.h / 2) * ps, cz = cz or S.cam.dist,
     sx = mx, sy = my, -- all in viewport UI coordinates
     backup = opts.backup, label = opts.label or kind, drag = opts.drag,
-    axis = opts.axis, axisName = opts.axisName,
+    axis = opts.axis, axisName = opts.axisName, twins = twins,
   }
+  if twins then
+    for _, t in pairs(twins) do local v = S.mesh.verts[t]; S.modal.orig[t] = S.modal.orig[t] or { v[1], v[2], v[3] } end
+    S.modal.twinOf = {}
+    for vi, t in pairs(twins) do S.modal.twinOf[t] = true end
+  end
   sceneChanged()
   return true
 end
@@ -1455,6 +1715,8 @@ local function updateModal(lx, ly, ctrl)
   local ps = S.ps
   local snap = S.snap ~= (ctrl == true)
   local mesh = S.mesh
+  local step = S.gridStep or 1
+  local function snapv(x) return floor(x / step + 0.5) * step end
 
   if m.kind == "grab" then
     local dx, dy = (lx - m.sx) / ps, (ly - m.sy) / ps   -- buffer pixels
@@ -1466,14 +1728,14 @@ local function updateModal(lx, ly, ctrl)
       local ax, ay = p1x - p0x, p1y - p0y
       local l2 = ax*ax + ay*ay
       local t = l2 > 1e-6 and (dx*ax + dy*ay) / l2 or 0
-      if snap then t = floor(t + 0.5) end
+      if snap then t = snapv(t) end
       move = V3.scale(m.axis, t)
     else
       local upp = R.unitsPerPixel(V, m.cz)
       move = V3.add(V3.scale(V.r, dx * upp), V3.scale(V.u, -dy * upp))
-      if snap then move = { floor(move[1]+0.5), floor(move[2]+0.5), floor(move[3]+0.5) } end
+      if snap then move = { snapv(move[1]), snapv(move[2]), snapv(move[3]) } end
     end
-    for vi, o in pairs(m.orig) do mesh.verts[vi] = V3.add(o, move) end
+    for vi, o in pairs(m.orig) do if not (m.twinOf and m.twinOf[vi]) then mesh.verts[vi] = V3.add(o, move) end end
     m.info = string.format("D: %.1f  %.1f  %.1f", move[1], move[2], move[3])
 
   elseif m.kind == "rotate" then
@@ -1481,7 +1743,7 @@ local function updateModal(lx, ly, ctrl)
     local axis = m.axis or V.f
     if m.axis and V3.dot(axis, V.f) < 0 then ang = -ang end
     if snap then local st = math.rad(15); ang = floor(ang / st + 0.5) * st end
-    for vi, o in pairs(m.orig) do mesh.verts[vi] = rotateAround(o, m.center, axis, ang) end
+    for vi, o in pairs(m.orig) do if not (m.twinOf and m.twinOf[vi]) then mesh.verts[vi] = rotateAround(o, m.center, axis, ang) end end
     m.info = string.format("Rotation: %d deg", floor(math.deg(ang) + 0.5))
 
   elseif m.kind == "scale" then
@@ -1490,13 +1752,38 @@ local function updateModal(lx, ly, ctrl)
     local s = d0 > 2 and d1 / d0 or 1
     if snap then s = floor(s * 4 + 0.5) / 4 end
     for vi, o in pairs(m.orig) do
+     if not (m.twinOf and m.twinOf[vi]) then
       local p = { o[1], o[2], o[3] }
       for k = 1, 3 do
         if not (m.axis and m.axis[k] == 0) then p[k] = m.center[k] + (o[k] - m.center[k]) * s end
       end
       mesh.verts[vi] = p
+     end
     end
     m.info = string.format("Scale: %.2f", s)
+
+  elseif m.kind == "inset" then
+    -- distance of the mouse from the center sets the inset width (pixels)
+    local d0 = math.sqrt((m.sx - m.csx)^2 + (m.sy - m.csy)^2)
+    local d1 = math.sqrt((lx - m.csx)^2 + (ly - m.csy)^2)
+    local upp = R.unitsPerPixel(V, m.cz) / ps
+    local amount = max(0, (d0 - d1) * upp)
+    if snap then amount = snapv(amount) end
+    for vi, r in pairs(m.rig or {}) do
+      local o = mesh.verts[r.outer]
+      local dv = V3.sub(r.center, o)
+      local dl = V3.len(dv)
+      local t = dl > 1e-6 and min(0.95, amount / dl) or 0
+      mesh.verts[vi] = V3.add(o, V3.scale(dv, t))
+    end
+    m.info = string.format("Inset: %.1f px  (move toward the center)", amount)
+  end
+  -- mirror twins follow
+  if m.twins then
+    for vi, t in pairs(m.twins) do
+      local p = mesh.verts[vi]
+      mesh.verts[t] = { -p[1], p[2], p[3] }
+    end
   end
   sceneChanged()
 end
@@ -1555,7 +1842,8 @@ local function newPlacement(size)
   return { ceil(mx[1]) + 4 + ceil(size / 2), 0, 0 }
 end
 
-local PRIM_NAMES = { cube = "Cube", plane = "Plane", cylinder = "Cylinder" }
+local PRIM_NAMES = { cube = "Cube", plane = "Plane", cylinder = "Cylinder", sphere = "Sphere",
+  cone = "Cone", pyramid = "Pyramid", torus = "Torus" }
 
 -- Unwrap new faces. When they do not fit, the texture canvas grows (bottom /
 -- right, existing pixels stay where they are) until they do.
@@ -2128,22 +2416,118 @@ end
 function X.armLoopCut()
   if not needActive() then return end
   if S.mode ~= "edit" then setMode("edit") end
-  S.loopCut = true
-  say("Loop Cut: click an edge - the faces across it are cut in the middle (Esc cancels)")
+  S.loopCut = { cuts = S.loopCuts or 1 }
+  say("Loop Cut: hover an edge, wheel = number of cuts, click to cut (Esc cancels)")
   sceneChanged()
 end
 
+-- preview segments (screen space) for the edge under the mouse
+function X.loopCutHover(lx, ly)
+  local lc = S.loopCut
+  if not lc or not S.V then return end
+  local key = pickEdge(lx, ly, 14)
+  lc.key = key
+  lc.segs = {}
+  if not key then return end
+  local ps = S.ps
+  for _, sg in ipairs(M.loopCutPreview(S.mesh, key, activeFilter(), lc.cuts)) do
+    local ax, ay = R.project(S.V, sg[1])
+    local bx, by = R.project(S.V, sg[2])
+    if ax and bx then lc.segs[#lc.segs+1] = { ax * ps, ay * ps, bx * ps, by * ps } end
+  end
+end
+
 function X.doLoopCut(lx, ly)
+  local cuts = S.loopCut and S.loopCut.cuts or 1
   S.loopCut = nil
+  S.loopCuts = cuts
   local key = pickEdge(lx, ly, 14)
   if not key then say("No edge there"); return end
-  local edges = M.loopCut(S.mesh, key, activeFilter())
+  local edges = M.loopCut(S.mesh, key, activeFilter(), cuts)
   if not edges or next(edges) == nil then say("That edge has no quads to cut across"); return end
   setSelMode("edge")
   S.sel.edges = edges
   S.sel.verts = {}
-  commitMesh("Loop cut")
+  commitMesh(cuts > 1 and ("Loop cut x" .. cuts) or "Loop cut")
   say("Loop cut - painted pixels stay where they were")
+end
+
+-- the faces an edit operation works on (face mode: selected; else faces whose
+-- vertices are all selected)
+function X.selectedFaces()
+  local faces = {}
+  if S.sel.mode == "face" then
+    for fi in pairs(S.sel.faces) do if S.mesh.faces[fi] then faces[fi] = true end end
+  else
+    local vs = M.selectedVerts(S.mesh, S.sel)
+    for fi, f in ipairs(S.mesh.faces) do
+      if f.o == S.active then
+        local all = true
+        for _, vi in ipairs(f.v) do if not vs[vi] then all = false break end end
+        if all then faces[fi] = true end
+      end
+    end
+  end
+  return faces
+end
+
+function X.opInset()
+  if not needActive() then return end
+  if S.mode ~= "edit" then say("Inset works in Edit Mode (Tab)"); return end
+  local faces = X.selectedFaces()
+  if next(faces) == nil then say("Select faces to inset"); return end
+  local backup = M.copy(S.mesh)
+  local inner, rig = M.inset(S.mesh, faces)
+  setSelMode("face")
+  S.sel.faces = inner
+  startModal("inset", { backup = backup, label = "Inset" })
+  if S.modal then S.modal.rig = rig end
+end
+
+function X.opSubdivide()
+  if not needActive() or S.mode ~= "edit" then return end
+  local faces = X.selectedFaces()
+  if next(faces) == nil then
+    for fi, f in ipairs(S.mesh.faces) do if f.o == S.active then faces[fi] = true end end
+  end
+  local out = M.subdivide(S.mesh, faces)
+  setSelMode("face")
+  S.sel.faces = out
+  commitMesh("Subdivide")
+  say("Subdivided - painted pixels stay in place")
+end
+
+function X.opTriangulate()
+  if not needActive() or S.mode ~= "edit" then return end
+  local faces = X.selectedFaces()
+  if next(faces) == nil then say("Select faces to triangulate"); return end
+  S.sel.faces = M.triangulate(S.mesh, faces)
+  commitMesh("Triangulate")
+end
+
+function X.opSymmetrize()
+  if not needActive() then return end
+  local n = M.symmetrize(S.mesh, S.active, 1)
+  S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
+  local remap = M.pruneObjects(S.mesh)
+  fixActiveAfterRemap(remap)
+  commitMesh("Symmetrize")
+  say("Symmetrized: the -X side now mirrors the +X side (" .. n .. " faces, sharing their pixels)")
+end
+
+function X.toggleMirror()
+  S.mirror = not S.mirror
+  say(S.mirror and "Mirror X on: edits and painting are mirrored across the red axis" or "Mirror X off")
+  sceneChanged()
+end
+
+function X.setGrid(step)
+  local steps = { 0.5, 1, 2, 4, 8, 16 }
+  local i = 2
+  for k, v in ipairs(steps) do if v == S.gridStep then i = k end end
+  i = max(1, min(#steps, i + step))
+  S.gridStep = steps[i]
+  say("Snap step: " .. S.gridStep .. " px")
 end
 
 local function setMode(mode)
@@ -2159,6 +2543,13 @@ local function setMode(mode)
       S.sel.obj = S.active
     end
     if S.active then S.objSel[S.active] = true end
+  end
+  if mode == "uvedit" then
+    if not activeObj() and S.mesh and #S.mesh.objects > 0 then S.active = next(S.objSel) or 1 end
+    -- faces selected in Edit Mode carry over
+    S.uvSel = {}
+    if S.mode == "edit" then for fi in pairs(X.selectedFaces()) do S.uvSel[fi] = true end end
+    S.uvView = nil
   end
   S.mode = mode
   S.menu = nil
@@ -2207,25 +2598,64 @@ end
 
 local function exportOBJ()
   if not needModel() then return end
-  local d = Dialog { title = "Export OBJ" }
-  d:file { id = "path", label = "File", save = true, filetypes = { "obj" }, filename = "model.obj" }
+  local d = Dialog { title = "Export Model" }
+  d:combobox { id = "fmt", label = "Format", option = prefs.exportFmt or "OBJ (+ MTL + PNG)",
+    options = { "OBJ (+ MTL + PNG)", "glTF (one file, texture inside)", "STL (shape only, 3D printing)", "PLY (+ PNG)" } }
+  d:file { id = "path", label = "File", save = true, filetypes = { "obj", "gltf", "stl", "ply" }, filename = "model" }
   d:number { id = "unit", label = "Pixels per unit", text = "16", decimals = 0 }
+  d:check { id = "hidden", label = "Hidden objects", text = "include", selected = false }
   d:button { id = "ok", text = "Export" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
-  if not d.data.ok then return end
-  local path = d.data.path
+  local data = d.data
+  if not data.ok then return end
+  local path = data.path
   if not path or path == "" then return end
-  if not path:lower():match("%.obj$") then path = path .. ".obj" end
-  local base = path:gsub("%.obj$", "")
+  prefs.exportFmt = data.fmt
+  local ext = data.fmt:match("^glTF") and "gltf" or data.fmt:match("^STL") and "stl" or data.fmt:match("^PLY") and "ply" or "obj"
+  path = path:gsub("%.[%w]+$", "")
+  local base = path
+  path = base .. "." .. ext
   local name = app.fs.fileTitle(path)
-  local obj = M.toOBJ(S.mesh, S.sprite.width, S.sprite.height, name, 1 / max(1, tonumber(d.data.unit) or 16))
-  local f = assert(io.open(path, "w")); f:write(obj); f:close()
-  f = assert(io.open(base .. ".mtl", "w")); f:write("newmtl texture\nKd 1 1 1\nmap_Kd " .. name .. ".png\n"); f:close()
-  local tex = Image(S.sprite.width, S.sprite.height, ColorMode.RGB)
+  local unit = 1 / max(1, tonumber(data.unit) or 16)
+  -- the exported mesh: visible objects only unless asked otherwise
+  local mesh = S.mesh
+  if not data.hidden then
+    local hid = hiddenSet()
+    if next(hid) then
+      mesh = M.copy(S.mesh)
+      local keep = {}
+      for _, f in ipairs(mesh.faces) do if not hid[f.o] then keep[#keep+1] = f end end
+      mesh.faces = keep
+    end
+  end
+  local W, H = S.sprite.width, S.sprite.height
+  local tex = Image(W, H, ColorMode.RGB)
   tex:drawSprite(S.sprite, (app.frame and app.frame.sprite == S.sprite) and app.frame.frameNumber or 1)
-  tex:saveAs(base .. ".png")
-  say("Exported " .. name .. ".obj / .mtl / .png")
+  local function write(p, text)
+    local f = assert(io.open(p, "wb")); f:write(text); f:close()
+  end
+  if ext == "obj" then
+    write(path, M.toOBJ(mesh, W, H, name, unit))
+    write(base .. ".mtl", "newmtl texture\nKd 1 1 1\nmap_Kd " .. name .. ".png\n")
+    tex:saveAs(base .. ".png")
+    say("Exported " .. name .. ".obj / .mtl / .png")
+  elseif ext == "gltf" then
+    local pngPath = app.fs.joinPath(app.fs.tempPath, "pixel3d_export.png")
+    tex:saveAs(pngPath)
+    local f = io.open(pngPath, "rb")
+    local png = f and f:read("a") or ""
+    if f then f:close() end
+    write(path, M.toGLTF(mesh, W, H, png, unit))
+    say("Exported " .. name .. ".gltf (texture inside, nearest filtering)")
+  elseif ext == "stl" then
+    write(path, M.toSTL(mesh, name, unit))
+    say("Exported " .. name .. ".stl")
+  else
+    write(path, M.toPLY(mesh, W, H, name .. ".png", unit))
+    tex:saveAs(base .. ".png")
+    say("Exported " .. name .. ".ply / .png")
+  end
 end
 
 local function buildModel(spr, shape, size, fillColor)
@@ -2432,9 +2862,15 @@ local HELP = {
   "          G R S, then X / Y / Z axis | click confirms | RMB / Esc cancel | Ctrl no snap",
   "          E extrude (faces or edges) | Shift+D duplicate | X delete | M merge | F fill face",
   "          N flip | P separate to new object | L linked | A all | U unwrap",
+  "          I inset | Ctrl+R loop cut (wheel = cuts) | Ctrl+T triangulate | Shift+X mirror X",
+  "          - / = snap step | Mesh menu: subdivide, symmetrize",
   "NAVIGATE  MMB / RMB drag orbit | Shift+drag pan | wheel zoom | the axis gizmo",
+  "          View > Trackpad Navigation: two fingers orbit, pinch zooms",
   "          numpad 1 / 3 / 7 front, right, top (Ctrl = opposite) | 5 persp | Home all | . selected",
-  "PAINT     B draw | E erase | G fill | I or Alt+click pick | [ ] or Ctrl+wheel size",
+  "PAINT     B draw | E erase | G fill (Shift = whole face) | I or Alt+click pick | L line",
+  "          U rect | Shift+U ellipse | R blur | Shift+B spray | Shift+click line | [ ] size",
+  "          uses Aseprite's brush (round, square, custom) | Shift+X mirror painting",
+  "UV        UV button: drag pieces (pixels follow) | R rotate | X Y flip | = - scale | L linked",
   "          paints on the active layer and frame | Ctrl+Z undo (shared with Aseprite)",
   "TEXTURE   the sprite in Aseprite's own canvas is the UV layout: draw there too.",
   "PANEL     drag the panel's outer edge to fit it to your layout.",
@@ -2452,6 +2888,7 @@ end
 -------------------------------------------------------------------------------
 local TIPS = {
   object = { "Object Mode", "Tab", "Work with whole objects: select, move, rotate, scale, duplicate. Every shape you add here is a separate object." },
+  uvedit = { "UV Editor", nil, "Shows where each face of the active object sits on the texture. Drag pieces to move them (pixels move along), R rotates, X / Y flip, = / - scale, L selects a connected island. Wheel zooms, right drag pans." },
   edit = { "Edit Mode", "Tab", "Edit the active object's vertices, edges and faces: extrude, merge, delete, make faces." },
   paint = { "Texture Paint", "Ctrl+Tab", "Paint pixels straight onto the model. Strokes go to the active Aseprite layer and frame." },
   vert = { "Vertex select", "1", "Click picks corners (vertices). Drag draws a box. Shift adds." },
@@ -2462,10 +2899,19 @@ local TIPS = {
   rotate = { "Rotate", "R", "Drag around the selection's center. Snaps to 15 degrees (Ctrl = free). X / Y / Z choose the axis." },
   scale = { "Scale", "S", "Drag away from the center to grow, toward it to shrink. X / Y / Z scale along one axis only." },
   extrude = { "Extrude", "E", "Pulls new geometry out of the selection: faces move out along their normal and get side walls, edges grow a new face. Drag in the view." },
-  draw = { "Draw", "B", "Paint with Aseprite's foreground color. [ and ] change the brush size." },
+  draw = { "Draw", "B", "Paints with Aseprite's foreground color and Aseprite's current brush (size, round / square, custom brushes). Ctrl+wheel or [ ] = size, Shift+click = line." },
   erase = { "Erase", "E", "Makes texture pixels transparent (shown as a checker)." },
-  fill = { "Fill", "G", "Fills the same-colored area inside one face's piece of the texture." },
+  fill = { "Fill", "G", "Fills the same-colored area inside one face. Shift+click (or faces selected in Edit Mode) replaces that color on the whole face(s)." },
   pick = { "Pick color", "I", "Takes the color under the cursor as the foreground color. Alt+click does the same with any tool." },
+  line = { "Line", "L", "Drag a straight line of pixels on one face. With the pencil, Shift+click draws a line from the last point." },
+  rect = { "Rectangle", "U", "Drag a pixel rectangle outline on one face." },
+  ellipse = { "Ellipse", "Shift+U", "Drag a pixel ellipse outline on one face." },
+  blur = { "Blur", "R", "Softens pixels under the brush (averages each pixel with its neighbours on the same face)." },
+  spray = { "Spray", "Shift+B", "Sprinkles random pixels of the foreground color around the cursor." },
+  inset = { "Inset", "I", "Makes a smaller copy of each selected face inside it, with a ring of new faces around. Move the mouse to set the width, click to confirm." },
+  loopcut = { "Loop Cut", "Ctrl+R", "Hover an edge to see the cut, mouse wheel sets how many cuts, click to cut. Painted pixels stay in place." },
+  mirror = { "Mirror X", "Shift+X", "Symmetry across the red X axis: moving vertices moves their mirror twins, painting paints both sides." },
+  magnet = { "Snap", "Ctrl inverts", "Moves snap to the grid step (- and = change it). Hold Ctrl to do the opposite of this button." },
   xray = { "X-Ray", "Z", "See through the model: lets you select vertices and edges on the back side." },
   shade = { "Shading", nil, "Simple lighting so the shape reads in 3D. Turn it off to see the texture's exact colors." },
   split = { "Split", nil, "Shrinks the panel to the right so Aseprite's canvas (the flat UV texture) stays visible on the left." },
@@ -2502,6 +2948,9 @@ local function menuItems(name)
       { text = "Front", key = "Num 1", action = function() setView(0, 0) end },
       { text = "Right", key = "Num 3", action = function() setView(90, 0) end },
       { text = "Top", key = "Num 7", action = function() setView(0, 89.9) end },
+      { text = "Trackpad Navigation", check = function() return prefs.trackpad end,
+        action = function() prefs.trackpad = not prefs.trackpad
+          say(prefs.trackpad and "Trackpad: two fingers orbit, Shift+two fingers pan, pinch zooms" or "Mouse navigation") end },
       { text = "Perspective", key = "Num 5", check = function() return not S.cam.ortho end,
         action = function() S.cam.ortho = not S.cam.ortho; sceneChanged() end },
       "-",
@@ -2511,6 +2960,8 @@ local function menuItems(name)
       { text = "Object list", check = function() return S.outlinerOpen end, action = function() S.outlinerOpen = not S.outlinerOpen; sceneChanged() end },
       { text = "Edges while painting", check = function() return S.paintWire end, action = function() S.paintWire = not S.paintWire; sceneChanged() end },
       { text = "Snap", key = "Ctrl inverts", check = function() return S.snap end, action = function() S.snap = not S.snap end },
+      { text = "Snap step: " .. (S.gridStep or 1) .. " px  (smaller)", key = "-", action = function() X.setGrid(-1) end, keep = true },
+      { text = "Snap step: " .. (S.gridStep or 1) .. " px  (bigger)", key = "=", action = function() X.setGrid(1) end, keep = true },
       "-",
     }
     for _, it in ipairs(pixelSizeItems()) do items[#items+1] = it end
@@ -2536,6 +2987,10 @@ local function menuItems(name)
       { text = "Cube" .. into, key = "Shift+A", action = function() opAddPrimitive("cube") end },
       { text = "Plane" .. into, action = function() opAddPrimitive("plane") end },
       { text = "Cylinder" .. into, action = function() opAddPrimitive("cylinder") end },
+      { text = "Sphere" .. into, action = function() opAddPrimitive("sphere") end },
+      { text = "Cone" .. into, action = function() opAddPrimitive("cone") end },
+      { text = "Pyramid" .. into, action = function() opAddPrimitive("pyramid") end },
+      { text = "Torus" .. into, action = function() opAddPrimitive("torus") end },
       "-",
       { text = "Size: " .. S.primSize .. " px  (smaller)", action = function() S.primSize = max(2, S.primSize - 2) end, keep = true },
       { text = "Size: " .. S.primSize .. " px  (bigger)", action = function() S.primSize = S.primSize + 2 end, keep = true },
@@ -2566,6 +3021,11 @@ local function menuItems(name)
       "-",
       { text = "Extrude", key = "E", action = function() opExtrude() end },
       { text = "Loop Cut", key = "Ctrl+R", action = X.armLoopCut },
+      { text = "Inset Faces", key = "I", action = X.opInset },
+      { text = "Subdivide", action = X.opSubdivide },
+      { text = "Triangulate Faces", key = "Ctrl+T", action = X.opTriangulate },
+      { text = "Symmetrize (+X to -X)", action = X.opSymmetrize },
+      { text = "Mirror X editing", key = "Shift+X", check = function() return S.mirror end, action = X.toggleMirror },
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
       { text = "Merge at Center", key = "M", action = opMerge },
       { text = "Make Face", key = "F", action = opMakeFace },
@@ -2573,6 +3033,24 @@ local function menuItems(name)
       { text = "Separate to New Object", key = "P", action = opSeparate },
       "-",
       { text = "Delete", key = "X", action = opDelete },
+    }
+  elseif name == "uvs" then
+    return {
+      { text = "Select All / None", key = "A", action = function() X.uvKey("a") end },
+      { text = "Select Linked", key = "L", action = function() X.uvKey("l") end },
+      "-",
+      { text = "Rotate 90", key = "R", action = function() X.uvApply("rot") end },
+      { text = "Flip Horizontal", key = "X", action = function() X.uvApply("flipx") end },
+      { text = "Flip Vertical", key = "Y", action = function() X.uvApply("flipy") end },
+      { text = "Scale x2", key = "=", action = function() X.uvApply("scale", 2) end },
+      { text = "Scale x0.5", key = "-", action = function() X.uvApply("scale", 0.5) end },
+      { text = "Nudge 1 px", key = "Arrows", action = function() end },
+      "-",
+      { text = "Reset to Pixel-Perfect", key = "U", action = X.uvReset },
+      { text = "Snap Corners to Pixels", action = X.uvSnap },
+      { text = "Smart Unwrap Object", action = function() opUnwrap("smart") end },
+      "-",
+      { text = "Fit View", key = "Home", action = X.uvFit },
     }
   elseif name == "uv" then
     return {
@@ -2598,7 +3076,7 @@ local function menuItems(name)
       { text = "Use This Sprite as Model", action = convertSprite },
       "-",
       { text = "Import OBJ...", action = function() Panel.importOBJ() end },
-      { text = "Export OBJ...", action = exportOBJ },
+      { text = "Export Model (OBJ, glTF, STL, PLY)...", action = exportOBJ },
       { text = "Snapshot View to New Sprite", action = snapshot },
       { text = "Render Turntable...", action = X.renderTurntable },
       "-",
@@ -2677,9 +3155,9 @@ local function button(gc, x, y, w, h, o)
   return x + w
 end
 
-local EDIT_TOOLS = { "select", "move", "rotate", "scale", "extrude" }
+local EDIT_TOOLS = { "select", "move", "rotate", "scale", "extrude", "inset", "loopcut" }
 local OBJECT_TOOLS = { "select", "move", "rotate", "scale" }
-local PAINT_TOOLS = { "draw", "erase", "fill", "pick" }
+local PAINT_TOOLS = { "draw", "erase", "fill", "pick", "line", "rect", "ellipse", "blur", "spray" }
 
 local function currentTool()
   if S.mode == "paint" then return S.paintTool end
@@ -2697,14 +3175,18 @@ local function drawShelf(gc)
   local y0 = HEADER_H
   gc.color = T.workspace
   gc:fillRect(Rectangle(0, y0, TOOL_W, S.ch - HEADER_H - STATUS_H))
+  if S.mode == "uvedit" then return end
   local tools = S.mode == "edit" and EDIT_TOOLS or (S.mode == "object" and OBJECT_TOOLS or PAINT_TOOLS)
   local y = y0 + 2
   local bw, bh = TOOL_W - 2, 22
   local cur = currentTool()
   for _, id in ipairs(tools) do
     local tid = id
-    button(gc, 1, y, bw, bh, { icon = id, style = "tool", active = cur == id, tip = TIPS[id],
-      action = function() setTool(tid) end })
+    local act = function() setTool(tid) end
+    if tid == "loopcut" then act = function() X.armLoopCut() end
+    elseif tid == "inset" then act = function() X.opInset() end end
+    button(gc, 1, y, bw, bh, { icon = id, style = "tool", active = cur == id or (tid == "loopcut" and S.loopCut),
+      tip = TIPS[id], action = act })
     y = y + bh
   end
 end
@@ -2716,7 +3198,7 @@ local function drawHeader(gc)
   local y, h = 2, BTN_H
   local x = 2
   -- mode buttons (Aseprite button set)
-  for _, md in ipairs({ { "object", "Object" }, { "edit", "Edit" }, { "paint", "Paint" } }) do
+  for _, md in ipairs({ { "object", "Object" }, { "edit", "Edit" }, { "paint", "Paint" }, { "uvedit", "UV" } }) do
     local mode = md[1]
     local w = textW(gc, md[2]) + 12
     x = button(gc, x, y, w, h, { label = md[2], style = "set", active = S.mode == mode, tip = TIPS[mode],
@@ -2735,6 +3217,7 @@ local function drawHeader(gc)
   local menus
   if S.mode == "edit" then menus = { "View", "Select", "Add", "Mesh", "UV" }
   elseif S.mode == "object" then menus = { "View", "Select", "Add", "Object" }
+  elseif S.mode == "uvedit" then menus = { "UVs" }
   else menus = { "View", "Brush" } end
   for _, name in ipairs(menus) do
     local mx = x
@@ -2771,13 +3254,13 @@ local function drawHeader(gc)
 
   if S.mode == "paint" then
     rx = rx - 8
-    rbutton(16, { label = "+", tip = TIPS.brushPlus, action = function() S.brush = min(32, S.brush + 1) end })
+    rbutton(16, { label = "+", tip = TIPS.brushPlus, action = function() X.setBrushSize(S.brush + 1) end })
     local label = "Size " .. S.brush
     local w = textW(gc, label) + 10
     rx = rx - w
     gc.color = T.btnText
     gc:fillText(label, rx + 5, y + (h - textH(gc)) // 2)
-    rbutton(16, { label = "-", tip = TIPS.brushMinus, action = function() S.brush = max(1, S.brush - 1) end })
+    rbutton(16, { label = "-", tip = TIPS.brushMinus, action = function() X.setBrushSize(S.brush - 1) end })
     rx = rx - 22
     local fg = app.fgColor
     part(gc, "sunken_normal", rx, y, 20, h, T.border)
@@ -2801,7 +3284,10 @@ local function statusHint()
   elseif S.mode == "edit" then
     return "1 2 3 vert/edge/face | Alt+click loop | G R S E | Tab object | MMB/RMB orbit"
   end
-  return "LMB paint | Alt+LMB pick | [ ] size | MMB/RMB orbit | Ctrl+Tab back"
+  if S.mode == "uvedit" then
+    return S.modalInfo or "Click / Shift+click faces | drag moves | R rotate | X Y flip | = - scale | L linked | A all | wheel zoom"
+  end
+  return "LMB paint | Alt+LMB pick | [ ] size | Shift+click line | Shift+X mirror | MMB/RMB orbit"
 end
 
 local function drawStatus(gc)
@@ -3120,6 +3606,8 @@ local function drawOverlay(gc, vx, vy)
   fillDots(gc, O.dotsSel, T.orange, 4, vx, vy)
   fillDots(gc, O.verts, T.vert, 4, vx, vy)
   fillDots(gc, O.vertsSel, T.orange, 5, vx, vy)
+  if S.loopCut and S.loopCut.segs then strokeSegs(gc, S.loopCut.segs, T.loopCut, 2, vx, vy) end
+  if S.mirror and S.mode ~= "object" then strokeSegs(gc, O.mirrorLine, T.axisX, 2, vx, vy) end
   if clipped then pcall(function() gc:restore() end) end
 end
 
@@ -3142,6 +3630,416 @@ local function drawGrip(gc)
   else gc:fillRect(Rectangle(0, 0, S.cw, 2)) end
 end
 
+-------------------------------------------------------------------------------
+-- UV editor (mode "uvedit"): the texture with the active object's faces on
+-- top. Drag pieces around, rotate 90 (R), flip (X / Y), scale (+ / -);
+-- the painted pixels always move with their faces.
+-------------------------------------------------------------------------------
+function X.uvFaces()
+  local list = {}
+  if not S.mesh or not S.active then return list end
+  for fi, f in ipairs(S.mesh.faces) do
+    if f.o == S.active and f.uv and #f.uv == #f.v then list[#list+1] = fi end
+  end
+  return list
+end
+
+function X.uvFit()
+  local vx, vy, vw, vh = viewport()
+  local W, H = S.sprite.width, S.sprite.height
+  local z = max(1, floor(min((vw - 40) / W, (vh - 40) / H)))
+  S.uvView = { zoom = z, ox = floor((vw - W * z) / 2), oy = floor((vh - H * z) / 2) }
+end
+
+function X.uvToScreen(u, v)
+  local vw = S.uvView
+  return vw.ox + u * vw.zoom, vw.oy + v * vw.zoom   -- viewport-local
+end
+
+function X.uvFromScreen(lx, ly)
+  local vw = S.uvView
+  return (lx - vw.ox) / vw.zoom, (ly - vw.oy) / vw.zoom
+end
+
+local function pointInPoly(px, py, pts)
+  local inside = false
+  local n = #pts
+  local j = n
+  for i = 1, n do
+    local xi, yi, xj, yj = pts[i][1], pts[i][2], pts[j][1], pts[j][2]
+    if ((yi > py) ~= (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi) + xi) then inside = not inside end
+    j = i
+  end
+  return inside
+end
+
+function X.uvFaceAt(lx, ly)
+  local u, v = X.uvFromScreen(lx, ly)
+  local list = X.uvFaces()
+  for i = #list, 1, -1 do
+    local f = S.mesh.faces[list[i]]
+    if pointInPoly(u, v, f.uv) then return list[i] end
+  end
+  -- small faces: nearest rect within 2 screen px
+  for i = #list, 1, -1 do
+    local r = M.uvRect(S.mesh.faces[list[i]])
+    if u >= r.x - 0.5 and v >= r.y - 0.5 and u <= r.x + r.w + 0.5 and v <= r.y + r.h + 0.5 then return list[i] end
+  end
+  return nil
+end
+
+-- faces connected through shared UV edges (same vertices and same UVs)
+function X.uvLinked(fi)
+  local mesh = S.mesh
+  local function ek(f, k)
+    local n = #f.v
+    local a, b = f.v[k], f.v[k % n + 1]
+    local ua, ub = f.uv[k], f.uv[k % n + 1]
+    if a > b then a, b, ua, ub = b, a, ub, ua end
+    return string.format("%d:%d:%.3f,%.3f:%.3f,%.3f", a, b, ua[1], ua[2], ub[1], ub[2])
+  end
+  local byEdge = {}
+  for _, gi in ipairs(X.uvFaces()) do
+    local g = mesh.faces[gi]
+    for k = 1, #g.v do
+      local key = ek(g, k)
+      byEdge[key] = byEdge[key] or {}
+      table.insert(byEdge[key], gi)
+    end
+  end
+  local out, stack = { [fi] = true }, { fi }
+  while #stack > 0 do
+    local cur = table.remove(stack)
+    local f = mesh.faces[cur]
+    for k = 1, #f.v do
+      for _, gi in ipairs(byEdge[ek(f, k)] or {}) do
+        if not out[gi] then out[gi] = true; stack[#stack+1] = gi end
+      end
+    end
+  end
+  return out
+end
+
+function X.uvSelRect(sel)
+  local x0, y0, x1, y1
+  for fi in pairs(sel) do
+    local f = S.mesh.faces[fi]
+    if f and f.uv then
+      local r = M.uvRect(f)
+      x0 = x0 and min(x0, r.x) or r.x; y0 = y0 and min(y0, r.y) or r.y
+      x1 = x1 and max(x1, r.x + r.w) or r.x + r.w; y1 = y1 and max(y1, r.y + r.h) or r.y + r.h
+    end
+  end
+  if not x0 then return nil end
+  return { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
+end
+
+-- transforms of the selection: fwd maps a UV point, inv maps a destination
+-- pixel back to its source pixel, rect gives the new bounding rect
+function X.uvXform(kind, R, a, b)
+  if kind == "move" then
+    return { fwd = function(u, v) return u + a, v + b end,
+             inv = function(x, y) return x - a, y - b end,
+             rect = { x = R.x + a, y = R.y + b, w = R.w, h = R.h } }
+  elseif kind == "rot" then  -- 90 degrees clockwise
+    return { fwd = function(u, v) return R.x + (R.h - (v - R.y)), R.y + (u - R.x) end,
+             inv = function(x, y) return R.x + (y - R.y), R.y + R.h - 1 - (x - R.x) end,
+             rect = { x = R.x, y = R.y, w = R.h, h = R.w } }
+  elseif kind == "flipx" then
+    return { fwd = function(u, v) return R.x + R.w - (u - R.x), v end,
+             inv = function(x, y) return R.x + R.w - 1 - (x - R.x), y end, rect = R }
+  elseif kind == "flipy" then
+    return { fwd = function(u, v) return u, R.y + R.h - (v - R.y) end,
+             inv = function(x, y) return x, R.y + R.h - 1 - (y - R.y) end, rect = R }
+  elseif kind == "scale" then
+    local k = a
+    return { fwd = function(u, v) return R.x + (u - R.x) * k, R.y + (v - R.y) * k end,
+             inv = function(x, y) return R.x + floor((x - R.x) / k), R.y + floor((y - R.y) / k) end,
+             rect = { x = R.x, y = R.y, w = max(1, floor(R.w * k + 0.5)), h = max(1, floor(R.h * k + 0.5)) } }
+  end
+end
+
+function X.uvApply(kind, a, b)
+  local sel = S.uvSel or {}
+  if next(sel) == nil then say("Select faces first (click, Shift+click, L = linked, A = all)"); return end
+  local R = X.uvSelRect(sel)
+  local xf = X.uvXform(kind, R, a, b)
+  local nr = xf.rect
+  local W, H = S.sprite.width, S.sprite.height
+  if nr.x < 0 or nr.y < 0 or nr.x + nr.w > W or nr.y + nr.h > H then say("That would leave the texture", true); return end
+  -- source pixel areas, per object
+  local srcRects, objs = {}, {}
+  for fi in pairs(sel) do
+    local f = S.mesh.faces[fi]
+    srcRects[f.o] = srcRects[f.o] or {}
+    table.insert(srcRects[f.o], M.uvRect(f))
+    objs[f.o] = true
+  end
+  for fi in pairs(sel) do
+    local f = S.mesh.faces[fi]
+    for k, uv in ipairs(f.uv) do
+      local u, v = xf.fwd(uv[1], uv[2])
+      f.uv[k] = { u, v }
+    end
+  end
+  local labels = { move = "Move UVs", rot = "Rotate UVs", flipx = "Flip UVs", flipy = "Flip UVs", scale = "Scale UVs" }
+  commitMesh(labels[kind], function()
+    local map = X.layerMap()
+    for oi in pairs(objs) do
+      local layer = map[S.mesh.objects[oi].uid]
+      if layer then
+        local rects = srcRects[oi]
+        local function inside(x, y)
+          for _, r in ipairs(rects) do
+            if x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h then return true end
+          end
+          return false
+        end
+        -- destination area = transformed rects
+        local dst = {}
+        for fi in pairs(sel) do
+          local f = S.mesh.faces[fi]
+          if f.o == oi then dst[#dst+1] = M.uvRect(f) end
+        end
+        for _, fr in ipairs(S.sprite.frames) do
+          local src = X.celImage(layer, fr)
+          local out = Image(src)
+          for _, r in ipairs(rects) do X.fillRect(out, r, 0) end
+          for _, r in ipairs(dst) do
+            for y = r.y, r.y + r.h - 1 do
+              for x = r.x, r.x + r.w - 1 do
+                local sx, sy = xf.inv(x, y)
+                sx, sy = floor(sx), floor(sy)
+                if inside(sx, sy) then out:drawPixel(x, y, src:getPixel(sx, sy)) end
+              end
+            end
+          end
+          X.setCelImage(layer, fr, out)
+        end
+      end
+    end
+  end)
+  app.refresh()
+end
+
+-- re-projects the selected faces pixel-perfectly where they are (fixes
+-- stretched or off-grid UVs, e.g. from imported models)
+function X.uvReset()
+  local sel = S.uvSel or {}
+  if next(sel) == nil then say("Select faces first"); return end
+  for fi in pairs(sel) do
+    local f = S.mesh.faces[fi]
+    local r = M.uvRect(f)
+    local pts = M.projectFace(S.mesh, f)
+    f.uv = {}
+    for k, p in ipairs(pts) do f.uv[k] = { p[1] + r.x, p[2] + r.y } end
+  end
+  commitMesh("Reset UVs")
+  say("Faces re-projected pixel-perfect (1 texel = 1 unit) at the same spot")
+end
+
+function X.uvSnap()
+  local sel = S.uvSel or {}
+  if next(sel) == nil then say("Select faces first"); return end
+  for fi in pairs(sel) do
+    for _, uv in ipairs(S.mesh.faces[fi].uv) do uv[1] = floor(uv[1] + 0.5); uv[2] = floor(uv[2] + 0.5) end
+  end
+  commitMesh("Snap UVs to pixels")
+end
+
+function X.uvDraw(gc, vx, vy, vw, vh)
+  if not S.uvView then X.uvFit() end
+  if S.sceneDirty or not S.uvImg then
+    if S.texDirty then refreshTexture() end
+    local img = Image(S.sprite.width, S.sprite.height, ColorMode.RGB)
+    local fr = (app.frame and app.frame.sprite == S.sprite) and app.frame.frameNumber or 1
+    img:drawSprite(S.sprite, fr)
+    S.uvImg = img
+    S.sceneDirty = false
+  end
+  local W, H = S.sprite.width, S.sprite.height
+  local z = S.uvView.zoom
+  gc.color = T.editorFace
+  gc:fillRect(Rectangle(vx, vy, vw, vh))
+  local pcl = pcall(function() gc:save(); gc:beginPath(); gc:rect(Rectangle(vx, vy, vw, vh)); gc:clip() end)
+  local ox, oy = vx + S.uvView.ox, vy + S.uvView.oy
+  -- checker under transparent pixels (4x4 texel cells)
+  local c1, c2 = Color { r = 200, g = 200, b = 200 }, Color { r = 150, g = 150, b = 150 }
+  local cell = 4
+  for cy = 0, H - 1, cell do
+    for cx = 0, W - 1, cell do
+      gc.color = (((cx + cy) // cell) % 2 == 0) and c1 or c2
+      gc:fillRect(Rectangle(ox + cx * z, oy + cy * z, min(cell, W - cx) * z, min(cell, H - cy) * z))
+    end
+  end
+  gc:drawImage(S.uvImg, Rectangle(0, 0, W, H), Rectangle(ox, oy, W * z, H * z))
+  -- pixel grid when zoomed in
+  if z >= 8 then
+    gc.color = Color { r = 0, g = 0, b = 0, a = 40 }
+    gc:beginPath()
+    for x = 0, W do gc:moveTo(ox + x * z + 0.5, oy); gc:lineTo(ox + x * z + 0.5, oy + H * z) end
+    for y = 0, H do gc:moveTo(ox, oy + y * z + 0.5); gc:lineTo(ox + W * z, oy + y * z + 0.5) end
+    gc:stroke()
+  end
+  gc.color = T.border
+  gc:strokeRect(Rectangle(ox - 1, oy - 1, W * z + 2, H * z + 2))
+  -- other objects' faces, faint
+  local function poly(f, dx, dy)
+    gc:beginPath()
+    for k, uv in ipairs(f.uv) do
+      local x, y = ox + (uv[1] + dx) * z, oy + (uv[2] + dy) * z
+      if k == 1 then gc:moveTo(x, y) else gc:lineTo(x, y) end
+    end
+    gc:closePath()
+  end
+  local hid = hiddenSet()
+  gc.color = Color { r = 255, g = 255, b = 255, a = 60 }
+  for _, f in ipairs(S.mesh.faces) do
+    if f.o ~= S.active and f.uv and not hid[f.o] then poly(f, 0, 0); gc:stroke() end
+  end
+  local d = S.drag
+  local mdx, mdy = 0, 0
+  if d and d.kind == "uvmove" then mdx, mdy = d.du, d.dv end
+  local sel = S.uvSel or {}
+  -- moving: show the pixels travelling with the selection
+  if d and d.kind == "uvmove" and (mdx ~= 0 or mdy ~= 0) then
+    local R = X.uvSelRect(sel)
+    if R then
+      gc.color = T.editorFace
+      gc:fillRect(Rectangle(ox + R.x * z, oy + R.y * z, R.w * z, R.h * z))
+      gc:drawImage(S.uvImg, Rectangle(R.x, R.y, R.w, R.h), Rectangle(ox + (R.x + mdx) * z, oy + (R.y + mdy) * z, R.w * z, R.h * z))
+    end
+  end
+  for _, fi in ipairs(X.uvFaces()) do
+    local f = S.mesh.faces[fi]
+    if sel[fi] then
+      poly(f, mdx, mdy)
+      gc.color = Color { r = 255, g = 150, b = 40, a = 70 }
+      gc:fill()
+      poly(f, mdx, mdy)
+      gc.color = T.orange
+      gc.strokeWidth = 2
+      gc:stroke()
+      gc.strokeWidth = 1
+    else
+      poly(f, 0, 0)
+      gc.color = Color { r = 255, g = 255, b = 255, a = 190 }
+      gc:stroke()
+    end
+  end
+  if d and d.kind == "uvbox" then
+    gc.color = Color { r = 255, g = 255, b = 255 }
+    gc:strokeRect(Rectangle(vx + min(d.x0, d.x1), vy + min(d.y0, d.y1), abs(d.x1 - d.x0) + 1, abs(d.y1 - d.y0) + 1))
+  end
+  if pcl then pcall(function() gc:restore() end) end
+end
+
+function X.uvDown(ev)
+  local lx, ly = S.mouse.lx, S.mouse.ly
+  if ev.button == MouseButton.RIGHT or ev.button == MouseButton.MIDDLE or (ev.button == MouseButton.LEFT and ev.spaceKey) then
+    S.drag = { kind = "uvpan", x = ev.x, y = ev.y }
+    return
+  end
+  if ev.button ~= MouseButton.LEFT then return end
+  S.uvSel = S.uvSel or {}
+  local fi = X.uvFaceAt(lx, ly)
+  if fi and S.uvSel[fi] and not ev.shiftKey then
+    local u, v = X.uvFromScreen(lx, ly)
+    S.drag = { kind = "uvmove", u0 = u, v0 = v, du = 0, dv = 0 }
+    return
+  end
+  if fi then
+    if ev.shiftKey then
+      if S.uvSel[fi] then S.uvSel[fi] = nil else S.uvSel[fi] = true end
+    else
+      S.uvSel = { [fi] = true }
+    end
+    local u, v = X.uvFromScreen(lx, ly)
+    S.drag = { kind = "uvmove", u0 = u, v0 = v, du = 0, dv = 0 }
+  else
+    if not ev.shiftKey then S.uvSel = {} end
+    S.drag = { kind = "uvbox", x0 = lx, y0 = ly, x1 = lx, y1 = ly }
+  end
+  requestPaint()
+end
+
+function X.uvMove(ev)
+  local d = S.drag
+  if not d then requestPaint(); return end
+  local lx, ly = S.mouse.lx, S.mouse.ly
+  if d.kind == "uvpan" then
+    S.uvView.ox = S.uvView.ox + (ev.x - d.x)
+    S.uvView.oy = S.uvView.oy + (ev.y - d.y)
+    d.x, d.y = ev.x, ev.y
+  elseif d.kind == "uvmove" then
+    local u, v = X.uvFromScreen(lx, ly)
+    d.du, d.dv = floor(u - d.u0 + 0.5), floor(v - d.v0 + 0.5)   -- whole pixels
+    S.modalInfo = "Move: " .. d.du .. ", " .. d.dv .. " px"
+  elseif d.kind == "uvbox" then
+    d.x1, d.y1 = lx, ly
+  end
+  requestPaint()
+end
+
+function X.uvUp(ev)
+  local d = S.drag
+  S.drag = nil
+  S.modalInfo = nil
+  if not d then return end
+  if d.kind == "uvmove" and (d.du ~= 0 or d.dv ~= 0) then
+    X.uvApply("move", d.du, d.dv)
+  elseif d.kind == "uvbox" then
+    local u0, v0 = X.uvFromScreen(min(d.x0, d.x1), min(d.y0, d.y1))
+    local u1, v1 = X.uvFromScreen(max(d.x0, d.x1), max(d.y0, d.y1))
+    for _, fi in ipairs(X.uvFaces()) do
+      local r = M.uvRect(S.mesh.faces[fi])
+      local cx, cy = r.x + r.w / 2, r.y + r.h / 2
+      if cx >= u0 and cx <= u1 and cy >= v0 and cy <= v1 then S.uvSel[fi] = true end
+    end
+  end
+  requestPaint()
+end
+
+function X.uvWheel(dy)
+  local vw = S.uvView
+  local lx, ly = S.mouse.lx, S.mouse.ly
+  local u, v = X.uvFromScreen(lx, ly)
+  local nz = max(1, min(64, dy > 0 and floor(vw.zoom / 1.5) or ceil(vw.zoom * 1.5)))
+  if nz == vw.zoom then nz = max(1, min(64, vw.zoom + (dy > 0 and -1 or 1))) end
+  vw.zoom = nz
+  vw.ox, vw.oy = floor(lx - u * nz), floor(ly - v * nz)
+  requestPaint()
+end
+
+function X.uvKey(k, shift, ctrl)
+  if k == "a" then
+    local all = {}
+    local any = next(S.uvSel or {}) ~= nil
+    if not any then for _, fi in ipairs(X.uvFaces()) do all[fi] = true end end
+    S.uvSel = all
+  elseif k == "l" then
+    local hov = X.uvFaceAt(S.mouse.lx, S.mouse.ly)
+    local start = hov or next(S.uvSel or {})
+    if start then
+      S.uvSel = S.uvSel or {}
+      for fi in pairs(X.uvLinked(start)) do S.uvSel[fi] = true end
+    end
+  elseif k == "r" then X.uvApply("rot")
+  elseif k == "x" then X.uvApply("flipx")
+  elseif k == "y" then X.uvApply("flipy")
+  elseif k == "equal" or k == "numpadadd" then X.uvApply("scale", 2)
+  elseif k == "minus" or k == "numpadsubtract" then X.uvApply("scale", 0.5)
+  elseif k == "home" then X.uvFit()
+  elseif k == "u" then X.uvReset()
+  elseif k == "arrowleft" then X.uvApply("move", shift and -8 or -1, 0)
+  elseif k == "arrowright" then X.uvApply("move", shift and 8 or 1, 0)
+  elseif k == "arrowup" then X.uvApply("move", 0, shift and -8 or -1)
+  elseif k == "arrowdown" then X.uvApply("move", 0, shift and 8 or 1)
+  else return false end
+  requestPaint()
+  return true
+end
+
 local function onPaint(ev)
   pcall(X.pushActiveLayer)
   local gc = ev.context
@@ -3150,7 +4048,10 @@ local function onPaint(ev)
   S.hits = {}
 
   local vx, vy, vw, vh = viewport()
-  if S.sprite and S.mesh then
+  if S.sprite and S.mesh and S.mode == "uvedit" then
+    X.uvDraw(gc, vx, vy, vw, vh)
+    drawOutliner(gc)
+  elseif S.sprite and S.mesh then
     updateDisplay()
     gc:drawImage(S.display, vx, vy)
     drawOverlay(gc, vx, vy)
@@ -3279,6 +4180,7 @@ local function onMouseDown(ev)
   end
 
   if not inViewport(x, y) or not S.mesh then return end
+  if S.mode == "uvedit" then X.uvDown(ev); return end
   local orbitBtn = ev.button == MouseButton.RIGHT or ev.button == MouseButton.MIDDLE
     or (ev.button == MouseButton.LEFT and ev.spaceKey)
   if orbitBtn then
@@ -3297,12 +4199,27 @@ local function onMouseDown(ev)
       return
     end
     if S.paintTool == "fill" then
-      if hitp then fillAt(hitp) end
+      if hitp then fillAt(hitp, ev.shiftKey) end
+      return
+    end
+    local shapeKind = (S.paintTool == "line" or S.paintTool == "rect" or S.paintTool == "ellipse") and S.paintTool or nil
+    if shapeKind then
+      if not (hitp and hitp.tx) then return end
+      beginStroke()
+      S.stroke.shape = { kind = shapeKind, face = hitp.face, tx = hitp.tx, ty = hitp.ty }
+      X.updateShape(lx, ly)
+      S.drag = { kind = "paint" }
+      requestPaint()
       return
     end
     beginStroke()
+    -- Shift+click: straight line from the last painted point
+    if ev.shiftKey and S.lastPaint then
+      paintLine(S.lastPaint[1], S.lastPaint[2], lx, ly)
+    else
+      paintLine(lx, ly, lx, ly)
+    end
     S.stroke.lastX, S.stroke.lastY = lx, ly
-    paintLine(lx, ly, lx, ly)
     S.drag = { kind = "paint" }
     requestPaint()
     return
@@ -3347,6 +4264,8 @@ local function onMouseMove(ev)
   S.hover = (S.mode == "paint" and inViewport(ev.x, ev.y)) and pickAt(lx, ly) or nil
 
   if S.modal then updateModal(lx, ly, ev.ctrlKey); return end
+  if S.mode == "uvedit" then X.uvMove(ev); return end
+  if S.loopCut and inViewport(ev.x, ev.y) then X.loopCutHover(lx, ly) end
 
   if d and d.kind == "gizmo" then
     if abs(ev.x - d.sx) + abs(ev.y - d.sy) > 3 then d.kind = "orbit" end
@@ -3393,8 +4312,12 @@ local function onMouseMove(ev)
     d.x1, d.y1 = lx, ly
     requestPaint()
   elseif d and d.kind == "paint" and S.stroke then
-    paintLine(S.stroke.lastX, S.stroke.lastY, lx, ly)
-    S.stroke.lastX, S.stroke.lastY = lx, ly
+    if S.stroke.shape then
+      X.updateShape(lx, ly)
+    else
+      paintLine(S.stroke.lastX, S.stroke.lastY, lx, ly)
+      S.stroke.lastX, S.stroke.lastY = lx, ly
+    end
     requestPaint()
   else
     requestPaint() -- hover feedback only, no re-render
@@ -3406,11 +4329,14 @@ local function onMouseUp(ev)
   local d = S.drag
   S.drag = nil
   if S.modal and S.modal.drag then confirmModal() return end
+  if d and d.kind:match("^uv") then S.drag = d; X.uvUp(ev); return end
   if not d then return end
   if d.kind == "gizmo" then d.action()
   elseif d.kind == "press" then clickSelect(d.x0, d.y0, d.shift)
   elseif d.kind == "box" then boxSelect(d)
-  elseif d.kind == "paint" then endStroke()
+  elseif d.kind == "paint" then
+    if S.stroke and not S.stroke.shape then S.lastPaint = { S.stroke.lastX, S.stroke.lastY } end
+    endStroke()
   elseif d.kind == "resize" then S.sceneDirty = true
   elseif d.kind == "orbit" or d.kind == "pan" then
     if S.lowres then S.lowres = false; S.sceneDirty = true end
@@ -3428,7 +4354,7 @@ local function onWheel(ev)
   setMouse(ev)
   if S.menu then return end
   local dy = ev.deltaY or 0
-  if dy == 0 then return end
+  if dy == 0 and not (prefs.trackpad and (ev.deltaX or 0) ~= 0) then return end
   -- scroll the object list when hovering it
   if S.mesh then
     local ox, oy, ow, oh = outlinerRect()
@@ -3438,8 +4364,33 @@ local function onWheel(ev)
       return
     end
   end
-  if ev.ctrlKey or ev.metaKey then
-    S.brush = max(1, min(32, S.brush + (dy > 0 and -1 or 1)))
+  if S.mode == "uvedit" and S.uvView then X.uvWheel(dy); return end
+  if S.loopCut then
+    S.loopCut.cuts = max(1, min(16, S.loopCut.cuts + (dy > 0 and -1 or 1)))
+    X.loopCutHover(S.mouse.lx, S.mouse.ly)
+    say("Loop Cut: " .. S.loopCut.cuts .. " cut(s) - click to cut")
+    requestPaint()
+    return
+  end
+  if prefs.trackpad and not (ev.ctrlKey or ev.metaKey) and ev.precise ~= false then
+    -- two-finger scroll orbits (Shift pans), pinch / Ctrl+scroll zooms
+    local dx = ev.deltaX or 0
+    lowresOn()
+    if ev.shiftKey then
+      local V = S.V
+      local upp = V and R.unitsPerPixel(V, S.cam.dist) or 0.1
+      local right = { math.cos(S.cam.yaw), 0, -math.sin(S.cam.yaw) }
+      S.cam.target = V3.add(S.cam.target, V3.add(V3.scale(right, dx * upp * 2), { 0, -dy * upp * 2, 0 }))
+    else
+      S.cam.yaw = S.cam.yaw - dx * 0.03
+      S.cam.pitch = max(-1.55, min(1.55, S.cam.pitch - dy * 0.03))
+    end
+    sceneChanged()
+    lowresOffLater()
+    return
+  end
+  if (ev.ctrlKey or ev.metaKey) and (S.mode == "paint" or not prefs.trackpad) then
+    X.setBrushSize(S.brush + (dy > 0 and -1 or 1))
     requestPaint()
   else
     lowresOn()
@@ -3490,13 +4441,20 @@ local function onKeyDown(ev)
   elseif k == "home" then frameModel(); sceneChanged()
   elseif k == "numpaddecimal" then frameSelected()
   elseif not S.mesh then handled = false
+  elseif S.mode == "uvedit" then
+    handled = X.uvKey(k, shift, ctrl)
   elseif S.mode == "paint" then
-    if k == "b" then S.paintTool = "draw"
+    if k == "b" and not shift then S.paintTool = "draw"
     elseif k == "e" then S.paintTool = "erase"
     elseif k == "g" then S.paintTool = "fill"
     elseif k == "i" then S.paintTool = "pick"
-    elseif k == "bracketleft" then S.brush = max(1, S.brush - 1)
-    elseif k == "bracketright" then S.brush = min(32, S.brush + 1)
+    elseif k == "l" then S.paintTool = "line"
+    elseif k == "u" then S.paintTool = shift and "ellipse" or "rect"
+    elseif k == "r" then S.paintTool = "blur"
+    elseif k == "b" and shift then S.paintTool = "spray"
+    elseif k == "x" and shift then X.toggleMirror()
+    elseif k == "bracketleft" then X.setBrushSize(S.brush - 1)
+    elseif k == "bracketright" then X.setBrushSize(S.brush + 1)
     elseif k == "z" then S.xray = not S.xray; sceneChanged()
     else handled = false end
   else
@@ -3506,7 +4464,10 @@ local function onKeyDown(ev)
     elseif k == "r" then startModal("rotate", { label = "Rotate" })
     elseif k == "s" then startModal("scale", { label = "Scale" })
     elseif k == "w" then setTool("select")
-    elseif k == "d" and shift then opDuplicate()
+    elseif k == "d" and (shift or ctrl) then opDuplicate()
+    elseif k == "x" and shift then X.toggleMirror()
+    elseif k == "minus" then X.setGrid(-1)
+    elseif k == "equal" then X.setGrid(1)
     elseif k == "x" or k == "delete" or k == "backspace" then opDelete()
     elseif k == "a" and shift then opAddPrimitive("cube")
     elseif k == "a" then selectAll()
@@ -3528,6 +4489,8 @@ local function onKeyDown(ev)
       elseif k == "f" then opMakeFace()
       elseif k == "p" then opSeparate()
       elseif k == "u" then opUnwrap("smart")
+      elseif k == "i" then X.opInset()
+      elseif k == "t" and ctrl then X.opTriangulate()
       elseif k == "r" and ctrl then X.armLoopCut()
       else handled = false end
     end
@@ -3570,7 +4533,7 @@ function Panel.open()
     mode = "object", editTool = "select", objectTool = "select", paintTool = "draw", brush = 1,
     pixelScale = tonumber(prefs.pixelScale) or 2,
     shading = true, xray = false, grid = true, snap = true, paintWire = false,
-    primSize = 16, gap = 2, outlinerOpen = true, outScroll = 0,
+    primSize = 16, gap = 2, outlinerOpen = true, outScroll = 0, gridStep = 1, mirror = false,
     cam = R.newCamera(), sel = emptySel("vert"), objSel = {},
     sceneDirty = true, texDirty = true, cw = 640, ch = 480, hits = {},
   }
@@ -3590,6 +4553,13 @@ function Panel.open()
     onmouseup = safe(onMouseUp),
     ondblclick = safe(onDblClick),
     onwheel = safe(onWheel),
+    ontouchmagnify = safe(function(ev)
+      if not S or not S.mesh or S.mode == "uvedit" then return end
+      lowresOn()
+      S.cam.dist = max(2, min(2000, S.cam.dist / (1 + (ev.magnification or 0))))
+      sceneChanged()
+      lowresOffLater()
+    end),
     onkeydown = safe(onKeyDown),
   }
   pcall(function()

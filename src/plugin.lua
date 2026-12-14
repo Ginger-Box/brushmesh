@@ -2,20 +2,22 @@
 -- Only registers a few menu commands. Nothing runs until you open the panel,
 -- and closing the panel removes every event listener it added.
 --
--- Updates: when the files in the extension folder change (build.txt gets a
--- new stamp), the code is reloaded the next time a Pixel 3D command runs, or
+-- Updates: when the files in the extension folder change (their sizes;
+-- build.txt is padded so every build differs), the code is reloaded the next time a Pixel 3D command runs, or
 -- within a few seconds while the panel is open. No reinstall or restart.
 
 local Panel
 local plugin_
 local loadedBuild
 
+-- build signature from file sizes: app.fs needs no file-access prompt
+-- (io.open would make Aseprite ask for permission)
 local function readBuild()
-  local f = io.open(app.fs.joinPath(plugin_.path, "build.txt"), "rb")
-  if not f then return nil end
-  local s = f:read("a")
-  f:close()
-  return s and (s:gsub("%s+$", "")) or nil
+  local parts = {}
+  for _, name in ipairs({ "plugin.lua", "mesh.lua", "render.lua", "panel.lua", "build.txt" }) do
+    parts[#parts+1] = tostring(app.fs.fileSize(app.fs.joinPath(plugin_.path, name)) or 0)
+  end
+  return table.concat(parts, ",")
 end
 
 local checkUpdate
@@ -62,6 +64,22 @@ function init(plugin)
   plugin_ = plugin
   loadModules()
 
+  -- the panel was open when Aseprite closed (or a developer "autoopen" file
+  -- sits in the extension folder): open it again once a sprite is shown
+  local devOpen = app.fs.isFile(app.fs.joinPath(plugin.path, "autoopen"))
+  if (plugin.preferences.reopen or devOpen) and Timer then
+    local tries = 0
+    local t
+    t = Timer { interval = 1.0, ontick = function()
+      tries = tries + 1
+      if (app.sprite and Panel and not Panel.isOpen()) or tries > 20 then
+        t:stop()
+        if app.sprite and Panel and not Panel.isOpen() then pcall(Panel.open) end
+      end
+    end }
+    t:start()
+  end
+
   plugin:newMenuGroup {
     id = "pixel3d_group",
     title = "Pixel 3D",
@@ -88,5 +106,7 @@ function init(plugin)
 end
 
 function exit(plugin)
+  -- remember whether the panel was open, to bring it back next time
+  pcall(function() plugin.preferences.reopen = (Panel and Panel.isOpen and Panel.isOpen()) and true or false end)
   if Panel then pcall(Panel.close) end
 end
