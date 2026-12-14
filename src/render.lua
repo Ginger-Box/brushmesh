@@ -323,7 +323,9 @@ function R.render(B, V, st)
   end
 
   local MeshLib = st.MeshLib
+  local hidden = st.hidden or {}
   for fi, f in ipairs(mesh.faces) do
+   if not hidden[f.o] then
     local n = MeshLib.faceNormal(mesh, f)
     local nx = n[1]*V.r[1] + n[2]*V.r[2] + n[3]*V.r[3]
     local ny = n[1]*V.u[1] + n[2]*V.u[2] + n[3]*V.u[3]
@@ -353,7 +355,7 @@ function R.render(B, V, st)
         sp[k] = { sx, sy, z, p[4], p[5] }
       end
       if sp then
-        opts.selected = st.editing and st.sel.mode == "face" and st.sel.faces[fi]
+        opts.selected = st.editing and st.sel.mode == "face" and st.sel.faces[fi] and f.o == st.active
         B.fshade[fi] = st._shade
         B.fsel[fi] = opts.selected and true or false
         local hasUV = f.uv ~= nil
@@ -363,54 +365,7 @@ function R.render(B, V, st)
         end
       end
     end
-  end
-
-  -- floor grid + axes
-  if st.showGrid then
-    local gcol = rgba(75, 75, 75)
-    local step, ext = 8, 64
-    for i = -ext, ext, step do
-      if i ~= 0 then
-        R.line3D(B, V, { i, 0, -ext }, { i, 0, ext }, gcol, false, 0.3)
-        R.line3D(B, V, { -ext, 0, i }, { ext, 0, i }, gcol, false, 0.3)
-      end
-    end
-    R.line3D(B, V, { -ext, 0, 0 }, { ext, 0, 0 }, rgba(160, 60, 70), false, 0.3)
-    R.line3D(B, V, { 0, 0, -ext }, { 0, 0, ext }, rgba(70, 100, 170), false, 0.3)
-  end
-
-  -- wireframe and vertices while modeling
-  if st.editing then
-    local wcol = rgba(20, 20, 24)
-    local scol = rgba(255, 150, 40)
-    local selV = st.selVerts or {}
-    local drawn = {}
-    for _, f in ipairs(mesh.faces) do
-      local n = #f.v
-      for k = 1, n do
-        local a, b = f.v[k], f.v[k % n + 1]
-        local key = a < b and (a * 1000003 + b) or (b * 1000003 + a)
-        if not drawn[key] then
-          drawn[key] = true
-          local col = (selV[a] and selV[b]) and scol or wcol
-          R.line3D(B, V, verts[a], verts[b], col, st.xray)
-        end
-      end
-    end
-    if st.sel.mode == "vert" then
-      for i, p in ipairs(verts) do
-        local sx, sy, z = R.project(V, p)
-        if sx then
-          local col = st.sel.verts[i] and scol or rgba(240, 240, 240)
-          local x, y = floor(sx), floor(sy)
-          local zz = st.xray and nil or z
-          plot(B, x, y, zz, col, 0.3)
-          plot(B, x + 1, y, zz, col, 0.3)
-          plot(B, x, y + 1, zz, col, 0.3)
-          plot(B, x + 1, y + 1, zz, col, 0.3)
-        end
-      end
-    end
+   end
   end
 end
 
@@ -427,22 +382,16 @@ function R.toImage(B, img)
   img.bytes = table.concat(parts)
 end
 
--- nearest visible vertex to buffer point (bx,by) within radius (buffer px)
-function R.pickVertex(B, V, mesh, bx, by, radius, xray)
+-- nearest visible vertex to buffer point (bx,by) within radius (buffer px);
+-- `allow` (optional) is a set of vertex indices that may be picked
+function R.pickVertex(B, V, mesh, bx, by, radius, xray, allow)
   local best, bestD = nil, radius * radius
   for i, p in ipairs(mesh.verts) do
-    local sx, sy, z = R.project(V, p)
-    if sx then
-      local d = (sx - bx)^2 + (sy - by)^2
-      if d <= bestD then
-        local visible = true
-        if not xray then
-          local ix, iy = floor(sx), floor(sy)
-          if ix >= 0 and iy >= 0 and ix < B.w and iy < B.h then
-            visible = z <= B.depth[iy * B.w + ix + 1] + 0.5
-          end
-        end
-        if visible then best, bestD = i, d end
+    if not allow or allow[i] then
+      local sx, sy, z = R.project(V, p)
+      if sx then
+        local d = (sx - bx)^2 + (sy - by)^2
+        if d <= bestD and (xray or R.depthOK(B, sx, sy, z, 0.5)) then best, bestD = i, d end
       end
     end
   end
@@ -455,7 +404,241 @@ function R.vertexVisible(B, V, p, xray)
   if xray then return true, sx, sy end
   local ix, iy = floor(sx), floor(sy)
   if ix < 0 or iy < 0 or ix >= B.w or iy >= B.h then return false end
-  return z <= B.depth[iy * B.w + ix + 1] + 0.5, sx, sy
+  return R.depthOK(B, sx, sy, z, 0.5), sx, sy
+end
+
+-- is a point at view depth z in front of (or on) what the buffer shows?
+-- Checks the cell and its neighbours so points on silhouettes stay visible.
+function R.depthOK(B, sx, sy, z, bias)
+  local W, H, depth = B.w, B.h, B.depth
+  local ix, iy = floor(sx), floor(sy)
+  local tol = bias + z * 0.02
+  for dy = -1, 1 do
+    local y = iy + dy
+    if y >= 0 and y < H then
+      for dx = -1, 1 do
+        local x = ix + dx
+        if x >= 0 and x < W and z <= depth[y * W + x + 1] + tol then return true end
+      end
+    end
+  end
+  return false
+end
+
+-------------------------------------------------------------------------------
+-- overlay: grid, wireframe and vertices are not drawn into the chunky pixel
+-- buffer (where thin lines break up) but returned as crisp screen-space
+-- segments in canvas units. They are still hidden behind faces using the
+-- buffer's depth.
+-------------------------------------------------------------------------------
+-- clip segment (x0,y0)-(x1,y1) to [0,W]x[0,H]; returns t0, t1 or nil
+local function clipT(x0, y0, x1, y1, W, H)
+  local t0, t1 = 0, 1
+  local dx, dy = x1 - x0, y1 - y0
+  local function edge(p, q)
+    if p == 0 then return q >= 0 end
+    local r = q / p
+    if p < 0 then
+      if r > t1 then return false end
+      if r > t0 then t0 = r end
+    else
+      if r < t0 then return false end
+      if r < t1 then t1 = r end
+    end
+    return true
+  end
+  if edge(-dx, x0) and edge(dx, W - x0) and edge(-dy, y0) and edge(dy, H - y0) then
+    return t0, t1
+  end
+  return nil
+end
+
+-- visible runs of a 3D segment; appends {x0,y0,x1,y1} (canvas units) to out
+function R.segmentRuns(B, V, p, q, ps, xray, bias, out)
+  local ax, ay, az = R.toView(V, p)
+  local bx, by, bz = R.toView(V, q)
+  if not V.ortho then
+    if az < NEAR and bz < NEAR then return end
+    if az < NEAR then
+      local t = (NEAR - az) / (bz - az)
+      ax, ay, az = ax + (bx-ax)*t, ay + (by-ay)*t, NEAR
+    elseif bz < NEAR then
+      local t = (NEAR - bz) / (az - bz)
+      bx, by, bz = bx + (ax-bx)*t, by + (ay-by)*t, NEAR
+    end
+  end
+  local x0, y0 = R.projectView(V, ax, ay, az)
+  local x1, y1 = R.projectView(V, bx, by, bz)
+  if not x0 or not x1 then return end
+  local W, H = B.w, B.h
+  local t0, t1 = clipT(x0, y0, x1, y1, W, H)
+  if not t0 then return end
+  local i0 = V.ortho and az or 1 / az
+  local i1 = V.ortho and bz or 1 / bz
+  local function at(t)
+    local x, y = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+    local iv = i0 + (i1 - i0) * t
+    return x, y, V.ortho and iv or 1 / iv
+  end
+  if xray then
+    local sx, sy = at(t0)
+    local ex, ey = at(t1)
+    out[#out+1] = { sx * ps, sy * ps, ex * ps, ey * ps }
+    return
+  end
+  local len = math.sqrt((x1 - x0)^2 + (y1 - y0)^2) * (t1 - t0) * ps
+  local n = max(1, ceil(len / 2))
+  if n > 3000 then n = 3000 end
+  local depth = B.depth
+  local runA, runB
+  for i = 0, n do
+    local t = t0 + (t1 - t0) * i / n
+    local x, y, z = at(t)
+    local ix, iy = floor(x), floor(y)
+    if ix >= W then ix = W - 1 end
+    if iy >= H then iy = H - 1 end
+    local vis = ix >= 0 and iy >= 0 and z <= depth[iy * W + ix + 1] + bias + z * 0.02
+    if vis then
+      if not runA then runA = t end
+      runB = t
+    elseif runA then
+      local sx, sy = at(runA)
+      local ex, ey = at(runB)
+      out[#out+1] = { sx * ps, sy * ps, ex * ps, ey * ps }
+      runA = nil
+    end
+  end
+  if runA then
+    local sx, sy = at(runA)
+    local ex, ey = at(runB)
+    out[#out+1] = { sx * ps, sy * ps, ex * ps, ey * ps }
+  end
+end
+
+--[[
+  st: mesh, MeshLib, editing, sel, active, hidden, xray, showGrid, objSel (object mode outline),
+      showVerts, showFaceDots, wireAll
+  Returns { grid = {segs}, axisX, axisZ, edges, edgesSel, verts, vertsSel, dots, dotsSel, outline }
+]]
+function R.overlay(B, V, st, ps)
+  local O = { grid = {}, axisX = {}, axisZ = {}, edges = {}, edgesSel = {},
+              verts = {}, vertsSel = {}, dots = {}, dotsSel = {}, outline = {}, outlineActive = {} }
+  local mesh, ML = st.mesh, st.MeshLib
+  if st.showGrid then
+    local step, ext = 8, 64
+    for i = -ext, ext, step do
+      if i ~= 0 then
+        R.segmentRuns(B, V, { i, 0, -ext }, { i, 0, ext }, ps, false, 0.3, O.grid)
+        R.segmentRuns(B, V, { -ext, 0, i }, { ext, 0, i }, ps, false, 0.3, O.grid)
+      end
+    end
+    R.segmentRuns(B, V, { -ext, 0, 0 }, { ext, 0, 0 }, ps, false, 0.3, O.axisX)
+    R.segmentRuns(B, V, { 0, 0, -ext }, { 0, 0, ext }, ps, false, 0.3, O.axisZ)
+  end
+  local hidden = st.hidden or {}
+  if st.editing then
+    local act = st.active
+    local function mine(f) return f.o == act and not hidden[f.o] end
+    local selV = st.selVerts or {}
+    local selE = st.sel.mode == "edge" and st.sel.edges or nil
+    for _, key in ipairs(ML.edgeList(mesh, mine)) do
+      local a, b = ML.edgeVerts(key)
+      local isSel
+      if selE then isSel = selE[key] else isSel = selV[a] and selV[b] end
+      R.segmentRuns(B, V, mesh.verts[a], mesh.verts[b], ps, st.xray, 0.15, isSel and O.edgesSel or O.edges)
+    end
+    if st.sel.mode == "vert" then
+      local used = ML.objectVerts(mesh, { [act] = true })
+      for i, p in ipairs(mesh.verts) do
+        if used[i] then
+          local vis, sx, sy = R.vertexVisible(B, V, p, st.xray)
+          if vis then
+            local t = st.sel.verts[i] and O.vertsSel or O.verts
+            t[#t+1] = { sx * ps, sy * ps }
+          end
+        end
+      end
+    elseif st.sel.mode == "face" then
+      for fi, f in ipairs(mesh.faces) do
+        if mine(f) then
+          local c = ML.faceCenter(mesh, f)
+          local vis, sx, sy = R.vertexVisible(B, V, c, st.xray)
+          if vis then
+            local t = st.sel.faces[fi] and O.dotsSel or O.dots
+            t[#t+1] = { sx * ps, sy * ps }
+          end
+        end
+      end
+    end
+  elseif st.wireAll then
+    local function vis(f) return not hidden[f.o] end
+    for _, key in ipairs(ML.edgeList(mesh, vis)) do
+      local a, b = ML.edgeVerts(key)
+      R.segmentRuns(B, V, mesh.verts[a], mesh.verts[b], ps, false, 0.15, O.edges)
+    end
+  end
+  -- object mode: pixel outline around the selected objects
+  if st.objSel and next(st.objSel) then
+    local faces, face, W, H = mesh.faces, B.face, B.w, B.h
+    local cls = {}
+    for fi, f in ipairs(faces) do
+      if st.objSel[f.o] then cls[fi] = (f.o == st.active) and 2 or 1 end
+    end
+    local function c(i) local fi = face[i]; return fi > 0 and cls[fi] or 0 end
+    local bx0, by0, bx1, by1 = math.huge, math.huge, -1, -1
+    for fi in pairs(cls) do
+      local fb = B.fbox[fi]
+      if fb then
+        bx0, by0 = min(bx0, fb[1]), min(by0, fb[2])
+        bx1, by1 = max(bx1, fb[3]), max(by1, fb[4])
+      end
+    end
+    for y = max(0, by0 - 1), min(H - 1, by1 + 1) do
+      local row = y * W
+      for x = max(0, bx0 - 1), min(W - 1, bx1 + 1) do
+        local i = row + x + 1
+        local a = c(i)
+        local r = x < W - 1 and c(i + 1) or 0
+        local d = y < H - 1 and c(i + W) or 0
+        if a ~= r then
+          local t = (max(a, r) == 2) and O.outlineActive or O.outline
+          t[#t+1] = { (x + 1) * ps - 1, y * ps, 2, ps }
+        end
+        if a ~= d then
+          local t = (max(a, d) == 2) and O.outlineActive or O.outline
+          t[#t+1] = { x * ps, (y + 1) * ps - 1, ps, 2 }
+        end
+        if x == 0 and a > 0 then
+          local t = a == 2 and O.outlineActive or O.outline
+          t[#t+1] = { 0, y * ps, 2, ps }
+        end
+        if y == 0 and a > 0 then
+          local t = a == 2 and O.outlineActive or O.outline
+          t[#t+1] = { x * ps, 0, ps, 2 }
+        end
+      end
+    end
+  end
+  return O
+end
+
+-- distance (buffer px) from point to the projected edge, and whether it is visible there
+function R.edgeDistance(B, V, p, q, bx, by, xray)
+  local ax, ay, az = R.project(V, p)
+  local cx, cy, cz = R.project(V, q)
+  if not ax or not cx then return math.huge end
+  local dx, dy = cx - ax, cy - ay
+  local l2 = dx*dx + dy*dy
+  local t = l2 > 1e-9 and ((bx - ax)*dx + (by - ay)*dy) / l2 or 0
+  if t < 0 then t = 0 elseif t > 1 then t = 1 end
+  local px, py = ax + dx*t, ay + dy*t
+  local d = math.sqrt((px - bx)^2 + (py - by)^2)
+  if not xray then
+    local z
+    if V.ortho then z = az + (cz - az) * t else z = 1 / (1/az + (1/cz - 1/az) * t) end
+    if not R.depthOK(B, px, py, z, 0.3) then return math.huge end
+  end
+  return d
 end
 
 return R

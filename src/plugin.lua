@@ -1,5 +1,5 @@
 -- Pixel 3D for Aseprite: entry point.
--- Only registers two menu commands. Nothing runs until you open the panel,
+-- Only registers a few menu commands. Nothing runs until you open the panel,
 -- and closing the panel removes every event listener it added.
 
 local Panel
@@ -31,6 +31,16 @@ function init(plugin)
     onclick = function()
       if not Panel then return end
       local ok2, e = pcall(Panel.toggle)
+      if not ok2 then app.alert("Pixel 3D: " .. tostring(e)) end
+    end,
+  }
+  plugin:newCommand {
+    id = "Pixel3DImportOBJ",
+    title = "Import OBJ...",
+    group = "pixel3d_group",
+    onclick = function()
+      if not Panel then return end
+      local ok2, e = pcall(Panel.importOBJ)
       if not ok2 then app.alert("Pixel 3D: " .. tostring(e)) end
     end,
   }

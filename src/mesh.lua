@@ -26,13 +26,13 @@ M.vec = { sub=sub, add=add, scale=scale, dot=dot, cross=cross, len=len, norm=nor
 -------------------------------------------------------------------------------
 -- basics
 -------------------------------------------------------------------------------
-function M.new() return { verts = {}, faces = {} } end
+function M.new() return { verts = {}, faces = {}, objects = {} } end
 
 function M.copy(mesh)
   local m = M.new()
   for i, v in ipairs(mesh.verts) do m.verts[i] = { v[1], v[2], v[3] } end
   for i, f in ipairs(mesh.faces) do
-    local nf = { v = {} }
+    local nf = { v = {}, o = f.o }
     for k, vi in ipairs(f.v) do nf.v[k] = vi end
     if f.uv then
       nf.uv = {}
@@ -40,6 +40,7 @@ function M.copy(mesh)
     end
     m.faces[i] = nf
   end
+  for i, o in ipairs(mesh.objects or {}) do m.objects[i] = { name = o.name, hidden = o.hidden } end
   return m
 end
 
@@ -64,10 +65,20 @@ function M.faceCenter(mesh, f)
   return scale(c, 1 / #f.v)
 end
 
--- vertices touched by the selection (vertex mode: the vertices; face mode: the faces' vertices)
+-- edges are keyed by their two vertex indices (smaller first)
+local EK = 1048576
+function M.ekey(a, b) if a < b then return a * EK + b end return b * EK + a end
+function M.edgeVerts(key) return key // EK, key % EK end
+
+-- vertices touched by the selection (vertex mode: the vertices; edge / face mode: their vertices)
 function M.selectedVerts(mesh, sel)
   local set = {}
-  if sel.mode == "face" then
+  if sel.mode == "edge" then
+    for key in pairs(sel.edges or {}) do
+      local a, b = key // EK, key % EK
+      if mesh.verts[a] and mesh.verts[b] then set[a] = true; set[b] = true end
+    end
+  elseif sel.mode == "face" then
     for fi in pairs(sel.faces) do
       local f = mesh.faces[fi]
       if f then for _, vi in ipairs(f.v) do set[vi] = true end end
@@ -164,13 +175,23 @@ function M.addCylinder(mesh, radius, height, segments)
   return added
 end
 
-function M.addPrimitive(mesh, kind, size)
+-- adds a primitive to object `oi`, moved by `offset` ({x,y,z}); returns the new face indices
+function M.addPrimitive(mesh, kind, size, oi, offset)
   size = size or 16
-  if kind == "cube" then return M.addCube(mesh, size, size, size)
-  elseif kind == "plane" then return M.addPlane(mesh, size, size)
-  elseif kind == "cylinder" then return M.addCylinder(mesh, size / 2, size, 8)
+  local firstV = #mesh.verts + 1
+  local added = {}
+  if kind == "cube" then added = M.addCube(mesh, size, size, size)
+  elseif kind == "plane" then added = M.addPlane(mesh, size, size)
+  elseif kind == "cylinder" then added = M.addCylinder(mesh, size / 2, size, 8)
   end
-  return {}
+  for _, fi in ipairs(added) do mesh.faces[fi].o = oi or 1 end
+  if offset then
+    for i = firstV, #mesh.verts do
+      local v = mesh.verts[i]
+      mesh.verts[i] = { v[1] + offset[1], v[2] + offset[2], v[3] + offset[3] }
+    end
+  end
+  return added
 end
 
 -------------------------------------------------------------------------------
@@ -215,7 +236,7 @@ function M.extrude(mesh, sel)
     for k = 1, #f.v do
       local a, b = f.v[k], f.v[k % #f.v + 1]
       if count[key(a, b)] == 1 then
-        mesh.faces[#mesh.faces+1] = { v = { a, b, dup[b], dup[a] } }
+        mesh.faces[#mesh.faces+1] = { v = { a, b, dup[b], dup[a] }, o = f.o }
       end
     end
   end
@@ -238,7 +259,7 @@ function M.duplicate(mesh, sel)
   local dup, nsel = {}, {}
   for _, fi in ipairs(faces) do
     local f = mesh.faces[fi]
-    local nf = { v = {} }
+    local nf = { v = {}, o = f.o }
     for k, vi in ipairs(f.v) do
       if not dup[vi] then
         local v = mesh.verts[vi]
@@ -257,13 +278,19 @@ function M.duplicate(mesh, sel)
   return nsel
 end
 
--- Delete: face mode deletes faces; vertex mode deletes faces that use a selected vertex.
+-- Delete: face mode deletes faces; edge mode faces using a selected edge;
+-- vertex mode faces that use a selected vertex.
 function M.delete(mesh, sel)
   local keep = {}
   for fi, f in ipairs(mesh.faces) do
     local kill = false
     if sel.mode == "face" then
       kill = sel.faces[fi] == true
+    elseif sel.mode == "edge" then
+      local n = #f.v
+      for k = 1, n do
+        if sel.edges[M.ekey(f.v[k], f.v[k % n + 1])] then kill = true break end
+      end
     else
       for _, vi in ipairs(f.v) do if sel.verts[vi] then kill = true break end end
     end
@@ -320,7 +347,7 @@ function M.merge(mesh, set)
 end
 
 -- Make a face from selected vertices (sorted around their center, facing `viewDir`).
-function M.makeFace(mesh, set, viewDir)
+function M.makeFace(mesh, set, viewDir, oi)
   local ids = {}
   for vi in pairs(set) do ids[#ids+1] = vi end
   if #ids < 3 then return nil end
@@ -342,7 +369,7 @@ function M.makeFace(mesh, set, viewDir)
     local pa, pb = sub(mesh.verts[a], c), sub(mesh.verts[b], c)
     return math.atan(dot(pa, v), dot(pa, u)) < math.atan(dot(pb, v), dot(pb, u))
   end)
-  mesh.faces[#mesh.faces+1] = { v = ids }
+  mesh.faces[#mesh.faces+1] = { v = ids, o = oi or 1 }
   -- make it face the camera
   if viewDir and dot(M.faceNormal(mesh, mesh.faces[#mesh.faces]), viewDir) > 0 then
     M.flip(mesh, { faces = { [#mesh.faces] = true } })
@@ -445,7 +472,16 @@ function M.unwrap(mesh, texW, texH, gap, mode)
   for fi, f in ipairs(mesh.faces) do
     local pts, w, h = M.projectFace(mesh, f)
     local r = M.uvRect(f)
-    local keep = mode == "smart" and r and r.w == w and r.h == h
+    -- imported (non pixel-aligned) UVs are kept as they are in smart mode
+    local foreign = false
+    if r and #f.uv == #f.v then
+      for _, uv in ipairs(f.uv) do
+        if math.abs(uv[1] - math.floor(uv[1] + 0.5)) > 1e-3 or math.abs(uv[2] - math.floor(uv[2] + 0.5)) > 1e-3 then
+          foreign = true break
+        end
+      end
+    end
+    local keep = mode == "smart" and r and (foreign or (r.w == w and r.h == h))
       and r.x >= 0 and r.y >= 0 and r.x + r.w <= texW and r.y + r.h <= texH
       and #f.uv == #f.v
     if keep then
@@ -481,6 +517,339 @@ function M.unwrap(mesh, texW, texH, gap, mode)
 end
 
 -------------------------------------------------------------------------------
+-- objects: every face has f.o = index into mesh.objects ({name, hidden}).
+-- Vertices are stored in world space; an object is simply a group of faces.
+-------------------------------------------------------------------------------
+function M.uniqueName(mesh, base)
+  local used = {}
+  for _, o in ipairs(mesh.objects) do used[o.name] = true end
+  if not used[base] then return base end
+  for i = 1, 999 do
+    local n = string.format("%s.%03d", base, i)
+    if not used[n] then return n end
+  end
+  return base
+end
+
+function M.addObject(mesh, name)
+  mesh.objects[#mesh.objects+1] = { name = M.uniqueName(mesh, name or "Object"), hidden = false }
+  return #mesh.objects
+end
+
+-- every face gets a valid object; a model from v0.1/v0.2 becomes one object
+function M.normalize(mesh)
+  mesh.objects = mesh.objects or {}
+  local need = false
+  for _, f in ipairs(mesh.faces) do
+    if type(f.o) ~= "number" or not mesh.objects[f.o] then need = true end
+  end
+  if need and #mesh.objects == 0 then M.addObject(mesh, "Model") end
+  for _, f in ipairs(mesh.faces) do
+    if type(f.o) ~= "number" or not mesh.objects[f.o] then f.o = 1 end
+  end
+end
+
+function M.objectVerts(mesh, objs)
+  local set = {}
+  for _, f in ipairs(mesh.faces) do
+    if objs[f.o] then for _, vi in ipairs(f.v) do set[vi] = true end end
+  end
+  return set
+end
+
+function M.objectFaceCount(mesh)
+  local n = {}
+  for _, f in ipairs(mesh.faces) do n[f.o] = (n[f.o] or 0) + 1 end
+  return n
+end
+
+-- drop objects without faces; returns old index -> new index
+function M.pruneObjects(mesh)
+  local cnt = M.objectFaceCount(mesh)
+  local remap, list = {}, {}
+  for i, o in ipairs(mesh.objects) do
+    if cnt[i] then list[#list+1] = o; remap[i] = #list end
+  end
+  mesh.objects = list
+  for _, f in ipairs(mesh.faces) do f.o = remap[f.o] or 1 end
+  return remap
+end
+
+function M.bounds(mesh, vset)
+  local mn = { math.huge, math.huge, math.huge }
+  local mx = { -math.huge, -math.huge, -math.huge }
+  local any = false
+  for vi, v in ipairs(mesh.verts) do
+    if not vset or vset[vi] then
+      any = true
+      for k = 1, 3 do
+        if v[k] < mn[k] then mn[k] = v[k] end
+        if v[k] > mx[k] then mx[k] = v[k] end
+      end
+    end
+  end
+  if not any then return nil end
+  return mn, mx
+end
+
+-- copies whole objects (new vertices, same UVs); returns the new object indices
+function M.duplicateObjects(mesh, objs)
+  local ids = {}
+  for oi in pairs(objs) do if mesh.objects[oi] then ids[#ids+1] = oi end end
+  table.sort(ids)
+  local newIds = {}
+  for _, oi in ipairs(ids) do
+    local no = M.addObject(mesh, mesh.objects[oi].name)
+    newIds[#newIds+1] = no
+    local dup = {}
+    local nf = #mesh.faces
+    for fi = 1, nf do
+      local f = mesh.faces[fi]
+      if f.o == oi then
+        local g = { v = {}, o = no }
+        for k, vi in ipairs(f.v) do
+          if not dup[vi] then
+            local v = mesh.verts[vi]
+            mesh.verts[#mesh.verts+1] = { v[1], v[2], v[3] }
+            dup[vi] = #mesh.verts
+          end
+          g.v[k] = dup[vi]
+        end
+        if f.uv then
+          g.uv = {}
+          for k, uv in ipairs(f.uv) do g.uv[k] = { uv[1], uv[2] } end
+        end
+        mesh.faces[#mesh.faces+1] = g
+      end
+    end
+  end
+  return newIds
+end
+
+function M.deleteObjects(mesh, objs)
+  local keep = {}
+  for _, f in ipairs(mesh.faces) do if not objs[f.o] then keep[#keep+1] = f end end
+  mesh.faces = keep
+  M.cleanup(mesh)
+  return M.pruneObjects(mesh)
+end
+
+-- move faces (set of face indices) into object `no`; vertices they share with
+-- faces that stay behind are duplicated so the two objects are independent
+function M.separateFaces(mesh, faceSet, no)
+  local stay = {}
+  for fi, f in ipairs(mesh.faces) do
+    if not faceSet[fi] then for _, vi in ipairs(f.v) do stay[vi] = true end end
+  end
+  local dup = {}
+  for fi in pairs(faceSet) do
+    local f = mesh.faces[fi]
+    if f then
+      f.o = no
+      for k, vi in ipairs(f.v) do
+        if stay[vi] then
+          if not dup[vi] then
+            local v = mesh.verts[vi]
+            mesh.verts[#mesh.verts+1] = { v[1], v[2], v[3] }
+            dup[vi] = #mesh.verts
+          end
+          f.v[k] = dup[vi]
+        end
+      end
+    end
+  end
+end
+
+-- split an object into its connected pieces; returns the new object indices
+function M.separateLoose(mesh, oi)
+  local parent = {}
+  local function find(x)
+    while parent[x] ~= x do parent[x] = parent[parent[x]]; x = parent[x] end
+    return x
+  end
+  local firstFace = {}
+  for fi, f in ipairs(mesh.faces) do
+    if f.o == oi then
+      parent[fi] = fi
+      for _, vi in ipairs(f.v) do
+        local other = firstFace[vi]
+        if other then
+          local a, b = find(fi), find(other)
+          if a ~= b then parent[a] = b end
+        else
+          firstFace[vi] = fi
+        end
+      end
+    end
+  end
+  local groups, order = {}, {}
+  for fi, f in ipairs(mesh.faces) do
+    if f.o == oi then
+      local r = find(fi)
+      if not groups[r] then groups[r] = {}; order[#order+1] = r end
+      groups[r][fi] = true
+    end
+  end
+  local newIds = {}
+  for i = 2, #order do
+    local no = M.addObject(mesh, mesh.objects[oi].name)
+    for fi in pairs(groups[order[i]]) do mesh.faces[fi].o = no end
+    newIds[#newIds+1] = no
+  end
+  return newIds
+end
+
+function M.joinObjects(mesh, objs, target)
+  for _, f in ipairs(mesh.faces) do if objs[f.o] then f.o = target end end
+  local remap = M.pruneObjects(mesh)
+  return remap[target]
+end
+
+-------------------------------------------------------------------------------
+-- edges
+-------------------------------------------------------------------------------
+-- unique edges of the faces that pass `faceFilter(f)` (or all): list of keys
+function M.edgeList(mesh, faceFilter)
+  local seen, list = {}, {}
+  for _, f in ipairs(mesh.faces) do
+    if not faceFilter or faceFilter(f) then
+      local n = #f.v
+      for k = 1, n do
+        local key = M.ekey(f.v[k], f.v[k % n + 1])
+        if not seen[key] then seen[key] = true; list[#list+1] = key end
+      end
+    end
+  end
+  return list
+end
+
+-- edge key -> list of faces, vertex -> list of edge keys
+function M.topology(mesh, faceFilter)
+  local edgeFaces, vertEdges = {}, {}
+  for fi, f in ipairs(mesh.faces) do
+    if not faceFilter or faceFilter(f) then
+      local n = #f.v
+      for k = 1, n do
+        local a, b = f.v[k], f.v[k % n + 1]
+        local key = M.ekey(a, b)
+        local ef = edgeFaces[key]
+        if not ef then
+          ef = {}; edgeFaces[key] = ef
+          vertEdges[a] = vertEdges[a] or {}; table.insert(vertEdges[a], key)
+          vertEdges[b] = vertEdges[b] or {}; table.insert(vertEdges[b], key)
+        end
+        ef[#ef+1] = fi
+      end
+    end
+  end
+  return edgeFaces, vertEdges
+end
+
+local function shareFace(edgeFaces, k1, k2)
+  for _, a in ipairs(edgeFaces[k1] or {}) do
+    for _, b in ipairs(edgeFaces[k2] or {}) do if a == b then return true end end
+  end
+  return false
+end
+
+-- edge loop through 4-valence vertices (Alt+click in Blender)
+function M.edgeLoop(mesh, start, faceFilter)
+  local edgeFaces, vertEdges = M.topology(mesh, faceFilter)
+  local res = { [start] = true }
+  local a, b = M.edgeVerts(start)
+  for _, from in ipairs({ { start, b }, { start, a } }) do
+    local cur, v = from[1], from[2]
+    for _ = 1, 10000 do
+      local es = vertEdges[v]
+      if not es or #es ~= 4 then break end
+      local nextE
+      for _, e in ipairs(es) do
+        if e ~= cur and not shareFace(edgeFaces, e, cur) then nextE = e break end
+      end
+      if not nextE or res[nextE] then break end
+      res[nextE] = true
+      local x, y = M.edgeVerts(nextE)
+      v = (x == v) and y or x
+      cur = nextE
+    end
+  end
+  return res
+end
+
+-- edge ring across quads; also returns the faces it crosses (a face loop)
+function M.edgeRing(mesh, start, faceFilter)
+  local edgeFaces = M.topology(mesh, faceFilter)
+  local edges, faces = { [start] = true }, {}
+  local function opposite(f, key)
+    if #f.v ~= 4 then return nil end
+    for k = 1, 4 do
+      if M.ekey(f.v[k], f.v[k % 4 + 1]) == key then
+        return M.ekey(f.v[(k + 1) % 4 + 1], f.v[(k + 2) % 4 + 1])
+      end
+    end
+    return nil
+  end
+  for _, fi0 in ipairs(edgeFaces[start] or {}) do
+    local cur, fi = start, fi0
+    for _ = 1, 10000 do
+      if faces[fi] then break end
+      local f = mesh.faces[fi]
+      local opp = opposite(f, cur)
+      if not opp then break end
+      faces[fi] = true
+      edges[opp] = true
+      local nextF
+      for _, g in ipairs(edgeFaces[opp] or {}) do if g ~= fi then nextF = g break end end
+      if not nextF then break end
+      cur, fi = opp, nextF
+    end
+  end
+  return edges, faces
+end
+
+-- extrude edges into new quads; returns the new edge keys and their vertices
+function M.extrudeEdges(mesh, keys, defaultObj)
+  local dup, nedges, nverts = {}, {}, {}
+  local function d(vi)
+    if not dup[vi] then
+      local v = mesh.verts[vi]
+      mesh.verts[#mesh.verts+1] = { v[1], v[2], v[3] }
+      dup[vi] = #mesh.verts
+      nverts[dup[vi]] = true
+    end
+    return dup[vi]
+  end
+  local list = {}
+  for key in pairs(keys) do list[#list+1] = key end
+  table.sort(list)
+  local nf = #mesh.faces
+  for _, key in ipairs(list) do
+    local a, b = M.edgeVerts(key)
+    if mesh.verts[a] and mesh.verts[b] then
+      -- find a face using the edge to get its winding and object
+      local order, o = nil, defaultObj or 1
+      for fi = 1, nf do
+        local f = mesh.faces[fi]
+        local n = #f.v
+        for k = 1, n do
+          local p, q = f.v[k], f.v[k % n + 1]
+          if p == a and q == b then order = "ab" elseif p == b and q == a then order = "ba" end
+        end
+        if order then o = f.o break end
+      end
+      local da, db = d(a), d(b)
+      if order == "ba" then
+        mesh.faces[#mesh.faces+1] = { v = { a, b, db, da }, o = o }
+      else
+        mesh.faces[#mesh.faces+1] = { v = { b, a, da, db }, o = o }
+      end
+      nedges[M.ekey(da, db)] = true
+    end
+  end
+  return nedges, nverts
+end
+
+-------------------------------------------------------------------------------
 -- serialization into sprite properties (plain nested number arrays: no
 -- 64K string limit, survives save/load, and is undoable by Aseprite)
 -------------------------------------------------------------------------------
@@ -496,9 +865,12 @@ function M.serialize(mesh)
     if f.uv then
       for _, uv in ipairs(f.uv) do a[#a+1] = uv[1]; a[#a+1] = uv[2] end
     end
+    a[#a+1] = f.o or 1
     faces[#faces+1] = a
   end
-  return { version = 1, verts = verts, faces = faces }
+  local names, hidden = {}, {}
+  for i, o in ipairs(mesh.objects or {}) do names[i] = o.name; hidden[i] = o.hidden and 1 or 0 end
+  return { version = 2, verts = verts, faces = faces, objects = names, hidden = hidden }
 end
 
 function M.deserialize(t)
@@ -508,6 +880,11 @@ function M.deserialize(t)
   end
   for i = 1, #t.verts, 3 do
     mesh.verts[#mesh.verts+1] = { t.verts[i] or 0, t.verts[i+1] or 0, t.verts[i+2] or 0 }
+  end
+  if type(t.objects) == "table" then
+    for i, name in ipairs(t.objects) do
+      mesh.objects[i] = { name = tostring(name), hidden = type(t.hidden) == "table" and t.hidden[i] == 1 }
+    end
   end
   local nv = #mesh.verts
   for _, a in ipairs(t.faces) do
@@ -529,22 +906,29 @@ function M.deserialize(t)
         f.uv[k] = { u, v }
       end
     end
-    if ok then mesh.faces[#mesh.faces+1] = f end
+    if ok then
+      local o = a[2 + n + (hasUV and 2 * n or 0) + 1]
+      if type(o) == "number" then f.o = math.floor(o) end
+      mesh.faces[#mesh.faces+1] = f
+    end
   end
+  M.normalize(mesh)
   return mesh
 end
 
 -------------------------------------------------------------------------------
--- OBJ export
+-- OBJ export (one "o" block per object) and import
 -------------------------------------------------------------------------------
+local function objName(s) return (tostring(s):gsub("%s", "_")) end
+
 function M.toOBJ(mesh, texW, texH, mtlName, unitScale)
   unitScale = unitScale or (1 / 16)
-  local out = { "# Pixel 3D export", "mtllib " .. mtlName .. ".mtl", "o model" }
+  local out = { "# Pixel 3D export", "mtllib " .. mtlName .. ".mtl" }
   for _, v in ipairs(mesh.verts) do
     out[#out+1] = string.format("v %.5f %.5f %.5f", v[1]*unitScale, v[2]*unitScale, v[3]*unitScale)
   end
   local vt, vn = 0, 0
-  local faceLines = {}
+  local blocks = {}
   for _, f in ipairs(mesh.faces) do
     local n = M.faceNormal(mesh, f)
     out[#out+1] = string.format("vn %.5f %.5f %.5f", n[1], n[2], n[3])
@@ -556,12 +940,123 @@ function M.toOBJ(mesh, texW, texH, mtlName, unitScale)
       vt = vt + 1
       parts[#parts+1] = vi .. "/" .. vt .. "/" .. vn
     end
-    faceLines[#faceLines+1] = table.concat(parts, " ")
+    local o = f.o or 1
+    blocks[o] = blocks[o] or {}
+    table.insert(blocks[o], table.concat(parts, " "))
   end
-  out[#out+1] = "usemtl texture"
-  out[#out+1] = "s off"
-  for _, l in ipairs(faceLines) do out[#out+1] = l end
+  for oi = 1, math.max(1, #mesh.objects) do
+    if blocks[oi] then
+      local o = mesh.objects[oi]
+      out[#out+1] = "o " .. objName(o and o.name or "model")
+      out[#out+1] = "usemtl texture"
+      out[#out+1] = "s off"
+      for _, l in ipairs(blocks[oi]) do out[#out+1] = l end
+    end
+  end
   return table.concat(out, "\n") .. "\n"
+end
+
+--[[
+  Parse OBJ text. Returns { objects = { {name, faces = { {v={xyz...}, uv={{u,v}}|nil} } } },
+  mtllib = name or nil }. Coordinates are raw (caller scales).
+]]
+function M.parseOBJ(text)
+  local V, VT = {}, {}
+  local objects = {}
+  local cur
+  local mtllib
+  local function begin(name)
+    cur = { name = name, faces = {} }
+    objects[#objects+1] = cur
+  end
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    line = line:gsub("\r", "")
+    local tag, rest = line:match("^%s*(%S+)%s*(.*)$")
+    if tag == "v" then
+      local x, y, z = rest:match("^(%S+)%s+(%S+)%s+(%S+)")
+      V[#V+1] = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 }
+    elseif tag == "vt" then
+      local u, v = rest:match("^(%S+)%s*(%S*)")
+      VT[#VT+1] = { tonumber(u) or 0, tonumber(v) or 0 }
+    elseif tag == "o" or (tag == "g" and (not cur or #cur.faces > 0)) then
+      begin(rest ~= "" and rest or "Object")
+    elseif tag == "mtllib" then
+      mtllib = rest
+    elseif tag == "f" then
+      if not cur then begin("Object") end
+      local fv, fuv, okUV = {}, {}, true
+      for tok in rest:gmatch("%S+") do
+        local a, b = tok:match("^(-?%d+)/?(-?%d*)")
+        local vi = tonumber(a)
+        if vi then
+          if vi < 0 then vi = #V + 1 + vi end
+          local p = V[vi]
+          if p then
+            fv[#fv+1] = p
+            local ti = tonumber(b)
+            if ti then
+              if ti < 0 then ti = #VT + 1 + ti end
+              if VT[ti] then fuv[#fuv+1] = VT[ti] else okUV = false end
+            else
+              okUV = false
+            end
+          end
+        end
+      end
+      if #fv >= 3 then
+        cur.faces[#cur.faces+1] = { v = fv, uv = (okUV and #fuv == #fv) and fuv or nil }
+      end
+    end
+  end
+  local list = {}
+  for _, o in ipairs(objects) do if #o.faces > 0 then list[#list+1] = o end end
+  return { objects = list, mtllib = mtllib }
+end
+
+--[[
+  Add parsed OBJ objects to `mesh`. opts: scale (units -> pixels), texW, texH,
+  useUV, floor (put on y=0 and center in x/z). Returns the new object indices.
+]]
+function M.addOBJ(mesh, parsed, opts)
+  local s = opts.scale or 16
+  -- bounds for placement
+  local mn = { math.huge, math.huge, math.huge }
+  local mx = { -math.huge, -math.huge, -math.huge }
+  for _, o in ipairs(parsed.objects) do
+    for _, f in ipairs(o.faces) do
+      for _, p in ipairs(f.v) do
+        for k = 1, 3 do
+          mn[k] = math.min(mn[k], p[k] * s); mx[k] = math.max(mx[k], p[k] * s)
+        end
+      end
+    end
+  end
+  local off = { 0, 0, 0 }
+  if opts.floor and mn[1] < math.huge then
+    off = { -(mn[1] + mx[1]) / 2 + (opts.x or 0), -mn[2], -(mn[3] + mx[3]) / 2 }
+  end
+  local ids = {}
+  for _, o in ipairs(parsed.objects) do
+    local oi = M.addObject(mesh, o.name)
+    ids[#ids+1] = oi
+    local map = {}
+    for _, f in ipairs(o.faces) do
+      local nf = { v = {}, o = oi }
+      for k, p in ipairs(f.v) do
+        if not map[p] then
+          mesh.verts[#mesh.verts+1] = { p[1] * s + off[1], p[2] * s + off[2], p[3] * s + off[3] }
+          map[p] = #mesh.verts
+        end
+        nf.v[k] = map[p]
+      end
+      if opts.useUV and f.uv then
+        nf.uv = {}
+        for k, t in ipairs(f.uv) do nf.uv[k] = { t[1] * opts.texW, (1 - t[2]) * opts.texH } end
+      end
+      mesh.faces[#mesh.faces+1] = nf
+    end
+  end
+  return ids
 end
 
 return M
