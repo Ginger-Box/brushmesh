@@ -83,6 +83,7 @@ local function loadTheme()
   T.outline = Color { r = 241, g = 136, b = 26 }
   T.outlineActive = Color { r = 255, g = 200, b = 90 }
   T.grid = Color { r = 255, g = 255, b = 255, a = 34 }
+  T.gridFar = Color { r = 255, g = 255, b = 255, a = 16 }
   T.axisX = Color { r = 235, g = 80, b = 95, a = 210 }
   T.axisZ = Color { r = 80, g = 135, b = 245, a = 210 }
   T.x = Color { r = 230, g = 70, b = 90 }
@@ -688,6 +689,7 @@ end
 
 -- forward: defined with the unwrap helpers below
 local fitUnwrap, growCanvas, fitMessage, movePiecesToLayers, syncLayerVisibility
+local setMode
 
 -- Saves the mesh as one undo step. Faces without UVs get a spot on the
 -- texture first (the canvas grows when needed) and are filled with the base
@@ -1977,6 +1979,113 @@ function fitMessage(ok, info, w, h)
   return nil
 end
 
+-- clipboard for whole objects (shape + painted pixels); lives while
+-- Aseprite runs, so objects can go from one model to another
+local CLIP
+
+function X.copyObjects()
+  if not needModel() then return end
+  local objs = {}
+  for oi in pairs(S.objSel) do objs[oi] = true end
+  if S.active then objs[S.active] = true end
+  if next(objs) == nil then say("Select objects to copy"); return end
+  local mesh = S.mesh
+  local frame = (app.frame and app.frame.sprite == S.sprite) and app.frame or S.sprite.frames[1]
+  local map = X.layerMap()
+  local clip = { objects = {}, verts = {}, faces = {} }
+  local objIdx, vmap = {}, {}
+  local order = {}
+  for oi in pairs(objs) do order[#order+1] = oi end
+  table.sort(order)
+  for _, oi in ipairs(order) do
+    local layer = map[mesh.objects[oi].uid]
+    clip.objects[#clip.objects+1] = { name = mesh.objects[oi].name,
+      img = layer and Image(X.celImage(layer, frame)) or nil }
+    objIdx[oi] = #clip.objects
+  end
+  for _, f in ipairs(mesh.faces) do
+    if objs[f.o] then
+      local nf = { v = {}, o = objIdx[f.o] }
+      for k, vi in ipairs(f.v) do
+        if not vmap[vi] then
+          local p = mesh.verts[vi]
+          clip.verts[#clip.verts+1] = { p[1], p[2], p[3] }
+          vmap[vi] = #clip.verts
+        end
+        nf.v[k] = vmap[vi]
+      end
+      if f.uv then
+        nf.uv = {}
+        for k, uv in ipairs(f.uv) do nf.uv[k] = { uv[1], uv[2] } end
+      end
+      clip.faces[#clip.faces+1] = nf
+    end
+  end
+  CLIP = clip
+  say("Copied " .. #clip.objects .. " object(s) - Ctrl+V pastes (here or in another model)")
+end
+
+function X.pasteObjects()
+  if not needModel() then return end
+  local clip = CLIP
+  if not clip then say("Nothing copied yet (Ctrl+C in Object Mode)"); return end
+  local mesh = S.mesh
+  if S.mode ~= "object" then setMode("object") end
+  local newObj = {}
+  for i, o in ipairs(clip.objects) do newObj[i] = M.addObject(mesh, o.name) end
+  local base = #mesh.verts
+  for _, p in ipairs(clip.verts) do mesh.verts[#mesh.verts+1] = { p[1], p[2], p[3] } end
+  local pasted = {}
+  for _, cf in ipairs(clip.faces) do
+    local f = { v = {}, o = newObj[cf.o] }
+    for k, vi in ipairs(cf.v) do f.v[k] = base + vi end
+    mesh.faces[#mesh.faces+1] = f
+    pasted[#pasted+1] = { fi = #mesh.faces, old = cf.uv, img = clip.objects[cf.o].img }
+  end
+  S.objSel = {}
+  for _, oi in ipairs(newObj) do S.objSel[oi] = true end
+  S.active = newObj[1]
+  -- after the new faces got their spot on the texture: bring the pixels along
+  S.afterCommit = function()
+    local map = X.layerMap()
+    local byLayer, order = {}, {}
+    for _, e in ipairs(pasted) do
+      local f = mesh.faces[e.fi]
+      local fn = e.old and e.img and f.uv and M.uvAffine(f.uv, e.old)
+      if fn then
+        local uid = mesh.objects[f.o].uid
+        if not byLayer[uid] then
+          byLayer[uid] = { layer = X.ensureObjLayer(f.o, map), list = {} }
+          order[#order+1] = uid
+        end
+        table.insert(byLayer[uid].list, { f = f, fn = fn, img = e.img })
+      end
+    end
+    for _, uid in ipairs(order) do
+      local L = byLayer[uid]
+      for _, fr in ipairs(S.sprite.frames) do
+        local out = X.celImage(L.layer, fr)
+        local W, H = out.width, out.height
+        for _, e in ipairs(L.list) do
+          local iw, ih = e.img.width, e.img.height
+          for _, r in ipairs(M.faceCover(e.f)) do
+            for x = r.x, r.x + r.w - 1 do
+              local u, v = e.fn(x + 0.5, r.y + 0.5)
+              local sx, sy = floor(u), floor(v)
+              if sx >= 0 and sy >= 0 and sx < iw and sy < ih and x >= 0 and r.y >= 0 and x < W and r.y < H then
+                out:drawPixel(x, r.y, e.img:getPixel(sx, sy))
+              end
+            end
+          end
+        end
+        X.setCelImage(L.layer, fr, out)
+      end
+    end
+  end
+  local ok = commitMesh("Paste objects")
+  if ok then say("Pasted " .. #newObj .. " object(s) in the same place - G moves them") end
+end
+
 local function opAddPrimitive(kind, params, place)
   if not needModel() then return end
   local mesh = S.mesh
@@ -2575,12 +2684,61 @@ function X.doLoopCut(lx, ly)
   S.loopCuts = cuts
   local key = pickEdge(lx, ly, 14)
   if not key then say("No edge there"); return end
-  local edges = M.loopCut(S.mesh, key, activeFilter(), cuts)
+  local backup = M.copy(S.mesh)
+  local filter = activeFilter()
+  local edges = M.loopCut(S.mesh, key, filter, cuts)
   if not edges or next(edges) == nil then say("That edge has no quads to cut across"); return end
   setSelMode("edge")
   S.sel.edges = edges
   S.sel.verts = {}
+  if cuts == 1 and S.V then
+    -- slide: the cut follows the mouse until the next click (like Blender)
+    local lo, hi = M.edgeVerts(key)
+    local ax, ay = R.project(S.V, backup.verts[lo])
+    local bx, by = R.project(S.V, backup.verts[hi])
+    local P, Q = backup.verts[lo], backup.verts[hi]
+    local len = V3.len(V3.sub(Q, P))
+    S.slide = { backup = backup, key = key, filter = filter, t = 0.5, x0 = lx, y0 = ly, len = len,
+      dx = ((bx or 0) - (ax or 0)) * S.ps, dy = ((by or 0) - (ay or 0)) * S.ps }
+    say("Slide the cut with the mouse, click to place it (Ctrl = free, Esc = middle)")
+    sceneChanged()
+    return
+  end
   commitMesh(cuts > 1 and ("Loop cut x" .. cuts) or "Loop cut")
+  say("Loop cut - painted pixels stay where they were")
+end
+
+function X.slideMove(lx, ly, ctrl)
+  local sl = S.slide
+  local d2 = sl.dx * sl.dx + sl.dy * sl.dy
+  local t = 0.5
+  if d2 > 1 then t = 0.5 + ((lx - sl.x0) * sl.dx + (ly - sl.y0) * sl.dy) / d2 end
+  t = max(0.02, min(0.98, t))
+  -- whole pixels along the edge unless Ctrl
+  if not ctrl and sl.len >= 2 then
+    local px = floor(t * sl.len + 0.5)
+    px = max(1, min(floor(sl.len) - 1, px))
+    t = px / sl.len
+  end
+  if t == sl.t then return end
+  sl.t = t
+  S.mesh = M.copy(sl.backup)
+  local edges = M.loopCut(S.mesh, sl.key, sl.filter, 1, t)
+  S.sel.edges = edges or {}
+  S.sel.verts = {}
+  S.modalInfo = string.format("Slide: %.0f%%", t * 100)
+  sceneChanged()
+end
+
+function X.slideEnd(keep)
+  local sl = S.slide
+  S.slide = nil
+  S.modalInfo = nil
+  if not keep then
+    S.mesh = M.copy(sl.backup)
+    S.sel.edges = M.loopCut(S.mesh, sl.key, sl.filter, 1, 0.5) or {}
+  end
+  commitMesh("Loop cut")
   say("Loop cut - painted pixels stay where they were")
 end
 
@@ -2662,7 +2820,7 @@ function X.setGrid(step)
   say("Snap step: " .. S.gridStep .. " px")
 end
 
-local function setMode(mode)
+function setMode(mode)
   if S.modal then confirmModal() end
   if mode == "edit" then
     if not activeObj() then
@@ -2990,6 +3148,8 @@ local HELP = {
   "          They all share one texture: this sprite. Click to select, Shift adds.",
   "          G R S move/rotate/scale | Shift+D duplicate | X delete | H hide | Alt+H unhide",
   "          Ctrl+J join | F2 rename | Shift+A add (next to the others)",
+  "          Ctrl+C / Ctrl+V copy and paste objects with their pixels (also into another model)",
+  "          after Add: the box bottom left changes sides, rings, size (wheel over a number)",
   "EDIT      1 vertex | 2 edge | 3 face | click / drag select (Shift adds) | Alt+click loop",
   "          G R S, then X / Y / Z axis | click confirms | RMB / Esc cancel | Ctrl no snap",
   "          E extrude (faces or edges) | Shift+D duplicate | X delete | M merge | F fill face",
@@ -3003,6 +3163,7 @@ local HELP = {
   "          U rect | Shift+U ellipse | R blur | Shift+B spray | Shift+click line | [ ] size",
   "          uses Aseprite's brush (round, square, custom) | Shift+X mirror painting",
   "UV        UV button: drag pieces (pixels follow) | R rotate | X Y flip | = - scale | L linked",
+  "          drag a white corner of a selected face to reshape it | UV menu: Pack Tight, styles",
   "          paints on the active layer and frame | Ctrl+Z undo (shared with Aseprite)",
   "TEXTURE   the sprite in Aseprite's own canvas is the UV layout: draw there too.",
   "PANEL     drag the panel's outer edge to fit it to your layout.",
@@ -3041,7 +3202,7 @@ local TIPS = {
   blur = { "Blur", "R", "Softens pixels under the brush (averages each pixel with its neighbours on the same face)." },
   spray = { "Spray", "Shift+B", "Sprinkles random pixels of the foreground color around the cursor." },
   inset = { "Inset", "I", "Makes a smaller copy of each selected face inside it, with a ring of new faces around. Move the mouse to set the width, click to confirm." },
-  loopcut = { "Loop Cut", "Ctrl+R", "Hover an edge to see the cut, mouse wheel sets how many cuts, click to cut. Painted pixels stay in place." },
+  loopcut = { "Loop Cut", "Ctrl+R", "Hover an edge to see the cut, mouse wheel sets how many cuts, click to cut. A single cut then slides with the mouse (whole pixels, Ctrl = free); click again to place it. Painted pixels stay in place." },
   mirror = { "Mirror X", "Shift+X", "Symmetry across the red X axis: moving vertices moves their mirror twins, painting paints both sides." },
   magnet = { "Snap", "Ctrl inverts", "Moves snap to the grid step (- and = change it). Hold Ctrl to do the opposite of this button." },
   xray = { "X-Ray", "Z", "See through the model: lets you select vertices and edges on the back side." },
@@ -3138,6 +3299,8 @@ local function menuItems(name)
       { text = "Scale", key = "S", action = function() startModal("scale", { label = "Scale" }) end },
       "-",
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
+      { text = "Copy", key = "Ctrl+C", action = function() X.copyObjects() end },
+      { text = "Paste (also into another model)", key = "Ctrl+V", action = function() X.pasteObjects() end },
       { text = "Join", key = "Ctrl+J", action = opJoin },
       { text = "Separate Loose Parts", action = opSeparateLoose },
       { text = "Rename", key = "F2", action = function() opRename() end },
@@ -3436,8 +3599,9 @@ local function statusHint()
   elseif S.mode == "edit" then
     return "1 2 3 vert/edge/face | Alt+click loop | G R S E | Tab object | MMB/RMB orbit"
   end
+  if S.slide then return (S.modalInfo or "Slide") .. "   move the mouse | click places | Esc = middle | Ctrl = free" end
   if S.mode == "uvedit" then
-    return S.modalInfo or "Click / Shift+click faces | drag moves | R rotate | X Y flip | = - scale | L linked | A all | wheel zoom"
+    return S.modalInfo or "Click / Shift+click faces | drag moves | drag a white corner to reshape | R rotate | X Y flip | = - scale | L linked | A all | wheel zoom"
   end
   return "LMB paint | Alt+LMB pick | [ ] size | Shift+click line | Shift+X mirror | MMB/RMB orbit"
 end
@@ -3747,6 +3911,7 @@ local function drawOverlay(gc, vx, vy)
     gc:rect(Rectangle(vx, vy, S.cw - vx, S.ch - vy - STATUS_H))
     gc:clip()
   end)
+  strokeSegs(gc, O.gridFar, T.gridFar, 1, vx, vy)
   strokeSegs(gc, O.grid, T.grid, 1, vx, vy)
   strokeSegs(gc, O.axisX, T.axisX, 1, vx, vy)
   strokeSegs(gc, O.axisZ, T.axisZ, 1, vx, vy)
@@ -4073,6 +4238,14 @@ function X.uvDraw(gc, vx, vy, vw, vh)
       gc.strokeWidth = 2
       gc:stroke()
       gc.strokeWidth = 1
+      -- corner handles
+      for _, uv in ipairs(f.uv) do
+        local hx, hy = ox + (uv[1] + mdx) * z, oy + (uv[2] + mdy) * z
+        gc.color = T.border
+        gc:fillRect(Rectangle(floor(hx) - 3, floor(hy) - 3, 7, 7))
+        gc.color = Color { r = 255, g = 255, b = 255 }
+        gc:fillRect(Rectangle(floor(hx) - 2, floor(hy) - 2, 5, 5))
+      end
     else
       poly(f, 0, 0)
       gc.color = Color { r = 255, g = 255, b = 255, a = 190 }
@@ -4094,6 +4267,34 @@ function X.uvDown(ev)
   end
   if ev.button ~= MouseButton.LEFT then return end
   S.uvSel = S.uvSel or {}
+  -- a corner of a selected face: drag just that corner (and the same corner
+  -- of neighbouring faces that share it)
+  local vw = S.uvView
+  local bestD, hitFi, hitK = 7 * 7
+  for fi2 in pairs(S.uvSel) do
+    local f = S.mesh.faces[fi2]
+    for k, uv in ipairs(f and f.uv or {}) do
+      local sx, sy = X.uvToScreen(uv[1], uv[2])
+      local d = (sx - lx) ^ 2 + (sy - ly) ^ 2
+      if d < bestD then bestD, hitFi, hitK = d, fi2, k end
+    end
+  end
+  if hitFi then
+    local f = S.mesh.faces[hitFi]
+    local vi, u0 = f.v[hitK], f.uv[hitK]
+    local targets = {}
+    for _, gi in ipairs(X.uvFaces()) do
+      local g = S.mesh.faces[gi]
+      for k, uv in ipairs(g.uv) do
+        if g.v[k] == vi and abs(uv[1] - u0[1]) < 1e-3 and abs(uv[2] - u0[2]) < 1e-3 then
+          targets[#targets+1] = { fi = gi, k = k }
+        end
+      end
+    end
+    S.drag = { kind = "uvvert", targets = targets, u0 = u0[1], v0 = u0[2], du = 0, dv = 0,
+      mu = (lx - vw.ox) / vw.zoom, mv = (ly - vw.oy) / vw.zoom }
+    return
+  end
   local fi = X.uvFaceAt(lx, ly)
   if fi and S.uvSel[fi] and not ev.shiftKey then
     local u, v = X.uvFromScreen(lx, ly)
@@ -4129,6 +4330,16 @@ function X.uvMove(ev)
     S.modalInfo = "Move: " .. d.du .. ", " .. d.dv .. " px"
   elseif d.kind == "uvbox" then
     d.x1, d.y1 = lx, ly
+  elseif d.kind == "uvvert" then
+    local u, v = X.uvFromScreen(lx, ly)
+    local du, dv = floor(u - d.mu + 0.5), floor(v - d.mv + 0.5)
+    if du ~= d.du or dv ~= d.dv then
+      d.du, d.dv = du, dv
+      for _, t in ipairs(d.targets) do
+        S.mesh.faces[t.fi].uv[t.k] = { d.u0 + du, d.v0 + dv }
+      end
+      S.modalInfo = "Corner: " .. du .. ", " .. dv .. " px"
+    end
   end
   requestPaint()
 end
@@ -4138,7 +4349,18 @@ function X.uvUp(ev)
   S.drag = nil
   S.modalInfo = nil
   if not d then return end
-  if d.kind == "uvmove" and (d.du ~= 0 or d.dv ~= 0) then
+  if d.kind == "uvvert" then
+    if d.du ~= 0 or d.dv ~= 0 then
+      local nu, nv = d.u0 + d.du, d.v0 + d.dv
+      if nu < 0 or nv < 0 or nu > S.sprite.width or nv > S.sprite.height then
+        for _, t in ipairs(d.targets) do S.mesh.faces[t.fi].uv[t.k] = { d.u0, d.v0 } end
+        say("That would leave the texture", true)
+      else
+        commitMesh("Move UV corner")
+        say("Corner moved: the face now shows that part of the texture")
+      end
+    end
+  elseif d.kind == "uvmove" and (d.du ~= 0 or d.dv ~= 0) then
     X.uvApply("move", d.du, d.dv)
   elseif d.kind == "uvbox" then
     local u0, v0 = X.uvFromScreen(min(d.x0, d.x1), min(d.y0, d.y1))
@@ -4346,6 +4568,7 @@ local function onMouseDown(ev)
     if ev.button == MouseButton.LEFT then confirmModal() else cancelModal() end
     return
   end
+  if S.slide then X.slideEnd(ev.button == MouseButton.LEFT); return end
 
   local side = ev.button == MouseButton.LEFT and gripAt(x, y)
   if side then
@@ -4457,6 +4680,7 @@ local function onMouseMove(ev)
 
   if S.modal then updateModal(lx, ly, ev.ctrlKey); return end
   if S.mode == "uvedit" then X.uvMove(ev); return end
+  if S.slide then X.slideMove(lx, ly, ev.ctrlKey or ev.metaKey); return end
   if S.loopCut and inViewport(ev.x, ev.y) then X.loopCutHover(lx, ly) end
 
   if d and d.kind == "gizmo" then
@@ -4617,7 +4841,9 @@ local function onKeyDown(ev)
   local handled = true
   hideTip()
 
-  if k == "escape" then
+  if S.slide and (k == "escape" or k == "enter" or k == "numpadenter") then
+    X.slideEnd(k ~= "escape")
+  elseif k == "escape" then
     if S.menu then S.menu = nil elseif S.modal then cancelModal()
     elseif S.loopCut then S.loopCut = nil; say("Cancelled") end
   elseif S.menu then
@@ -4671,7 +4897,9 @@ local function onKeyDown(ev)
     elseif k == "n" then opFlip()
     elseif k == "z" then S.xray = not S.xray; sceneChanged()
     elseif S.mode == "object" then
-      if k == "h" and alt then opHide(true)
+      if k == "c" and ctrl then X.copyObjects()
+      elseif k == "v" and ctrl then X.pasteObjects()
+      elseif k == "h" and alt then opHide(true)
       elseif k == "h" then opHide(false)
       elseif k == "j" and ctrl then opJoin()
       elseif k == "f2" then opRename()

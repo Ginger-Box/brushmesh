@@ -1579,30 +1579,80 @@ end
 -- Loop cut: split the ring of quads that crosses edge `start` in the middle.
 -- UVs are split too, so painted pixels stay exactly where they were.
 -- Returns the new loop's edge keys (or nil).
-function M.loopCut(mesh, start, faceFilter, cuts)
+-- slide (0..1, single cut only): where the cut sits between the two sides
+-- of the loop; 0.5 = middle. Every rung is measured from the same side.
+function M.loopCut(mesh, start, faceFilter, cuts, slide)
   cuts = math.max(1, math.floor(cuts or 1))
   local ringEdges, ringFaces = M.edgeRing(mesh, start, faceFilter)
   if not next(ringFaces) then return nil end
-  -- pts[key][k] = vertex at k/(cuts+1) from the edge's lower vertex index
+  local function orient(f)
+    for k = 1, 4 do
+      if ringEdges[M.ekey(f.v[k], f.v[k % 4 + 1])] and ringEdges[M.ekey(f.v[(k + 1) % 4 + 1], f.v[(k + 2) % 4 + 1])] then
+        local v = {}
+        for i = 0, 3 do v[i + 1] = f.v[(k - 1 + i) % 4 + 1] end
+        return k, v
+      end
+    end
+  end
+  -- origin side of every rung, spread from the start edge across the ring
+  local origin = {}
+  local byEdge = {}
+  for fi in pairs(ringFaces) do
+    local f = mesh.faces[fi]
+    if #f.v == 4 then
+      local k0, v = orient(f)
+      if k0 then
+        for _, key in ipairs({ M.ekey(v[1], v[2]), M.ekey(v[4], v[3]) }) do
+          byEdge[key] = byEdge[key] or {}
+          table.insert(byEdge[key], v)
+        end
+      end
+    end
+  end
+  do
+    local lo = M.edgeVerts(start)
+    origin[start] = lo
+    local queue = { start }
+    while #queue > 0 do
+      local e = table.remove(queue, 1)
+      local o = origin[e]
+      for _, v in ipairs(byEdge[e] or {}) do
+        local k12, k43 = M.ekey(v[1], v[2]), M.ekey(v[4], v[3])
+        if e == k12 and not origin[k43] then
+          origin[k43] = (o == v[1]) and v[4] or v[3]; queue[#queue+1] = k43
+        elseif e == k43 and not origin[k12] then
+          origin[k12] = (o == v[4]) and v[1] or v[2]; queue[#queue+1] = k12
+        end
+      end
+    end
+  end
+  local fracs = {}
+  for k = 1, cuts do fracs[k] = (cuts == 1 and slide) and slide or k / (cuts + 1) end
+  -- pts[key] = { {vid, frac from the origin}, ... } in order from the origin
   local pts = {}
   local function along(a, b)
     local key = M.ekey(a, b)
     if not pts[key] then
       local lo, hi = M.edgeVerts(key)
-      local p, q = mesh.verts[lo], mesh.verts[hi]
+      local o = origin[key] or lo
+      local other = (o == lo) and hi or lo
+      local p, q = mesh.verts[o], mesh.verts[other]
       local list = {}
       for k = 1, cuts do
-        local t = k / (cuts + 1)
+        local t = fracs[k]
         mesh.verts[#mesh.verts+1] = { p[1] + (q[1]-p[1])*t, p[2] + (q[2]-p[2])*t, p[3] + (q[3]-p[3])*t }
-        list[k] = #mesh.verts
+        list[k] = { #mesh.verts, t }
       end
-      pts[key] = list
+      pts[key] = { o = o, list = list }
     end
-    local list = pts[key]
-    if a < b then return list end
+    local e = pts[key]
     local r = {}
-    for k = #list, 1, -1 do r[#r+1] = list[k] end
-    return r
+    if a == e.o then
+      for k = 1, #e.list do r[k] = { e.list[k][1], e.list[k][2] } end
+    else
+      for k = #e.list, 1, -1 do r[#r+1] = { e.list[k][1], 1 - e.list[k][2] } end
+    end
+    return r   -- from a to b: { vid, fraction from a }
   end
   local function lerp2(u, v, t) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t } end
   local newEdges = {}
@@ -1610,27 +1660,26 @@ function M.loopCut(mesh, start, faceFilter, cuts)
   for fi = 1, nf do
     local f = mesh.faces[fi]
     if ringFaces[fi] and #f.v == 4 then
-      local k0
-      for k = 1, 4 do
-        if ringEdges[M.ekey(f.v[k], f.v[k % 4 + 1])] and ringEdges[M.ekey(f.v[(k + 1) % 4 + 1], f.v[(k + 2) % 4 + 1])] then k0 = k break end
-      end
+      local k0, v = orient(f)
       if k0 then
-        local v, uv = {}, f.uv and {} or nil
-        for i = 0, 3 do
-          v[i + 1] = f.v[(k0 - 1 + i) % 4 + 1]
-          if uv then uv[i + 1] = f.uv[(k0 - 1 + i) % 4 + 1] end
+        local uv
+        if f.uv then
+          uv = {}
+          for i = 0, 3 do uv[i + 1] = f.uv[(k0 - 1 + i) % 4 + 1] end
         end
-        -- columns: v1 -> v2 on one side, v4 -> v3 on the other
-        local A = { v[1] }; for _, x in ipairs(along(v[1], v[2])) do A[#A+1] = x end; A[#A+1] = v[2]
-        local B = { v[4] }; for _, x in ipairs(along(v[4], v[3])) do B[#B+1] = x end; B[#B+1] = v[3]
+        local la, lb = along(v[1], v[2]), along(v[4], v[3])
+        local A, B = { v[1] }, { v[4] }
         local UA, UB
-        if uv then
-          UA, UB = {}, {}
-          for k = 0, cuts + 1 do
-            UA[k + 1] = lerp2(uv[1], uv[2], k / (cuts + 1))
-            UB[k + 1] = lerp2(uv[4], uv[3], k / (cuts + 1))
+        if uv then UA, UB = { uv[1] }, { uv[4] } end
+        for k = 1, cuts do
+          A[#A+1] = la[k][1]; B[#B+1] = lb[k][1]
+          if uv then
+            UA[#UA+1] = lerp2(uv[1], uv[2], la[k][2])
+            UB[#UB+1] = lerp2(uv[4], uv[3], lb[k][2])
           end
         end
+        A[#A+1] = v[2]; B[#B+1] = v[3]
+        if uv then UA[#UA+1] = uv[2]; UB[#UB+1] = uv[3] end
         for k = 1, cuts + 1 do
           local g = { v = { A[k], A[k + 1], B[k + 1], B[k] }, o = f.o }
           if uv then g.uv = { UA[k], UA[k + 1], UB[k + 1], UB[k] } end
@@ -1653,10 +1702,9 @@ function M.loopCut(mesh, start, faceFilter, cuts)
         if nuv then nuv[#nuv+1] = f.uv[k] end
         if pts[M.ekey(a, b)] then
           changed = true
-          local list = along(a, b)
-          for i, x in ipairs(list) do
-            nv[#nv+1] = x
-            if nuv then nuv[#nuv+1] = lerp2(f.uv[k], f.uv[k % n + 1], i / (cuts + 1)) end
+          for _, x in ipairs(along(a, b)) do
+            nv[#nv+1] = x[1]
+            if nuv then nuv[#nuv+1] = lerp2(f.uv[k], f.uv[k % n + 1], x[2]) end
           end
         end
       end

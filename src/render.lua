@@ -545,12 +545,23 @@ function R.overlay(B, V, st, ps)
     -- centered under the camera target (snapped to the lines), so it never ends
     local cx = math.floor((st.camTarget and st.camTarget[1] or 0) / step + 0.5) * step
     local cz = math.floor((st.camTarget and st.camTarget[3] or 0) / step + 0.5) * step
+    -- the outer half of the floor is drawn fainter (fades toward the horizon)
+    O.gridFar = {}
+    local mid = math.ceil(ext / 2 / step) * step
+    local function line(x0, z0, x1, z1, far)
+      R.segmentRuns(B, V, { x0, 0, z0 }, { x1, 0, z1 }, ps, false, 0.3, far and O.gridFar or O.grid)
+    end
     for i = -ext, ext, step do
+      local farLine = math.abs(i) > mid
       if cx + i ~= 0 then
-        R.segmentRuns(B, V, { cx + i, 0, cz - ext }, { cx + i, 0, cz + ext }, ps, false, 0.3, O.grid)
+        line(cx + i, cz - ext, cx + i, cz - mid, true)
+        line(cx + i, cz - mid, cx + i, cz + mid, farLine)
+        line(cx + i, cz + mid, cx + i, cz + ext, true)
       end
       if cz + i ~= 0 then
-        R.segmentRuns(B, V, { cx - ext, 0, cz + i }, { cx + ext, 0, cz + i }, ps, false, 0.3, O.grid)
+        line(cx - ext, cz + i, cx - mid, cz + i, true)
+        line(cx - mid, cz + i, cx + mid, cz + i, farLine)
+        line(cx + mid, cz + i, cx + ext, cz + i, true)
       end
     end
     R.segmentRuns(B, V, { cx - ext, 0, 0 }, { cx + ext, 0, 0 }, ps, false, 0.3, O.axisX)
