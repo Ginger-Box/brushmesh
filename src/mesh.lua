@@ -278,7 +278,11 @@ M.PRIM_PARAMS = {
   cone = { { "seg", "Sides", 3, 64 }, { "r", "Radius", 1, 128 }, { "h", "Height", 1, 256 } },
   pyramid = { { "w", "Width", 1, 256 }, { "h", "Height", 1, 256 } },
   torus = { { "seg", "Segments", 3, 64 }, { "sides", "Ring sides", 3, 32 }, { "R", "Radius", 2, 128 }, { "tube", "Thickness", 1, 64 } },
+  lathe = { { "seg", "Sides", 3, 64 }, { "wpct", "Width %", 10, 400, 10 }, { "hpct", "Height %", 10, 400, 10 } },
 }
+
+-- a vase; profile points are { radius, height }, from the bottom up
+M.LATHE_DEFAULT = { { 0, 0 }, { 4, 0 }, { 6, 2 }, { 7, 6 }, { 5, 11 }, { 3, 13 }, { 3, 15 }, { 4, 16 } }
 
 function M.primDefaults(kind, size)
   size = size or 16
@@ -288,6 +292,10 @@ function M.primDefaults(kind, size)
   elseif kind == "cylinder" or kind == "cone" then return { seg = 8, r = h, h = size }
   elseif kind == "sphere" then return { seg = 8, rings = 6, r = h }
   elseif kind == "pyramid" then return { w = size, h = size }
+  elseif kind == "lathe" then
+    local pr = {}
+    for i, q in ipairs(M.LATHE_DEFAULT) do pr[i] = { q[1], q[2] } end
+    return { seg = 8, wpct = 100, hpct = 100, profile = pr }
   elseif kind == "torus" then return { seg = 8, sides = 4, R = math.max(2, h - size // 8), tube = math.max(1, size // 6) }
   end
   return {}
@@ -305,6 +313,7 @@ function M.addPrimitive(mesh, kind, size, oi, offset, params)
   elseif kind == "cone" then added = M.addCone(mesh, p.r, p.h, p.seg)
   elseif kind == "pyramid" then added = M.addPyramid(mesh, p.w, p.h)
   elseif kind == "torus" then added = M.addTorus(mesh, p.R, p.tube, p.seg, p.sides)
+  elseif kind == "lathe" then added = M.addLathe(mesh, p.profile, p.seg, (p.wpct or 100) / 100, (p.hpct or 100) / 100)
   end
   for _, fi in ipairs(added) do mesh.faces[fi].o = oi or 1 end
   if offset then
@@ -314,6 +323,377 @@ function M.addPrimitive(mesh, kind, size, oi, offset, params)
     end
   end
   return added
+end
+
+
+-------------------------------------------------------------------------------
+-- lathe: spins a profile { {radius, height}, ... } around the Y axis.
+-- Points on the axis (radius 0) become poles; open ends get a cap.
+-------------------------------------------------------------------------------
+function M.addLathe(mesh, profile, segments, wk, hk)
+  segments = math.max(3, math.floor(segments or 8))
+  wk, hk = wk or 1, hk or 1
+  local pts = {}
+  for _, q in ipairs(profile or {}) do
+    local r, y = math.max(0, q[1] * wk), q[2] * hk
+    local last = pts[#pts]
+    if not last or math.abs(last[1] - r) > 1e-6 or math.abs(last[2] - y) > 1e-6 then pts[#pts+1] = { r, y } end
+  end
+  if #pts < 2 then return {} end
+  local rings = {}
+  for i, q in ipairs(pts) do
+    local ring = {}
+    if q[1] < 1e-6 then
+      mesh.verts[#mesh.verts+1] = { 0, q[2], 0 }
+      for j = 1, segments do ring[j] = #mesh.verts end
+      ring.pole = true
+    else
+      for j = 0, segments - 1 do
+        local a = (j + 0.5) / segments * math.pi * 2
+        mesh.verts[#mesh.verts+1] = { math.sin(a) * q[1], q[2], math.cos(a) * q[1] }
+        ring[j + 1] = #mesh.verts
+      end
+    end
+    rings[i] = ring
+  end
+  local faces = {}
+  local function face(list)
+    local out = {}
+    for _, vi in ipairs(list) do if out[#out] ~= vi and out[1] ~= vi then out[#out+1] = vi end end
+    if #out >= 3 then faces[#faces+1] = out end
+  end
+  for i = 1, #rings - 1 do
+    local A, B = rings[i], rings[i + 1]
+    if not (A.pole and B.pole) then
+      for j = 1, segments do
+        local k = j % segments + 1
+        face({ A[j], A[k], B[k], B[j] })
+      end
+    end
+  end
+  local capFaces = {}
+  local first, last = rings[1], rings[#rings]
+  if not first.pole then
+    local c = {}
+    for j = segments, 1, -1 do c[#c+1] = first[j] end
+    capFaces[#capFaces+1] = c
+  end
+  if not last.pole then
+    local c = {}
+    for j = 1, segments do c[#c+1] = last[j] end
+    capFaces[#capFaces+1] = c
+  end
+  for _, c in ipairs(capFaces) do faces[#faces+1] = c end
+  -- the whole thing is closed now: its volume says which way is out
+  local vol = 0
+  for _, f in ipairs(faces) do
+    local p0 = mesh.verts[f[1]]
+    for k = 2, #f - 1 do
+      vol = vol + dot(p0, cross(mesh.verts[f[k]], mesh.verts[f[k + 1]]))
+    end
+  end
+  local added = {}
+  for _, f in ipairs(faces) do
+    if vol < 0 then
+      local r = {}
+      for k = #f, 1, -1 do r[#r+1] = f[k] end
+      f = r
+    end
+    mesh.faces[#mesh.faces+1] = { v = f }
+    added[#added+1] = #mesh.faces
+  end
+  return added
+end
+
+-------------------------------------------------------------------------------
+-- bevel: cuts selected edges off with a flat strip `width` wide.
+-- edgeSet = { [ekey] = true }. Returns the set of new faces (or nil).
+-------------------------------------------------------------------------------
+function M.bevel(mesh, edgeSet, width, faceFilter)
+  local edgeFaces = {}
+  for fi, f in ipairs(mesh.faces) do
+    if not faceFilter or faceFilter(f, fi) then
+      local n = #f.v
+      for k = 1, n do
+        local key = M.ekey(f.v[k], f.v[k % n + 1])
+        edgeFaces[key] = edgeFaces[key] or {}
+        table.insert(edgeFaces[key], fi)
+      end
+    end
+  end
+  local sel = {}
+  local any = false
+  for key in pairs(edgeSet) do
+    if edgeFaces[key] and #edgeFaces[key] == 2 then sel[key] = true; any = true end
+  end
+  if not any then return nil end
+  local selAt = {}
+  for key in pairs(sel) do
+    local a, b = M.edgeVerts(key)
+    selAt[a] = (selAt[a] or 0) + 1
+    selAt[b] = (selAt[b] or 0) + 1
+  end
+  -- keep the strip narrower than half of every edge it slides along
+  local w = width
+  for key in pairs(edgeFaces) do
+    local a, b = M.edgeVerts(key)
+    if selAt[a] or selAt[b] then
+      local l = len(sub(mesh.verts[a], mesh.verts[b]))
+      if not sel[key] then w = math.min(w, l * 0.49) end
+    end
+  end
+  for fi, f in ipairs(mesh.faces) do
+    if (not faceFilter or faceFilter(f, fi)) then
+      local n = #f.v
+      for k = 1, n do
+        local a = f.v[k]
+        if selAt[a] then
+          for _, nb in ipairs({ f.v[(k - 2) % n + 1], f.v[k % n + 1] }) do
+            local l = len(sub(mesh.verts[a], mesh.verts[nb]))
+            if sel[M.ekey(a, nb)] then
+              -- a selected edge that shares the face with another: room for both
+            else
+              w = math.min(w, l * 0.49)
+            end
+          end
+        end
+      end
+    end
+  end
+  if w <= 1e-4 then return nil end
+  -- new vertices, shared by position around each original vertex
+  local byPos = {}
+  local function vertAt(a, p)
+    local key = a .. ":" .. math.floor(p[1] * 1000 + 0.5) .. "," .. math.floor(p[2] * 1000 + 0.5) .. "," .. math.floor(p[3] * 1000 + 0.5)
+    local vi = byPos[key]
+    if not vi then
+      mesh.verts[#mesh.verts+1] = p
+      vi = #mesh.verts
+      byPos[key] = vi
+    end
+    return vi
+  end
+  local newAt = {}     -- newAt[fi][a] = list of new vertex ids replacing a in face fi
+  local nf = #mesh.faces
+  for fi = 1, nf do
+    local f = mesh.faces[fi]
+    if not faceFilter or faceFilter(f, fi) then
+      local n = #f.v
+      local nv, nuv = {}, f.uv and {} or nil
+      local changed = false
+      for k = 1, n do
+        local a = f.v[k]
+        local pk, nk = (k - 2) % n + 1, k % n + 1
+        if selAt[a] then
+          changed = true
+          local p, q = f.v[pk], f.v[nk]
+          local A = mesh.verts[a]
+          local dp = norm(sub(mesh.verts[p], A))
+          local dn = norm(sub(mesh.verts[q], A))
+          local lp = len(sub(mesh.verts[p], A))
+          local ln = len(sub(mesh.verts[q], A))
+          local sp, sn = sel[M.ekey(p, a)], sel[M.ekey(a, q)]
+          local list = {}
+          local uvA = f.uv and f.uv[k]
+          local function uvAlong(tp, tn)
+            if not uvA then return nil end
+            local up, un = f.uv[pk], f.uv[nk]
+            return { uvA[1] + (up[1] - uvA[1]) * tp + (un[1] - uvA[1]) * tn,
+                     uvA[2] + (up[2] - uvA[2]) * tp + (un[2] - uvA[2]) * tn }
+          end
+          if sp and sn then
+            list[1] = { add(A, add(scale(dp, w), scale(dn, w))), uvAlong(w / lp, w / ln) }
+          elseif sn then
+            list[1] = { add(A, scale(dp, w)), uvAlong(w / lp, 0) }
+          elseif sp then
+            list[1] = { add(A, scale(dn, w)), uvAlong(0, w / ln) }
+          else
+            list[1] = { add(A, scale(dp, w)), uvAlong(w / lp, 0) }
+            list[2] = { add(A, scale(dn, w)), uvAlong(0, w / ln) }
+          end
+          newAt[fi] = newAt[fi] or {}
+          newAt[fi][a] = {}
+          for _, e in ipairs(list) do
+            local vi = vertAt(a, e[1])
+            table.insert(newAt[fi][a], vi)
+            nv[#nv+1] = vi
+            if nuv then nuv[#nuv+1] = e[2] end
+          end
+        else
+          nv[#nv+1] = a
+          if nuv then nuv[#nuv+1] = f.uv[k] end
+        end
+      end
+      if changed then f.v, f.uv = nv, nuv end
+    end
+  end
+  local added = {}
+  local o = nil
+  -- the strips
+  for key in pairs(sel) do
+    local F, G = edgeFaces[key][1], edgeFaces[key][2]
+    local a, b = M.edgeVerts(key)
+    -- orient: in the original F the edge ran a -> b or b -> a
+    local f = mesh.faces[F]
+    local aF, bF = newAt[F][a][1], newAt[F][b][1]
+    local aG, bG = newAt[G][a][1], newAt[G][b][1]
+    -- in F the new verts keep the old order; find which way the edge ran
+    local runsAB = false
+    for k = 1, #f.v do
+      if f.v[k] == aF and f.v[k % #f.v + 1] == bF then runsAB = true end
+    end
+    local quad = runsAB and { bF, aF, aG, bG } or { aF, bF, bG, aG }
+    local clean = {}
+    for _, vi in ipairs(quad) do if clean[#clean] ~= vi and clean[1] ~= vi then clean[#clean+1] = vi end end
+    if #clean >= 3 then
+      mesh.faces[#mesh.faces+1] = { v = clean, o = f.o }
+      added[#mesh.faces] = true
+    end
+  end
+  -- corners where several bevelled edges meet
+  local around = {}
+  for fi, byA in pairs(newAt) do
+    for a, list in pairs(byA) do
+      around[a] = around[a] or {}
+      table.insert(around[a], fi)
+    end
+  end
+  for a, fis in pairs(around) do
+    if (selAt[a] or 0) >= 2 then
+      -- walk the faces around `a` (and the strips) through shared edges:
+      -- collect the edges among the new vertices of a that have only one face
+      local verts = {}
+      for _, fi in ipairs(fis) do for _, vi in ipairs(newAt[fi][a]) do verts[vi] = true end end
+      local count = 0
+      for _ in pairs(verts) do count = count + 1 end
+      if count >= 3 then
+        local half = {}   -- directed edges used by faces, among `verts`
+        for fi, f in ipairs(mesh.faces) do
+          local n = #f.v
+          for k = 1, n do
+            local x, y = f.v[k], f.v[k % n + 1]
+            if verts[x] and verts[y] then half[x .. ">" .. y] = { x, y } end
+          end
+        end
+        -- the hole's boundary runs opposite to the faces' edges
+        local nextOf = {}
+        for _, e in pairs(half) do
+          if not half[e[2] .. ">" .. e[1]] then nextOf[e[2]] = e[1] end
+        end
+        local start = next(nextOf)
+        if start then
+          local poly, cur, guard = {}, start, 0
+          repeat
+            poly[#poly+1] = cur
+            cur = nextOf[cur]
+            guard = guard + 1
+          until not cur or cur == start or guard > 64
+          if cur == start and #poly >= 3 then
+            mesh.faces[#mesh.faces+1] = { v = poly, o = mesh.faces[fis[1]].o }
+            added[#mesh.faces] = true
+          end
+        end
+      end
+    end
+  end
+  M.cleanup(mesh)
+  return added, w
+end
+
+-------------------------------------------------------------------------------
+-- animation: an object's pose is { t = {x,y,z}, q = {w,x,y,z}, s = {x,y,z} }
+-- around its pivot c: p' = c + t + q * (s * (p - c))
+-------------------------------------------------------------------------------
+M.quat = {}
+local Q = M.quat
+function Q.identity() return { 1, 0, 0, 0 } end
+function Q.mul(a, b)
+  return { a[1]*b[1] - a[2]*b[2] - a[3]*b[3] - a[4]*b[4],
+           a[1]*b[2] + a[2]*b[1] + a[3]*b[4] - a[4]*b[3],
+           a[1]*b[3] - a[2]*b[4] + a[3]*b[1] + a[4]*b[2],
+           a[1]*b[4] + a[2]*b[3] - a[3]*b[2] + a[4]*b[1] }
+end
+function Q.axisAngle(ax, ang)
+  local s = math.sin(ang / 2)
+  return { math.cos(ang / 2), ax[1] * s, ax[2] * s, ax[3] * s }
+end
+function Q.rotate(q, v)
+  local w, x, y, z = q[1], q[2], q[3], q[4]
+  local tx = 2 * (y * v[3] - z * v[2])
+  local ty = 2 * (z * v[1] - x * v[3])
+  local tz = 2 * (x * v[2] - y * v[1])
+  return { v[1] + w * tx + (y * tz - z * ty), v[2] + w * ty + (z * tx - x * tz), v[3] + w * tz + (x * ty - y * tx) }
+end
+function Q.slerp(a, b, t)
+  local d = a[1]*b[1] + a[2]*b[2] + a[3]*b[3] + a[4]*b[4]
+  local bb = b
+  if d < 0 then d = -d; bb = { -b[1], -b[2], -b[3], -b[4] } end
+  local k0, k1
+  if d > 0.9995 then k0, k1 = 1 - t, t
+  else
+    local th = math.acos(d)
+    local sn = math.sin(th)
+    k0, k1 = math.sin((1 - t) * th) / sn, math.sin(t * th) / sn
+  end
+  local r = { a[1]*k0 + bb[1]*k1, a[2]*k0 + bb[2]*k1, a[3]*k0 + bb[3]*k1, a[4]*k0 + bb[4]*k1 }
+  local l = math.sqrt(r[1]^2 + r[2]^2 + r[3]^2 + r[4]^2)
+  return { r[1]/l, r[2]/l, r[3]/l, r[4]/l }
+end
+
+function M.poseIdentity() return { t = { 0, 0, 0 }, q = { 1, 0, 0, 0 }, s = { 1, 1, 1 } } end
+
+function M.posePoint(pose, c, p)
+  local d = { (p[1] - c[1]) * pose.s[1], (p[2] - c[2]) * pose.s[2], (p[3] - c[3]) * pose.s[3] }
+  local r = Q.rotate(pose.q, d)
+  return { c[1] + pose.t[1] + r[1], c[2] + pose.t[2] + r[2], c[3] + pose.t[3] + r[3] }
+end
+
+-- keys = { {f = frame, t, q, s}, ... } sorted by frame; smooth = ease in/out
+function M.poseAt(keys, frame, smooth)
+  if not keys or #keys == 0 then return nil end
+  if frame <= keys[1].f then return keys[1] end
+  if frame >= keys[#keys].f then return keys[#keys] end
+  for i = 1, #keys - 1 do
+    local a, b = keys[i], keys[i + 1]
+    if frame >= a.f and frame <= b.f then
+      local t = (frame - a.f) / (b.f - a.f)
+      if smooth then t = t * t * (3 - 2 * t) end
+      local function lerp3(u, v) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t, u[3] + (v[3]-u[3])*t } end
+      return { t = lerp3(a.t, b.t), q = Q.slerp(a.q, b.q, t), s = lerp3(a.s, b.s) }
+    end
+  end
+  return keys[#keys]
+end
+
+-- after transforming the posed object around center `q`:
+-- kind "grab" { move }, "rotate" { axis, ang }, "scale" { s = {sx,sy,sz} }
+function M.poseCompose(pose, c, op)
+  local P = { t = { pose.t[1], pose.t[2], pose.t[3] }, q = { pose.q[1], pose.q[2], pose.q[3], pose.q[4] },
+              s = { pose.s[1], pose.s[2], pose.s[3] } }
+  if op.kind == "grab" then
+    P.t = add(P.t, op.move)
+  elseif op.kind == "rotate" then
+    local R = Q.axisAngle(op.axis, op.ang)
+    local cur = add(c, P.t)
+    local moved = add(op.center, Q.rotate(R, sub(cur, op.center)))
+    P.t = sub(moved, c)
+    P.q = Q.mul(R, P.q)
+  elseif op.kind == "scale" then
+    local cur = add(c, P.t)
+    local d = sub(cur, op.center)
+    P.t = sub(add(op.center, { d[1] * op.s[1], d[2] * op.s[2], d[3] * op.s[3] }), c)
+    -- in the object's own axes (exact when it is not rotated)
+    local inv = { P.q[1], -P.q[2], -P.q[3], -P.q[4] }
+    for k = 1, 3 do
+      local ax = { 0, 0, 0 }; ax[k] = 1
+      local w = Q.rotate(P.q, ax)   -- local axis k in world
+      local f = math.abs(w[1]) * op.s[1] + math.abs(w[2]) * op.s[2] + math.abs(w[3]) * op.s[3]
+      local tot = math.abs(w[1]) + math.abs(w[2]) + math.abs(w[3])
+      P.s[k] = P.s[k] * (tot > 0 and f / tot or 1)
+    end
+    local _ = inv
+  end
+  return P
 end
 
 -------------------------------------------------------------------------------

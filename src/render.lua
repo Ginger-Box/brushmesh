@@ -90,6 +90,7 @@ local function clear(B)
   B.fbox = {}
   B.fshade = {}
   B.fsel = {}
+  B.pshade = {}
 end
 
 -------------------------------------------------------------------------------
@@ -126,6 +127,11 @@ local function rasterTri(B, V, a, b, c, fi, shade, tex, opts)
   local d1x, d1y = (cy - ay) * inv, (ax - cx) * inv
 
   local hasUV = a[4] ~= nil and tex ~= nil
+  -- smooth light: a shade per corner, blended across the triangle
+  local vsh = a[6] ~= nil
+  local sc, sA, sB = 0, 0, 0
+  if vsh then sc, sA, sB = c[6], a[6] - c[6], b[6] - c[6] end
+  local pshade = B.pshade
   -- attributes premultiplied by 1/w, expressed as A = Ac + w0*(Aa-Ac) + w1*(Ab-Ac)
   local iwc, iwA, iwB = wc, wa - wc, wb - wc
   local zc, zA, zB = c[3]*wc, a[3]*wa - c[3]*wc, b[3]*wb - c[3]*wc
@@ -162,6 +168,12 @@ local function rasterTri(B, V, a, b, c, fi, shade, tex, opts)
         if z < depth[idx] then
           depth[idx] = z
           face[idx] = fi
+          if vsh then
+            shade = sc + w0 * sA + w1 * sB
+            pshade[idx] = shade
+          elseif pshade then
+            pshade[idx] = nil
+          end
           if hasUV then
             local txi = floor((uc + w0 * uA + w1 * uB) / iw)
             local tyi = floor((vc + w0 * vA + w1 * vB) / iw)
@@ -191,7 +203,14 @@ local function rasterTri(B, V, a, b, c, fi, shade, tex, opts)
             color[idx] = 0xff000000 | (bl << 16) | (g << 8) | r
           else
             texel[idx] = -1
-            color[idx] = flat
+            if vsh then
+              local r = min(255, floor(opts.baseR * shade))
+              local g = min(255, floor(opts.baseG * shade))
+              local bl = min(255, floor(opts.baseB * shade))
+              color[idx] = 0xff000000 | (bl << 16) | (g << 8) | r
+            else
+              color[idx] = flat
+            end
           end
         end
       end
@@ -333,6 +352,49 @@ function R.render(B, V, st)
 
   local MeshLib = st.MeshLib
   local hidden = st.hidden or {}
+  -- smooth light (sprite rendering): corner normals averaged over faces that
+  -- meet at less than ~50 degrees, so boxes stay crisp and round parts blend
+  local corner
+  if st.smooth and V.ortho then
+    corner = {}
+    local fn, byVert = {}, {}
+    for fi, f in ipairs(mesh.faces) do
+      if not hidden[f.o] then
+        fn[fi] = MeshLib.faceNormal(mesh, f)
+        for _, vi in ipairs(f.v) do
+          byVert[vi] = byVert[vi] or {}
+          table.insert(byVert[vi], fi)
+        end
+      end
+    end
+    local cosLimit = math.cos(math.rad(50))
+    for fi, n0 in pairs(fn) do
+      local f = mesh.faces[fi]
+      local list = {}
+      for k, vi in ipairs(f.v) do
+        local sx, sy, sz = 0, 0, 0
+        for _, gi in ipairs(byVert[vi]) do
+          local n = fn[gi]
+          if n[1]*n0[1] + n[2]*n0[2] + n[3]*n0[3] >= cosLimit then sx, sy, sz = sx + n[1], sy + n[2], sz + n[3] end
+        end
+        local l = sqrt(sx*sx + sy*sy + sz*sz)
+        if l < 1e-9 then sx, sy, sz, l = n0[1], n0[2], n0[3], 1 end
+        list[k] = { sx / l, sy / l, sz / l }
+      end
+      corner[fi] = list
+    end
+  end
+  local function shadeOf(n, backface)
+    local nx = n[1]*V.r[1] + n[2]*V.r[2] + n[3]*V.r[3]
+    local ny = n[1]*V.u[1] + n[2]*V.u[2] + n[3]*V.u[3]
+    local nz = n[1]*V.f[1] + n[2]*V.f[2] + n[3]*V.f[3]
+    local d = -(nx*L[1] + ny*L[2] + nz*L[3])
+    if backface then d = -d end
+    d = max(0, d)
+    local sh = amb + (1 - amb) * d
+    if backface then sh = sh * 0.6 end
+    return sh
+  end
   for fi, f in ipairs(mesh.faces) do
    if not hidden[f.o] then
     local n = MeshLib.faceNormal(mesh, f)
@@ -352,6 +414,16 @@ function R.render(B, V, st)
     end
 
     local poly = {}
+    local cs
+    if corner and corner[fi] and st.shading then
+      cs = {}
+      local lo, hi = math.huge, -math.huge
+      for k, n in ipairs(corner[fi]) do
+        cs[k] = shadeOf(n, backface)
+        lo, hi = min(lo, cs[k]), max(hi, cs[k])
+      end
+      if hi - lo < 0.01 then cs = nil end   -- a flat face: one shade
+    end
     for k, vi in ipairs(f.v) do
       local p = vv[vi]
       local uv = f.uv and f.uv[k]
@@ -363,7 +435,7 @@ function R.render(B, V, st)
       for k, p in ipairs(poly) do
         local sx, sy, z = R.projectView(V, p[1], p[2], p[3])
         if not sx then sp = nil break end
-        sp[k] = { sx, sy, z, p[4], p[5] }
+        sp[k] = { sx, sy, z, p[4], p[5], cs and cs[k] }
       end
       if sp then
         opts.selected = st.editing and st.sel.mode == "face" and st.sel.faces[fi] and f.o == st.active
@@ -767,7 +839,7 @@ function R.bake(B, img, opts)
   local w, h = opts.w or img.width, opts.h or img.height
   local face, color, depth = B.face, B.color, B.depth
   local c = {}        -- baked colors, 0 = empty
-  local dz, sh = {}, {}
+  local dz, sh, smooth = {}, {}, {}
   local fshade = B.fshade or {}
   for y = 0, h - 1 do
     for x = 0, w - 1 do
@@ -775,7 +847,9 @@ function R.bake(B, img, opts)
       local i = y * w + x + 1
       if face[bi] ~= 0 then
         c[i] = color[bi]; dz[i] = depth[bi]
-        sh[i] = fshade[face[bi]] or 1
+        local ps = B.pshade and B.pshade[bi]
+        sh[i] = ps or fshade[face[bi]] or 1
+        if ps then smooth[i] = true end
       else c[i] = 0; dz[i] = math.huge end
     end
   end
@@ -836,8 +910,8 @@ function R.bake(B, img, opts)
           local m = match(p, k)
           local th = 0
           -- flat faces stay solid unless the light sits well between two steps
-          local t = m[3]
-          t = t < 0.18 and 0 or (t - 0.18) / 0.32 * 0.5
+          -- only where the light changes across the surface: flat faces stay solid
+          local t = smooth[i] and m[3] or 0
           if dither == 4 then th = (BAYER4[(y % 4) * 4 + x % 4 + 1] + 0.5) / 16
           elseif dither == 2 then th = (BAYER2[(y % 2) * 2 + x % 2 + 1] + 0.5) / 4 end
           c[i] = (dither > 0 and t > th) and m[2] or m[1]

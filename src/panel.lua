@@ -1040,10 +1040,212 @@ local function ensureBuffers()
   S.B, S.img, S.ps = entry.B, entry.img, ps
 end
 
+
+-------------------------------------------------------------------------------
+-- animation: object poses keyed on Aseprite's own frames. Stored in the
+-- sprite: properties(KEY).anim = { smooth = bool, objs = { [uid] = {
+--   { f = frame, t = {x,y,z}, q = {w,x,y,z}, s = {x,y,z} }, ... } } }
+-- Object Mode shows the pose of the current frame; Edit / Paint show the
+-- model itself (its rest shape).
+-------------------------------------------------------------------------------
+function X.curFrame()
+  local fr = app.frame
+  if S and S.sprite and fr and fr.sprite == S.sprite then return fr.frameNumber end
+  return 1
+end
+
+function X.animData()
+  local out = { smooth = false, objs = {} }
+  if not (S and S.sprite) then return out end
+  local t = S.sprite.properties(KEY).anim
+  if type(t) ~= "table" then return out end
+  out.smooth = t.smooth == true
+  for uid, keys in pairs(type(t.objs) == "table" and t.objs or {}) do
+    local list = {}
+    for _, k in ipairs(keys) do
+      if type(k) == "table" and k.f then
+        list[#list+1] = { f = k.f, t = { k.t[1], k.t[2], k.t[3] }, q = { k.q[1], k.q[2], k.q[3], k.q[4] }, s = { k.s[1], k.s[2], k.s[3] } }
+      end
+    end
+    table.sort(list, function(a, b) return a.f < b.f end)
+    if #list > 0 then out.objs[tostring(uid)] = list end
+  end
+  return out
+end
+
+function X.animWrite(data, label)
+  local objs = {}
+  for uid, keys in pairs(data.objs) do if #keys > 0 then objs[uid] = keys end end
+  S.busy = true
+  pcall(app.transaction, label or "Animation", function()
+    S.sprite.properties(KEY).anim = { smooth = data.smooth == true, objs = objs }
+  end)
+  S.busy = false
+  sceneChanged()
+end
+
+function X.hasAnim(data)
+  data = data or X.animData()
+  return next(data.objs) ~= nil
+end
+
+function X.objPivot(mesh, oi)
+  return M.center(mesh, M.objectVerts(mesh, { [oi] = true }))
+end
+
+-- the model as it stands on a frame (the rest mesh when nothing is animated)
+function X.posedMesh(frame, data)
+  data = data or X.animData()
+  local mesh = S.mesh
+  if not mesh or not next(data.objs) then return mesh end
+  local verts = {}
+  for i, v in ipairs(mesh.verts) do verts[i] = v end
+  for oi, o in ipairs(mesh.objects) do
+    local keys = data.objs[tostring(o.uid)]
+    local pose = keys and M.poseAt(keys, frame, data.smooth)
+    if pose then
+      local set = M.objectVerts(mesh, { [oi] = true })
+      local c = M.center(mesh, set)
+      for vi in pairs(set) do verts[vi] = M.posePoint(pose, c, mesh.verts[vi]) end
+    end
+  end
+  return { verts = verts, faces = mesh.faces, objects = mesh.objects }
+end
+
+function X.displayMesh()
+  if S.modal and S.modal.anim then return S.mesh end
+  if S.mode == "object" then return X.posedMesh(X.curFrame()) end
+  return S.mesh
+end
+
+local function setKey(keys, fr, pose)
+  local k = { f = fr, t = pose.t, q = pose.q, s = pose.s }
+  for i, e in ipairs(keys) do
+    if e.f == fr then keys[i] = k; return end
+    if e.f > fr then table.insert(keys, i, k); return end
+  end
+  keys[#keys+1] = k
+end
+X.setKey = setKey
+
+function X.selectedObjects()
+  local hid = hiddenSet()
+  local list = {}
+  for oi in pairs(S.objSel) do if not hid[oi] and S.mesh.objects[oi] then list[#list+1] = oi end end
+  table.sort(list)
+  return list
+end
+
+function X.insertKey()
+  if not S.mesh then return end
+  if S.mode ~= "object" then say("Keyframes are set in Object Mode (Tab)"); return end
+  local list = X.selectedObjects()
+  if #list == 0 then say("Select objects to keyframe"); return end
+  local data = X.animData()
+  local fr = X.curFrame()
+  for _, oi in ipairs(list) do
+    local uid = tostring(S.mesh.objects[oi].uid)
+    local keys = data.objs[uid] or {}
+    setKey(keys, fr, M.poseAt(keys, fr, data.smooth) or M.poseIdentity())
+    data.objs[uid] = keys
+  end
+  X.animWrite(data, "Insert Keyframe")
+  say("Keyframe on frame " .. fr .. " - go to another frame (Aseprite's timeline), move, rotate or scale")
+end
+
+function X.deleteKey(all)
+  if not S.mesh or S.mode ~= "object" then return end
+  local data = X.animData()
+  local fr = X.curFrame()
+  local n = 0
+  for _, oi in ipairs(X.selectedObjects()) do
+    local uid = tostring(S.mesh.objects[oi].uid)
+    local keys = data.objs[uid]
+    if keys then
+      for i = #keys, 1, -1 do
+        if all or keys[i].f == fr then table.remove(keys, i); n = n + 1 end
+      end
+    end
+  end
+  if n == 0 then say(all and "The selected objects have no animation" or "No keyframe here on frame " .. fr); return end
+  X.animWrite(data, all and "Clear Animation" or "Delete Keyframe")
+  say(all and "Animation cleared" or ("Deleted " .. n .. " keyframe(s)"))
+end
+
+function X.toggleSmooth()
+  local data = X.animData()
+  data.smooth = not data.smooth
+  X.animWrite(data, "Smooth Animation")
+end
+
+-- the pose a confirmed Object Mode move / rotate / scale leaves behind
+function X.finishAnimModal(m)
+  local posed = S.mesh
+  S.mesh = m.anim.rest
+  if not m.op then return end
+  local data = X.animData()
+  local fr = X.curFrame()
+  local keyed, restMoved = false, false
+  for _, oi in ipairs(X.selectedObjects()) do
+    local uid = tostring(S.mesh.objects[oi].uid)
+    local keys = data.objs[uid]
+    if (keys and #keys > 0) or S.autoKey then
+      keys = keys or {}
+      local pose = M.poseAt(keys, fr, data.smooth) or M.poseIdentity()
+      setKey(keys, fr, M.poseCompose(pose, X.objPivot(S.mesh, oi), m.op))
+      data.objs[uid] = keys
+      keyed = true
+    else
+      for vi in pairs(M.objectVerts(S.mesh, { [oi] = true })) do S.mesh.verts[vi] = posed.verts[vi] end
+      restMoved = true
+    end
+  end
+  if restMoved then commitMesh(m.label) end
+  if keyed then
+    X.animWrite(data, m.label .. " (keyframe)")
+    say("Keyframe on frame " .. fr)
+  end
+end
+
+function X.togglePlay()
+  if S.playTimer then
+    pcall(function() S.playTimer:stop() end)
+    S.playTimer = nil
+    say("Stopped")
+    return
+  end
+  if not S.sprite or #S.sprite.frames < 2 then say("Add frames in Aseprite's timeline first (Alt+N)"); return end
+  local spr = S.sprite
+  S.playTimer = Timer { interval = app.frame and app.frame.duration or 0.1, ontick = function()
+    if not S or not S.playTimer or app.sprite ~= spr then
+      if S and S.playTimer then pcall(function() S.playTimer:stop() end); S.playTimer = nil end
+      return
+    end
+    local n = X.curFrame() % #spr.frames + 1
+    app.frame = spr.frames[n]
+    S.playTimer.interval = spr.frames[n].duration
+  end }
+  S.playTimer:start()
+  say("Playing - Alt+A stops")
+end
+
+function X.stepFrame(d)
+  if not S.sprite then return end
+  local n = #S.sprite.frames
+  app.frame = S.sprite.frames[(X.curFrame() - 1 + d) % n + 1]
+end
+
+function X.newFrame()
+  if not S.sprite then return end
+  pcall(function() app.command.NewFrame() end)
+  sceneChanged()
+  say("Frame " .. X.curFrame() .. " - a copy of the previous one; move things to key it")
+end
+
 local function renderState(opts)
   opts = opts or {}
   return {
-    mesh = S.mesh, tex = S.tex, texByObj = S.texByObj, sel = S.sel, MeshLib = M,
+    mesh = opts.mesh or X.displayMesh(), tex = S.tex, texByObj = S.texByObj, sel = S.sel, MeshLib = M,
     sun = S.sceneSun,
     ambient = S.scene and (S.scene.ambient or 55) / 100 or nil,
     bands = S.scene and S.scene.bands or nil,
@@ -1728,7 +1930,17 @@ end
 local function startModal(kind, opts)
   opts = opts or {}
   if not S.mesh then return false end
+  -- with animation, Object Mode moves the posed objects (keys follow)
+  local anim
+  if S.mode == "object" and (S.autoKey or X.hasAnim()) then
+    anim = { rest = S.mesh }
+    local posed = X.posedMesh(X.curFrame())
+    local verts = {}
+    for i, v in ipairs(posed.verts) do verts[i] = v end
+    S.mesh = { verts = verts, faces = anim.rest.faces, objects = anim.rest.objects }
+  end
   local set = transformSet()
+  if next(set) == nil and anim then S.mesh = anim.rest end
   if next(set) == nil then say(S.mode == "object" and "Select an object first" or "Select something first"); return false end
   local orig = {}
   for vi in pairs(set) do local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
@@ -1752,7 +1964,7 @@ local function startModal(kind, opts)
     csx = (csx or S.B.w / 2) * ps, csy = (csy or S.B.h / 2) * ps, cz = cz or S.cam.dist,
     sx = mx, sy = my, -- all in viewport UI coordinates
     backup = opts.backup, label = opts.label or kind, drag = opts.drag,
-    axis = opts.axis, axisName = opts.axisName, twins = twins,
+    axis = opts.axis, axisName = opts.axisName, twins = twins, anim = anim,
   }
   if twins then
     for _, t in pairs(twins) do local v = S.mesh.verts[t]; S.modal.orig[t] = S.modal.orig[t] or { v[1], v[2], v[3] } end
@@ -1802,6 +2014,7 @@ local function updateModal(lx, ly, ctrl)
       if snap then move = { snapv(move[1]), snapv(move[2]), snapv(move[3]) } end
     end
     for vi, o in pairs(m.orig) do if not (m.twinOf and m.twinOf[vi]) then mesh.verts[vi] = V3.add(o, move) end end
+    m.op = { kind = "grab", move = move }
     m.info = string.format("D: %.1f  %.1f  %.1f", move[1], move[2], move[3])
 
   elseif m.kind == "rotate" then
@@ -1810,6 +2023,7 @@ local function updateModal(lx, ly, ctrl)
     if m.axis and V3.dot(axis, V.f) < 0 then ang = -ang end
     if snap then local st = math.rad(15); ang = floor(ang / st + 0.5) * st end
     for vi, o in pairs(m.orig) do if not (m.twinOf and m.twinOf[vi]) then mesh.verts[vi] = rotateAround(o, m.center, axis, ang) end end
+    m.op = { kind = "rotate", axis = axis, ang = ang, center = m.center }
     m.info = string.format("Rotation: %d deg", floor(math.deg(ang) + 0.5))
 
   elseif m.kind == "scale" then
@@ -1827,6 +2041,9 @@ local function updateModal(lx, ly, ctrl)
      end
     end
     m.info = string.format("Scale: %.2f", s)
+    local sv = { s, s, s }
+    if m.axis then for k = 1, 3 do if m.axis[k] == 0 then sv[k] = 1 end end end
+    m.op = { kind = "scale", s = sv, center = m.center }
 
   elseif m.kind == "inset" then
     -- distance of the mouse from the center sets the inset width (pixels)
@@ -1858,6 +2075,11 @@ local function confirmModal()
   local m = S.modal
   if not m then return end
   S.modal = nil
+  if m.anim then
+    X.finishAnimModal(m)
+    sceneChanged()
+    return
+  end
   commitMesh(m.label)
   say(nil)
 end
@@ -1867,7 +2089,9 @@ local function cancelModal()
   if not m then return end
   S.modal = nil
   S.afterCommit = nil
-  if m.backup then
+  if m.anim and not m.backup then
+    S.mesh = m.anim.rest
+  elseif m.backup then
     S.mesh = m.backup.mesh or m.backup
     if m.backup.objSel then S.objSel, S.active = m.backup.objSel, m.backup.active end
     sanitizeSel()
@@ -1908,7 +2132,7 @@ local function newPlacement(size)
   return { ceil(mx[1]) + 4 + ceil(size / 2), 0, 0 }
 end
 
-local PRIM_NAMES = { cube = "Cube", plane = "Plane", cylinder = "Cylinder", sphere = "Sphere",
+local PRIM_NAMES = { lathe = "Lathe", cube = "Cube", plane = "Plane", cylinder = "Cylinder", sphere = "Sphere",
   cone = "Cone", pyramid = "Pyramid", torus = "Torus" }
 
 -- Unwrap new faces. When they do not fit, the texture canvas grows (bottom /
@@ -2096,7 +2320,9 @@ local function opAddPrimitive(kind, params, place)
     oi = M.addObject(mesh, PRIM_NAMES[kind] or "Object")
   end
   params = params or M.primDefaults(kind, S.primSize)
-  place = place or newPlacement(max(params.w or 0, params.d or 0, (params.r or 0) * 2, ((params.R or 0) + (params.tube or 0)) * 2, 1))
+  local lr = 0
+  for _, q in ipairs(params.profile or {}) do lr = max(lr, q[1] * 2 * (params.wpct or 100) / 100) end
+  place = place or newPlacement(max(params.w or 0, params.d or 0, (params.r or 0) * 2, ((params.R or 0) + (params.tube or 0)) * 2, lr, 1))
   local added = M.addPrimitive(mesh, kind, S.primSize, oi, place, params)
   if S.mode == "edit" then
     S.active = oi
@@ -2124,14 +2350,160 @@ local function opAddPrimitive(kind, params, place)
   end
 end
 
+-- Lathe: draw half of the outline, it is spun around the axis.
+X.LATHE_PRESETS = {
+  { "Vase", { { 0, 0 }, { 4, 0 }, { 6, 2 }, { 7, 6 }, { 5, 11 }, { 3, 13 }, { 3, 15 }, { 4, 16 } } },
+  { "Bottle", { { 0, 0 }, { 5, 0 }, { 5, 9 }, { 4, 11 }, { 2, 12 }, { 2, 16 }, { 3, 17 }, { 0, 17 } } },
+  { "Bowl", { { 0, 0 }, { 3, 0 }, { 6, 2 }, { 8, 5 }, { 7, 5 }, { 5, 3 }, { 0, 3 } } },
+  { "Mushroom", { { 0, 0 }, { 2, 0 }, { 2, 6 }, { 7, 6 }, { 6, 9 }, { 3, 11 }, { 0, 11 } } },
+  { "Column", { { 0, 0 }, { 5, 0 }, { 5, 2 }, { 4, 3 }, { 4, 17 }, { 5, 18 }, { 5, 20 }, { 0, 20 } } },
+  { "Cup", { { 0, 0 }, { 3, 0 }, { 4, 1 }, { 4, 8 }, { 3, 8 }, { 3, 1 }, { 0, 1 } } },
+}
+
+function X.profileToString(pr)
+  local t = {}
+  for _, q in ipairs(pr) do t[#t+1] = q[1] .. "," .. q[2] end
+  return table.concat(t, ";")
+end
+
+function X.profileFromString(str)
+  local pr = {}
+  for a, b in tostring(str or ""):gmatch("(%-?[%d%.]+),(%-?[%d%.]+)") do pr[#pr+1] = { tonumber(a), tonumber(b) } end
+  return #pr >= 2 and pr or nil
+end
+
+function X.latheDialog(given)
+  if not needModel() then return end
+  local profile = given and given.profile or X.profileFromString(prefs.latheProfile) or X.LATHE_PRESETS[1][2]
+  local pr = {}
+  for i, q in ipairs(profile) do pr[i] = { q[1], q[2] } end
+  local seg = given and given.seg or prefs.latheSeg or 8
+  if not given then
+    local U, CW, CH = 9, 234, 216          -- pixels per unit, canvas size
+    local AX, BASE = CW // 2, CH - 10      -- axis x, floor y on the canvas
+    local drag, hover
+    local d
+    local function toCanvas(q) return AX + q[1] * U, BASE - q[2] * U end
+    local function fromCanvas(x, y)
+      return max(0, floor((x - AX) / U + 0.5)), max(0, floor((BASE - y) / U + 0.5))
+    end
+    local function nearPoint(x, y)
+      for i, q in ipairs(pr) do
+        local cx, cy = toCanvas(q)
+        if abs(cx - x) <= 6 and abs(cy - y) <= 6 then return i end
+      end
+    end
+    local function nearSegment(x, y)
+      local best, bd = nil, 7
+      for i = 1, #pr - 1 do
+        local ax, ay = toCanvas(pr[i]); local bx, by = toCanvas(pr[i + 1])
+        local vx, vy = bx - ax, by - ay
+        local l2 = vx * vx + vy * vy
+        local t = l2 > 0 and max(0, min(1, ((x - ax) * vx + (y - ay) * vy) / l2)) or 0
+        local dd = math.sqrt((ax + vx * t - x) ^ 2 + (ay + vy * t - y) ^ 2)
+        if dd < bd then best, bd = i, dd end
+      end
+      return best
+    end
+    d = Dialog { title = "Lathe - draw half of the outline" }
+    d:canvas { id = "c", width = CW, height = CH,
+      onpaint = function(ev)
+        local gc = ev.context
+        gc.antialias = false
+        gc.color = T.listFace or Color { r = 40, g = 40, b = 48 }
+        gc:fillRect(Rectangle(0, 0, CW, CH))
+        gc.color = Color { r = 128, g = 128, b = 128, a = 40 }
+        for gx = AX % U, CW, U do gc:fillRect(Rectangle(gx, 0, 1, CH)) end
+        for gy = BASE % U, CH, U do gc:fillRect(Rectangle(0, gy, CW, 1)) end
+        -- the mirrored side, faint: what the object will look like
+        local function poly(mirror, col, wdt)
+          gc.color = col
+          gc.strokeWidth = wdt
+          gc:beginPath()
+          for i, q in ipairs(pr) do
+            local x, y = toCanvas(q)
+            if mirror then x = 2 * AX - x end
+            if i == 1 then gc:moveTo(x + 0.5, y + 0.5) else gc:lineTo(x + 0.5, y + 0.5) end
+          end
+          gc:stroke()
+        end
+        poly(true, Color { r = 200, g = 200, b = 200, a = 90 }, 1)
+        poly(false, Color { r = 255, g = 255, b = 255 }, 2)
+        gc.strokeWidth = 1
+        gc.color = Color { r = 90, g = 200, b = 90 }
+        gc:fillRect(Rectangle(AX, 0, 1, CH))
+        gc.color = Color { r = 200, g = 80, b = 80 }
+        gc:fillRect(Rectangle(0, BASE, CW, 1))
+        for i, q in ipairs(pr) do
+          local x, y = toCanvas(q)
+          gc.color = (i == hover) and Color { r = 255, g = 160, b = 40 } or Color { r = 240, g = 240, b = 240 }
+          gc:fillRect(Rectangle(x - 3, y - 3, 7, 7))
+          gc.color = Color { r = 30, g = 30, b = 30 }
+          gc:fillRect(Rectangle(x - 2, y - 2, 5, 5))
+        end
+      end,
+      onmousedown = function(ev)
+        local i = nearPoint(ev.x, ev.y)
+        if ev.button == MouseButton.RIGHT then
+          if i and #pr > 2 then table.remove(pr, i); d:repaint() end
+          return
+        end
+        if not i then
+          local r, y = fromCanvas(ev.x, ev.y)
+          local sgi = nearSegment(ev.x, ev.y)
+          if sgi then table.insert(pr, sgi + 1, { r, y }); i = sgi + 1
+          else pr[#pr+1] = { r, y }; i = #pr end
+        end
+        drag = i
+        d:repaint()
+      end,
+      onmousemove = function(ev)
+        if drag then
+          local r, y = fromCanvas(ev.x, ev.y)
+          pr[drag] = { r, y }
+        else
+          hover = nearPoint(ev.x, ev.y)
+        end
+        d:repaint()
+      end,
+      onmouseup = function() drag = nil end,
+    }
+    local names = {}
+    for _, p in ipairs(X.LATHE_PRESETS) do names[#names+1] = p[1] end
+    d:combobox { id = "preset", label = "Start from", options = names, option = names[1],
+      onchange = function()
+        for _, p in ipairs(X.LATHE_PRESETS) do
+          if p[1] == d.data.preset then
+            pr = {}
+            for i, q in ipairs(p[2]) do pr[i] = { q[1], q[2] } end
+          end
+        end
+        d:repaint()
+      end }
+    d:number { id = "seg", label = "Sides", text = tostring(seg), decimals = 0 }
+    d:label { text = "Click: add a point (on a line: insert), drag: move, right-click: delete." }
+    d:label { text = "Green = the axis it spins around. 1 square = 1 pixel." }
+    d:button { id = "ok", text = "Create" }
+    d:button { id = "cancel", text = "Cancel" }
+    d:show()
+    local data = d.data
+    if not data or not data.ok then return end
+    seg = max(3, min(64, floor(tonumber(data.seg) or 8)))
+  end
+  if #pr < 2 then say("The outline needs at least 2 points"); return end
+  prefs.latheProfile = X.profileToString(pr)
+  prefs.latheSeg = seg
+  opAddPrimitive("lathe", { seg = seg, wpct = 100, hpct = 100, profile = pr })
+end
+
 -- re-makes the last added shape with new settings: undo the add, add again
 function X.adjustShape(key, delta)
   local a = S.adjust
   if not a or a.rev ~= S.rev or app.sprite ~= S.sprite then S.adjust = nil; sceneChanged(); return end
   local spec
-  for _, sp in ipairs(M.PRIM_PARAMS[a.kind] or {}) do if sp[1] == key then spec = sp end end
+  for _, sp in ipairs(a.specs or M.PRIM_PARAMS[a.kind] or {}) do if sp[1] == key then spec = sp end end
   if not spec then return end
-  local nv = max(spec[3], min(spec[4], (a.params[key] or spec[3]) + delta))
+  local nv = max(spec[3], min(spec[4], (a.params[key] or spec[3]) + delta * (spec[5] or 1)))
   if nv == a.params[key] then return end
   local params = {}
   for k, v in pairs(a.params) do params[k] = v end
@@ -2143,7 +2515,7 @@ function X.adjustShape(key, delta)
   pcall(X.pullLayers)
   S.texDirty = true
   if S.mode ~= a.mode then S.mode = a.mode end
-  opAddPrimitive(a.kind, params, a.place)
+  if a.redo then a.redo(params) else opAddPrimitive(a.kind, params, a.place) end
 end
 
 
@@ -2579,25 +2951,63 @@ X.DIR_NAMES = {
   [8] = { "S", "SW", "W", "NW", "N", "NE", "E", "SE" },
 }
 X.BAKE_KEYS = { "views", "start", "pitch", "light", "colors", "dither", "outline", "corners", "lines",
-  "clean", "trim", "bg", "frames", "scale", "ms" }
+  "clean", "trim", "bg", "frames", "scale", "ms", "anim" }
 X.BAKE_VIEWS = { "8 directions", "4 directions", "Current view", "Turntable (smooth spin)" }
-X.BAKE_LIGHT = { "Scene light", "Scene light, smooth (good with dithering)", "No light (texture only)" }
+X.BAKE_LIGHT = { "Scene light (flat facets)", "Smooth light (round parts get gradients)", "No light (texture only)" }
 X.BAKE_COLORS = { "Only the model's palette", "Any colors" }
 X.BAKE_DITHER = { "No dithering", "Dither 2x2", "Dither 4x4" }
 X.BAKE_OUTLINE = { "No outline", "Outside, darker shade", "Outside, foreground color", "Inside, darker shade" }
+X.BAKE_ANIM = { "All frames", "Only the current frame" }
+
+-- textures of every object on a given frame
+function X.texturesAt(frame)
+  local spr = S.sprite
+  local img = Image(spr.width, spr.height, ColorMode.RGB)
+  img:drawSprite(spr, frame.frameNumber)
+  local tex = { w = spr.width, h = spr.height, pix = X.readPixels(img) }
+  local byObj = {}
+  local map = X.layerMap()
+  for oi, o in ipairs(S.mesh.objects) do
+    local l = map[o.uid]
+    if l then byObj[oi] = { w = spr.width, h = spr.height, pix = X.readPixels(X.celImage(l, frame)) } end
+  end
+  return tex, byObj
+end
 
 function X.bakeSprites(o)
   local hid = hiddenSet()
-  local vset = {}
-  for _, f in ipairs(S.mesh.faces) do if not hid[f.o] then for _, vi in ipairs(f.v) do vset[vi] = true end end end
-  local mn, mx = M.bounds(S.mesh, vset)
+  local data = X.animData()
+  -- frames of the animation to render
+  local frames = {}
+  if o.anim == X.BAKE_ANIM[2] or #S.sprite.frames < 2 or o.previewOnly then
+    frames[1] = X.curFrame()
+  else
+    for i = 1, #S.sprite.frames do frames[i] = i end
+  end
+  -- one size for every frame: the bounds over all poses
+  local mn, mx
+  local posed = {}
+  for _, fr in ipairs(frames) do
+    local pm = X.posedMesh(fr, data)
+    posed[fr] = pm
+    local vset = {}
+    for _, f in ipairs(pm.faces) do if not hid[f.o] then for _, vi in ipairs(f.v) do vset[vi] = true end end end
+    local a, b = M.bounds(pm, vset)
+    if a then
+      if not mn then mn, mx = a, b
+      else
+        mn = { min(mn[1], a[1]), min(mn[2], a[2]), min(mn[3], a[3]) }
+        mx = { max(mx[1], b[1]), max(mx[2], b[2]), max(mx[3], b[3]) }
+      end
+    end
+  end
   if not mn then return nil, "Nothing visible to render" end
   local c = { (mn[1]+mx[1])/2, (mn[2]+mx[2])/2, (mn[3]+mx[3])/2 }
   local rad = V3.len(V3.sub(mx, mn)) / 2
   local k = o.scale
   local size = max(8, ceil(rad * 2 * k) + 6)
-  if S.texDirty then refreshTexture() end
-  -- which camera angles, and the tag of each frame
+  if size > 1024 then return nil, "Too big: lower Pixels per unit" end
+  -- which camera angles, and the tag of each
   local yaws, names = {}, {}
   if o.views == X.BAKE_VIEWS[1] or o.views == X.BAKE_VIEWS[2] then
     local n = o.views == X.BAKE_VIEWS[1] and 8 or 4
@@ -2608,6 +3018,11 @@ function X.bakeSprites(o)
     local n = max(1, min(64, floor(o.frames or 8)))
     local y0 = o.start and S.cam.yaw or 0
     for i = 0, n - 1 do yaws[#yaws+1] = y0 + i * 2 * math.pi / n end
+    if #frames > 1 then frames = { frames[1] } end   -- a spin of one pose
+  end
+  if o.previewOnly then
+    yaws = { yaws[((o.previewView or 1) - 1) % #yaws + 1] }
+    names = {}
   end
   local pal
   if o.colors == X.BAKE_COLORS[1] then
@@ -2629,33 +3044,45 @@ function X.bakeSprites(o)
     outline = (ol == X.BAKE_OUTLINE[2] or ol == X.BAKE_OUTLINE[3]) and "outside" or (ol == X.BAKE_OUTLINE[4] and "inside") or nil,
     outlineColor = ol == X.BAKE_OUTLINE[3] and app.fgColor.rgbaPixel or nil,
   }
+  if S.texDirty then refreshTexture() end
+  local texCache = {}
   local B = R.newBuffers(size, size)
-  local imgs = {}
+  local imgs, durations, tags = {}, {}, {}
   local bx0, by0, bx1, by1 = size, size, -1, -1
-  for i, yaw in ipairs(yaws) do
-    local cam = { yaw = yaw, pitch = math.rad(o.pitch or 30), target = c,
-                  dist = rad * 4 + 10, fov = S.cam.fov, ortho = true }
-    local V = R.setup(cam, size, size)
-    V.k = k
-    local st = renderState { clean = true }
-    st.hidden = hid
-    st.shading = o.light ~= X.BAKE_LIGHT[3]
-    if o.light == X.BAKE_LIGHT[2] then st.bands = 0 end
-    R.render(B, V, st)
-    local img = Image(size, size, ColorMode.RGB)
-    R.bake(B, img, bakeOpts)
-    imgs[i] = img
-    -- the part every frame uses (frames stay aligned when cropped)
-    for y = 0, size - 1 do
-      for x = 0, size - 1 do
-        if img:getPixel(x, y) >> 24 ~= 0 then
-          if x < bx0 then bx0 = x end
-          if x > bx1 then bx1 = x end
-          if y < by0 then by0 = y end
-          if y > by1 then by1 = y end
+  for vi, yaw in ipairs(yaws) do
+    local first = #imgs + 1
+    for _, fr in ipairs(frames) do
+      local cam = { yaw = yaw, pitch = math.rad(o.pitch or 30), target = c,
+                    dist = rad * 4 + 10, fov = S.cam.fov, ortho = true }
+      local V = R.setup(cam, size, size)
+      V.k = k
+      local st = renderState { clean = true, mesh = posed[fr] }
+      st.hidden = hid
+      st.shading = o.light ~= X.BAKE_LIGHT[3]
+      if o.light == X.BAKE_LIGHT[2] then st.bands = 0; st.smooth = true end
+      if not texCache[fr] then
+        local t, byObj = X.texturesAt(S.sprite.frames[fr])
+        texCache[fr] = { t, byObj }
+      end
+      st.tex, st.texByObj = texCache[fr][1], texCache[fr][2]
+      R.render(B, V, st)
+      local img = Image(size, size, ColorMode.RGB)
+      R.bake(B, img, bakeOpts)
+      imgs[#imgs+1] = img
+      durations[#imgs] = S.sprite.frames[fr].duration
+      -- the part every frame uses (frames stay aligned when cropped)
+      for y = 0, size - 1 do
+        for x = 0, size - 1 do
+          if img:getPixel(x, y) >> 24 ~= 0 then
+            if x < bx0 then bx0 = x end
+            if x > bx1 then bx1 = x end
+            if y < by0 then by0 = y end
+            if y > by1 then by1 = y end
+          end
         end
       end
     end
+    if names[vi] then tags[#tags+1] = { name = names[vi], from = first, to = #imgs } end
   end
   S.sceneDirty = true
   if bx1 < 0 then return nil, "Nothing visible to render" end
@@ -2672,7 +3099,8 @@ function X.bakeSprites(o)
     cut:drawImage(img, Point(-ox, -oy))
     out[i] = cut
   end
-  return { images = out, names = names, w = W, h = H, pal = pal and S.sprite.palettes[1] or nil }
+  return { images = out, names = names, tags = tags, durations = durations, w = W, h = H,
+           pal = pal and S.sprite.palettes[1] or nil, animFrames = #frames }
 end
 
 function X.renderSprites(preset)
@@ -2683,36 +3111,78 @@ function X.renderSprites(preset)
   if not o then
     local d = Dialog { title = "Render Sprites" }
     local function pick(t, v) for _, x in ipairs(t) do if x == v then return v end end return t[1] end
-    d:combobox { id = "views", label = "Views", options = X.BAKE_VIEWS, option = pick(X.BAKE_VIEWS, last.views) }
-    d:number { id = "frames", label = "Turntable frames", text = tostring(last.frames or 8), decimals = 0 }
-    d:check { id = "start", label = "", text = "turntable starts at the current view", selected = last.start ~= false }
-    d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = last.pitch or 30 }
-    d:number { id = "scale", label = "Pixels per unit", text = tostring(last.scale or 1), decimals = 2 }
+    local pv = { view = 1 }
+    local PW, PH = 260, 170
+    local function gather()
+      local data = d.data
+      local g = {}
+      for _, key in ipairs(X.BAKE_KEYS) do g[key] = data[key] end
+      g.frames = tonumber(data.frames) or 8
+      g.scale = max(0.25, min(8, tonumber(data.scale) or 1))
+      g.ms = tonumber(data.ms) or 100
+      return g
+    end
+    local function refresh()
+      local g = gather()
+      g.previewOnly = true
+      g.previewView = pv.view
+      if g.bg then g.bg = R.BG end
+      local ok, res = pcall(X.bakeSprites, g)
+      pv.img = ok and res and res.images and res.images[1] or nil
+      pv.err = (not ok) and tostring(res) or nil
+      local n = (g.views == X.BAKE_VIEWS[1] and 8) or (g.views == X.BAKE_VIEWS[2] and 4) or nil
+      pv.label = n and ("Preview: " .. X.DIR_NAMES[n][(pv.view - 1) % n + 1]) or "Preview"
+      pcall(function() d:modify { id = "pvlabel", text = pv.label .. (pv.img and ("  " .. pv.img.width .. "x" .. pv.img.height) or "") } end)
+      d:repaint()
+    end
+    d:canvas { id = "pv", width = PW, height = PH,
+      onpaint = function(ev)
+        local gc = ev.context
+        gc.color = Color { r = 60, g = 60, b = 76 }
+        gc:fillRect(Rectangle(0, 0, PW, PH))
+        local img = pv.img
+        if img then
+          local z = max(1, min(floor(PW / img.width), floor(PH / img.height), 6))
+          local w, h = img.width * z, img.height * z
+          gc:drawImage(img, Rectangle(0, 0, img.width, img.height), Rectangle((PW - w) // 2, (PH - h) // 2, w, h))
+        end
+      end,
+      onmousedown = function(ev)
+        pv.view = pv.view + ((ev.button == MouseButton.RIGHT) and -1 or 1)
+        if pv.view < 1 then pv.view = 8 end
+        refresh()
+      end }
+    d:label { id = "pvlabel", text = "Preview (click: next direction)" }
+    d:separator { text = "Views" }
+    d:combobox { id = "views", label = "Views", options = X.BAKE_VIEWS, option = pick(X.BAKE_VIEWS, last.views), onchange = refresh }
+    if #S.sprite.frames > 1 then
+      d:combobox { id = "anim", label = "Animation", options = X.BAKE_ANIM, option = pick(X.BAKE_ANIM, last.anim), onchange = refresh }
+    end
+    d:number { id = "frames", label = "Turntable frames", text = tostring(last.frames or 8), decimals = 0, onchange = refresh }
+    d:check { id = "start", label = "", text = "turntable starts at the current view", selected = last.start ~= false, onclick = refresh }
+    d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = last.pitch or 30, onchange = refresh }
+    d:number { id = "scale", label = "Pixels per unit", text = tostring(last.scale or 1), decimals = 2, onchange = refresh }
     d:separator { text = "Look" }
-    d:combobox { id = "light", label = "Light", options = X.BAKE_LIGHT, option = pick(X.BAKE_LIGHT, last.light) }
-    d:combobox { id = "colors", label = "Colors", options = X.BAKE_COLORS, option = pick(X.BAKE_COLORS, last.colors) }
-    d:combobox { id = "dither", label = "Dithering", options = X.BAKE_DITHER, option = pick(X.BAKE_DITHER, last.dither) }
-    d:combobox { id = "outline", label = "Outline", options = X.BAKE_OUTLINE, option = pick(X.BAKE_OUTLINE, last.outline) }
-    d:check { id = "corners", label = "", text = "outline corners too (thicker look)", selected = last.corners == true }
-    d:check { id = "lines", label = "", text = "dark lines where parts overlap", selected = last.lines ~= false }
-    d:check { id = "clean", label = "", text = "remove stray edge pixels", selected = last.clean ~= false }
+    d:combobox { id = "light", label = "Light", options = X.BAKE_LIGHT, option = pick(X.BAKE_LIGHT, last.light), onchange = refresh }
+    d:combobox { id = "colors", label = "Colors", options = X.BAKE_COLORS, option = pick(X.BAKE_COLORS, last.colors), onchange = refresh }
+    d:combobox { id = "dither", label = "Dithering", options = X.BAKE_DITHER, option = pick(X.BAKE_DITHER, last.dither), onchange = refresh }
+    d:combobox { id = "outline", label = "Outline", options = X.BAKE_OUTLINE, option = pick(X.BAKE_OUTLINE, last.outline), onchange = refresh }
+    d:check { id = "corners", label = "", text = "outline corners too (thicker look)", selected = last.corners == true, onclick = refresh }
+    d:check { id = "lines", label = "", text = "dark lines where parts overlap", selected = last.lines ~= false, onclick = refresh }
+    d:check { id = "clean", label = "", text = "remove stray edge pixels", selected = last.clean ~= false, onclick = refresh }
     d:separator { text = "Output" }
-    d:check { id = "trim", label = "", text = "crop to the model (same size every frame)", selected = last.trim ~= false }
-    d:check { id = "bg", label = "", text = "fill the background (else transparent)", selected = last.bg == true }
+    d:check { id = "trim", label = "", text = "crop to the model (same size every frame)", selected = last.trim ~= false, onclick = refresh }
+    d:check { id = "bg", label = "", text = "fill the background (else transparent)", selected = last.bg == true, onclick = refresh }
     d:number { id = "ms", label = "Frame time (ms)", text = tostring(last.ms or 100), decimals = 0 }
-    d:label { text = "Directions: S faces you, then clockwise. Each becomes a tagged frame." }
+    d:label { text = "Dithering needs: Smooth light + Only the model's palette." }
+    d:label { text = "Each direction becomes a tag (S faces you); animation frames go inside it." }
     d:button { id = "ok", text = "Render" }
     d:button { id = "cancel", text = "Cancel" }
+    pcall(refresh)
     d:show()
     local data = d.data
     if not data or not data.ok or not S or not S.mesh then return end
-    o = {}
-    for _, key in ipairs({ "views", "start", "pitch", "light", "colors", "dither", "outline", "corners", "lines", "clean", "trim", "bg" }) do
-      o[key] = data[key]
-    end
-    o.frames = tonumber(data.frames) or 8
-    o.scale = tonumber(data.scale) or 1
-    o.ms = tonumber(data.ms) or 100
+    o = gather()
     for _, key in ipairs(X.BAKE_KEYS) do prefs["bake_" .. key] = o[key] end
   end
   local given = o
@@ -2721,7 +3191,7 @@ function X.renderSprites(preset)
   o.scale = max(0.25, min(8, o.scale or 1))
   if o.bg == true then o.bg = R.BG end
   local res, err = X.bakeSprites(o)
-  if not res then say(err); return end
+  if not res then say(err, true); return end
   local name = (S.sprite.filename ~= "" and app.fs.fileTitle(S.sprite.filename)) or "model"
   local spr = Sprite(res.w, res.h, ColorMode.RGB)
   app.transaction("Render Sprites", function()
@@ -2730,11 +3200,12 @@ function X.renderSprites(preset)
     for i = 2, #res.images do spr:newEmptyFrame(i) end
     for i, img in ipairs(res.images) do
       if i == 1 then spr.cels[1].image = img else spr:newCel(spr.layers[1], spr.frames[i], img, Point(0, 0)) end
-      spr.frames[i].duration = max(10, o.ms or 100) / 1000
+      if res.animFrames > 1 then spr.frames[i].duration = res.durations[i]
+      else spr.frames[i].duration = max(10, o.ms or 100) / 1000 end
     end
-    for i, nm in ipairs(res.names) do
-      local tag = spr:newTag(i, i)
-      tag.name = nm
+    for _, t in ipairs(res.tags) do
+      local tag = spr:newTag(t.from, t.to)
+      tag.name = t.name
     end
   end)
   app.refresh()
@@ -2868,6 +3339,50 @@ function X.opInset()
   S.sel.faces = inner
   startModal("inset", { backup = backup, label = "Inset" })
   if S.modal then S.modal.rig = rig end
+end
+
+-- Bevel (Ctrl+B): selected edges (or the edges of selected faces / between
+-- selected vertices) get a flat strip; width changes in the box bottom left
+function X.opBevel(width, selCopy)
+  if not needActive() then return end
+  if S.mode ~= "edit" then say("Bevel works in Edit Mode (Tab)"); return end
+  local sel = selCopy or S.sel
+  local keys = {}
+  if sel.mode == "edge" then
+    for k in pairs(sel.edges) do keys[k] = true end
+  elseif sel.mode == "face" then
+    for fi in pairs(sel.faces) do
+      local f = S.mesh.faces[fi]
+      if f then
+        local n = #f.v
+        for k = 1, n do keys[M.ekey(f.v[k], f.v[k % n + 1])] = true end
+      end
+    end
+  else
+    keys = edgesFromVerts(sel.verts)
+  end
+  if next(keys) == nil then say("Select edges to bevel (or faces: all their edges)"); return end
+  local saved = { mode = sel.mode, verts = {}, edges = {}, faces = {} }
+  for k in pairs(sel.verts) do saved.verts[k] = true end
+  for k in pairs(sel.edges) do saved.edges[k] = true end
+  for k in pairs(sel.faces) do saved.faces[k] = true end
+  width = width or S.bevelWidth or 2
+  local added, used = M.bevel(S.mesh, keys, width, activeFilter())
+  if not added then say("Nothing to bevel there (edges need a face on both sides)"); return end
+  S.bevelWidth = width
+  setSelMode("face")
+  S.sel.faces = added
+  S.sel.verts, S.sel.edges = {}, {}
+  local ok = commitMesh("Bevel")
+  if ok then
+    S.adjust = { title = "Adjust Bevel", specs = { { "w", "Width (px)", 0.5, 64, 0.5 } }, params = { w = width },
+      rev = S.rev, mode = "edit", redo = function(params) X.opBevel(params.w, saved) end }
+    if used and used < width - 1e-6 then
+      say(string.format("Bevel %.1f px (limited by short edges)", used))
+    else
+      say("Bevel - change the width bottom left (wheel over the number)")
+    end
+  end
 end
 
 function X.opSubdivide()
@@ -3246,6 +3761,9 @@ local HELP = {
   "          Ctrl+J join | F2 rename | Shift+A add (next to the others)",
   "          Ctrl+C / Ctrl+V copy and paste objects with their pixels (also into another model)",
   "Render    F12 or menu > Render Sprites: 4/8 directions as tagged frames, palette ramps, dithering, outline",
+  "Animate   Object Mode: I keyframe, Alt+I delete, Alt+A play, arrows prev/next frame, Alt+N new frame",
+  "          keys live on Aseprite's frames; moving an animated object on a frame keys it",
+  "Model     Ctrl+B bevel edges (width bottom left) | Add > Lathe: draw half an outline, it is spun",
   "          after Add: the box bottom left changes sides, rings, size (wheel over a number)",
   "EDIT      1 vertex | 2 edge | 3 face | click / drag select (Shift adds) | Alt+click loop",
   "          G R S, then X / Y / Z axis | click confirms | RMB / Esc cancel | Ctrl no snap",
@@ -3373,6 +3891,24 @@ local function menuItems(name)
       { text = "Edge", key = "2", check = function() return S.sel.mode == "edge" end, action = function() setSelMode("edge") end },
       { text = "Face", key = "3", check = function() return S.sel.mode == "face" end, action = function() setSelMode("face") end },
     }
+  elseif name == "animate" then
+    local data = X.animData()
+    return {
+      { text = "Insert Keyframe (selected objects)", key = "I", action = X.insertKey },
+      { text = "Delete Keyframe on this frame", key = "Alt+I", action = function() X.deleteKey(false) end },
+      { text = "Clear Animation of selected", action = function() X.deleteKey(true) end },
+      "-",
+      { text = "Auto Keying (moves always make keys)", check = function() return S.autoKey end,
+        action = function() S.autoKey = not S.autoKey end },
+      { text = "Smooth start / stop between keys", check = function() return data.smooth end, action = X.toggleSmooth },
+      "-",
+      { text = "Play / Stop", key = "Alt+A", action = X.togglePlay },
+      { text = "Previous Frame", key = "Left", action = function() X.stepFrame(-1) end },
+      { text = "Next Frame", key = "Right", action = function() X.stepFrame(1) end },
+      { text = "New Frame (copy of this one)", key = "Alt+N", action = X.newFrame },
+      "-",
+      { text = "Render Sprites (all frames, all directions)...", key = "F12", action = function() X.renderSprites() end },
+    }
   elseif name == "add" then
     local into = S.mode == "edit" and activeObj() and (" (into " .. activeObj().name .. ")") or ""
     return {
@@ -3383,6 +3919,7 @@ local function menuItems(name)
       { text = "Cone" .. into, action = function() opAddPrimitive("cone") end },
       { text = "Pyramid" .. into, action = function() opAddPrimitive("pyramid") end },
       { text = "Torus" .. into, action = function() opAddPrimitive("torus") end },
+      { text = "Lathe: draw a profile (vase, bottle...)" .. into, action = function() X.latheDialog() end },
       "-",
       { text = "Size: " .. S.primSize .. " px  (smaller)", action = function() S.primSize = max(2, S.primSize - 2) end, keep = true },
       { text = "Size: " .. S.primSize .. " px  (bigger)", action = function() S.primSize = S.primSize + 2 end, keep = true },
@@ -3416,6 +3953,7 @@ local function menuItems(name)
       { text = "Extrude", key = "E", action = function() opExtrude() end },
       { text = "Loop Cut", key = "Ctrl+R", action = X.armLoopCut },
       { text = "Inset Faces", key = "I", action = X.opInset },
+      { text = "Bevel Edges", key = "Ctrl+B", action = function() X.opBevel() end },
       { text = "Subdivide", action = X.opSubdivide },
       { text = "Triangulate Faces", key = "Ctrl+T", action = X.opTriangulate },
       { text = "Symmetrize (+X to -X)", action = X.opSymmetrize },
@@ -3628,7 +4166,7 @@ local function drawHeader(gc)
 
   local menus
   if S.mode == "edit" then menus = { "View", "Select", "Add", "Mesh", "UV" }
-  elseif S.mode == "object" then menus = { "View", "Select", "Add", "Object" }
+  elseif S.mode == "object" then menus = { "View", "Select", "Add", "Object", "Animate" }
   elseif S.mode == "uvedit" then menus = { "UVs" }
   else menus = { "View", "Brush" } end
   for _, name in ipairs(menus) do
@@ -4512,11 +5050,39 @@ function X.uvKey(k, shift, ctrl)
 end
 
 local ADJ_ROW = 18
+-- "Frame 3 / 8  key" in the top left of the 3D view (Object Mode)
+function X.drawFrameInfo(gc, vx, vy)
+  if not S.sprite or S.mode == "uvedit" then return end
+  local n = #S.sprite.frames
+  local data = X.animData()
+  local has = next(data.objs) ~= nil
+  if n < 2 and not has then return end
+  local fr = X.curFrame()
+  local txt = "Frame " .. fr .. " / " .. n
+  local keyed = false
+  if S.mode == "object" then
+    for _, oi in ipairs(X.selectedObjects()) do
+      for _, k in ipairs(data.objs[tostring(S.mesh.objects[oi].uid)] or {}) do
+        if k.f == fr then keyed = true end
+      end
+    end
+    if keyed then txt = txt .. "   KEY" end
+    if S.autoKey then txt = txt .. "   auto-key" end
+  elseif has then
+    txt = txt .. "   (animation shows in Object Mode)"
+  end
+  local w = textW(gc, txt) + 10
+  gc.color = Color { r = 0, g = 0, b = 0, a = 110 }
+  gc:fillRect(Rectangle(vx + 6, vy + 4, w, textH(gc) + 6))
+  gc.color = keyed and Color { r = 255, g = 200, b = 60 } or Color { r = 235, g = 235, b = 235 }
+  gc:fillText(txt, vx + 11, vy + 7)
+end
+
 function X.drawAdjust(gc, vx, vy)
   local a = S.adjust
   if not a or S.mode == "uvedit" then return end
   if a.rev ~= S.rev then S.adjust = nil; return end
-  local specs = M.PRIM_PARAMS[a.kind] or {}
+  local specs = a.specs or M.PRIM_PARAMS[a.kind] or {}
   local w = 150
   local h = 20 + #specs * ADJ_ROW + 4
   local x = vx + 6
@@ -4528,7 +5094,7 @@ function X.drawAdjust(gc, vx, vy)
   gc.color = T.tlActive
   gc:fillRect(Rectangle(x, y, w, 16))
   gc.color = T.tlActiveText
-  gc:fillText("Adjust " .. (PRIM_NAMES[a.kind] or a.kind), x + 4, y + (16 - textH(gc)) // 2)
+  gc:fillText(a.title or ("Adjust " .. (PRIM_NAMES[a.kind] or a.kind)), x + 4, y + (16 - textH(gc)) // 2)
   button(gc, x + w - 16, y + 1, 15, 14, { label = "x", style = "flat",
     tip = { "Close", nil, "Keeps the shape as it is." }, action = function() S.adjust = nil; sceneChanged() end })
   local ry = y + 20
@@ -4539,7 +5105,8 @@ function X.drawAdjust(gc, vx, vy)
     local bx = x + w - 4 - 16 - 30 - 16
     button(gc, bx, ry + 1, 16, ADJ_ROW - 2, { label = "-", action = function() X.adjustShape(key, S.lastShift and -4 or -1) end,
       tip = { sp[2], "wheel", "Click to change (Shift = 4 at a time), or turn the mouse wheel over the number." } })
-    local val = tostring(a.params[key])
+    local v = a.params[key]
+    local val = (v == floor(v)) and tostring(floor(v)) or string.format("%.1f", v)
     gc.color = T.listFace
     gc:fillRect(Rectangle(bx + 16, ry + 1, 30, ADJ_ROW - 2))
     gc.color = T.listText
@@ -4566,6 +5133,7 @@ local function onPaint(ev)
     gc:drawImage(S.display, vx, vy)
     drawOverlay(gc, vx, vy)
     X.drawAdjust(gc, vx, vy)
+    X.drawFrameInfo(gc, vx, vy)
     drawBrushPreview(gc, vx, vy)
     if S.drag and S.drag.kind == "box" and S.drag.moved then
       local d = S.drag
@@ -4989,13 +5557,21 @@ local function onKeyDown(ev)
     elseif k == "minus" then X.setGrid(-1)
     elseif k == "equal" then X.setGrid(1)
     elseif k == "x" or k == "delete" or k == "backspace" then opDelete()
+    elseif k == "a" and alt and S.mode == "object" then X.togglePlay()
+    elseif k == "n" and alt and S.mode == "object" then X.newFrame()
     elseif k == "a" and shift then opAddPrimitive("cube")
     elseif k == "a" then selectAll()
     elseif k == "f12" then X.renderSprites()
     elseif k == "n" then opFlip()
     elseif k == "z" then S.xray = not S.xray; sceneChanged()
     elseif S.mode == "object" then
-      if k == "c" and ctrl then X.copyObjects()
+      if k == "i" and alt then X.deleteKey(false)
+      elseif k == "i" then X.insertKey()
+      elseif k == "a" and alt then X.togglePlay()
+      elseif k == "n" and alt then X.newFrame()
+      elseif k == "arrowleft" then X.stepFrame(-1)
+      elseif k == "arrowright" then X.stepFrame(1)
+      elseif k == "c" and ctrl then X.copyObjects()
       elseif k == "v" and ctrl then X.pasteObjects()
       elseif k == "h" and alt then opHide(true)
       elseif k == "h" then opHide(false)
@@ -5014,6 +5590,7 @@ local function onKeyDown(ev)
       elseif k == "u" then opUnwrap("smart")
       elseif k == "i" then X.opInset()
       elseif k == "t" and ctrl then X.opTriangulate()
+      elseif k == "b" and ctrl then X.opBevel()
       elseif k == "r" and ctrl then X.armLoopCut()
       else handled = false end
     end
@@ -5031,6 +5608,7 @@ local function cleanup(st)
   pcall(function() if st.resizeListener then app.window.events:off(st.resizeListener) end end)
   pcall(function() if st.sprite and st.spriteListener then st.sprite.events:off(st.spriteListener) end end)
   pcall(function() if st.timer then st.timer:stop() end end)
+  pcall(function() if st.playTimer then st.playTimer:stop() end end)
   pcall(function() if st.tipTimer then st.tipTimer:stop() end end)
   pcall(function() if st.layerTimer then st.layerTimer:stop() end end)
 end
@@ -5131,7 +5709,7 @@ Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onM
   buildModel = buildModel, attach = attachSprite, loop = loopSelect, separate = opSeparate,
   join = opJoin, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
   layerMap = X.layerMap, fillEmpty = X.opFillEmpty, armLoopCut = X.armLoopCut, doLoopCut = X.doLoopCut,
-  turntable = X.renderTurntable, renderSprites = X.renderSprites, bake = X.bakeSprites, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
+  turntable = X.renderTurntable, X = X, renderSprites = X.renderSprites, bake = X.bakeSprites, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
   pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge } end
 
 return Panel
