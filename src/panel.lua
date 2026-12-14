@@ -506,6 +506,52 @@ function X.ensureObjLayer(oi, map)
   return X.objLayer(oi, map) or X.createObjLayer(oi)
 end
 
+-- (inside a transaction) carries painted pixels along when faces get new
+-- UVs: every texel of the new spot is read from the matching spot of the old
+-- UVs (exact for moves, quarter turns and flips)
+function X.remapPixels(remap)
+  if not remap or #remap == 0 then return end
+  local byObj = {}
+  for _, e in ipairs(remap) do
+    local f = S.mesh.faces[e.fi]
+    local fn = f and f.uv and M.uvAffine(f.uv, e.old)
+    if fn then
+      byObj[f.o] = byObj[f.o] or {}
+      table.insert(byObj[f.o], { f = f, fn = fn, old = e.old })
+    end
+  end
+  local map = X.layerMap()
+  for oi, list in pairs(byObj) do
+    local layer = X.ensureObjLayer(oi, map)
+    for _, fr in ipairs(S.sprite.frames) do
+      local src = X.celImage(layer, fr)
+      local out = Image(src)
+      local W, H = src.width, src.height
+      -- the old spots are emptied first
+      for _, e in ipairs(list) do
+        for _, r in ipairs(M.cover(e.old)) do X.fillRect(out, r, 0) end
+      end
+      local function copy(e, x, y)
+        local u, v = e.fn(x + 0.5, y + 0.5)
+        local sx, sy = floor(u), floor(v)
+        if sx >= 0 and sy >= 0 and sx < W and sy < H and x >= 0 and y >= 0 and x < W and y < H then
+          out:drawPixel(x, y, src:getPixel(sx, sy))
+        end
+      end
+      -- whole rects first (texels on slanted edges), then exact polygons
+      for _, e in ipairs(list) do
+        for _, r in ipairs(M.faceCover(e.f)) do
+          for x = r.x, r.x + r.w - 1 do copy(e, x, r.y) end
+        end
+      end
+      for _, e in ipairs(list) do
+        M.faceTexels(e.f, function(x, y) copy(e, x, y) end)
+      end
+      X.setCelImage(layer, fr, out)
+    end
+  end
+end
+
 -- (inside a transaction) paint freshly unwrapped faces with the base color
 function X.fillNewFaces(fis)
   if not fis or #fis == 0 then return end
@@ -514,7 +560,7 @@ function X.fillNewFaces(fis)
     local f = S.mesh.faces[fi]
     if f and f.uv then
       byObj[f.o] = byObj[f.o] or {}
-      table.insert(byObj[f.o], M.uvRect(f))
+      for _, r in ipairs(M.faceCover(f)) do table.insert(byObj[f.o], r) end
     end
   end
   local color = X.baseColor()
@@ -646,12 +692,14 @@ local fitUnwrap, growCanvas, fitMessage, movePiecesToLayers, syncLayerVisibility
 -- Saves the mesh as one undo step. Faces without UVs get a spot on the
 -- texture first (the canvas grows when needed) and are filled with the base
 -- color on their object's layer. Returns ok, info, newW, newH of that unwrap.
-local function commitMesh(label, extra, unwrapMode)
+local function commitMesh(label, extra, unwrapMode, size)
   if app.sprite ~= S.sprite then error("switch to the model's tab first") end
-  local uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, unwrapMode or "new")
+  local uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, unwrapMode or "new", size)
+  local shrink = nw and (nw < S.sprite.width or nh < S.sprite.height)
   S.busy = true
   local ok, err = pcall(app.transaction, label, function()
-    growCanvas(S.sprite, nw, nh)
+    if nw and not shrink then growCanvas(S.sprite, nw, nh) end
+    X.remapPixels(uinfo.remap)
     X.fillNewFaces(uinfo.placedFaces)
     if extra then extra(uinfo) end
     if S.afterCommit then local f = S.afterCommit; S.afterCommit = nil; f(uinfo) end
@@ -665,9 +713,11 @@ local function commitMesh(label, extra, unwrapMode)
     S.rev = (p.rev or 0) + 1
     p.mesh = M.serialize(S.mesh)
     p.rev = S.rev
+    if shrink then growCanvas(S.sprite, nw, nh) end
   end)
   S.busy = false
   if not ok then error(err) end
+  if nw then pcall(app.refresh) end
   S.texDirty = true
   sceneChanged()
   local m, isErr = fitMessage(uok, uinfo, nw, nh)
@@ -1130,9 +1180,17 @@ end
 -- remembers the old value so shape tools can redraw their preview
 function X.putTexel(x, y, value, fi, changed)
   local f = S.mesh.faces[fi]
-  local rect = S.stroke.rects[fi]
-  if not rect then rect = M.uvRect(f); S.stroke.rects[fi] = rect end
-  if x < rect.x or y < rect.y or x >= rect.x + rect.w or y >= rect.y + rect.h then return end
+  -- only texels this face really covers (neighbouring triangles may sit
+  -- inside its bounding box)
+  local cells = S.stroke.rects[fi]
+  if not cells then
+    cells = {}
+    for _, r in ipairs(M.faceCover(f)) do
+      for xx = r.x, r.x + r.w - 1 do cells[r.y * 65536 + xx] = true end
+    end
+    S.stroke.rects[fi] = cells
+  end
+  if not cells[y * 65536 + x] then return end
   if x < 0 or y < 0 or x >= S.tex.w or y >= S.tex.h then return end
   local layer = X.faceLayer(fi)
   local img = X.strokeImage(layer)
@@ -1847,30 +1905,69 @@ local PRIM_NAMES = { cube = "Cube", plane = "Plane", cylinder = "Cylinder", sphe
 
 -- Unwrap new faces. When they do not fit, the texture canvas grows (bottom /
 -- right, existing pixels stay where they are) until they do.
--- Returns ok, info, newW, newH (newW/newH only when the canvas must grow).
-function fitUnwrap(mesh, spr, gap, mode)
+-- Returns ok, info, newW, newH (newW/newH only when the canvas size changes).
+-- The canvas grows in small steps (16 px), the shorter side first, so the
+-- texture stays compact instead of doubling.
+function fitUnwrap(mesh, spr, gap, mode, size)
   mode = mode or "smart"
+  gap = gap or 1
   local w, h = spr.width, spr.height
-  local ok, info = M.unwrap(mesh, w, h, gap or 2, mode)
-  if ok or prefs.autoGrow == false then return ok, info end
-  local w0, h0 = w, h
-  for _ = 1, 8 do
-    if h <= w then h = h * 2 else w = w * 2 end
+  if size then w, h = size[1], size[2] end
+  local ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, srcW = spr.width, srcH = spr.height })
+  if ok then
+    if w ~= spr.width or h ~= spr.height then return ok, info, w, h end
+    return ok, info
+  end
+  if prefs.autoGrow == false then return ok, info end
+  -- try bigger canvases from the smallest area up (16 px steps), so the
+  -- texture grows only as much as needed
+  local need = M.tightSize(mesh, gap, mode == "fresh" and "fresh" or "all")
+  local cands = {}
+  for dw = 0, 512, 16 do
+    for dh = 0, 512, 16 do
+      local cw, ch = w + dw, h + dh
+      if (dw > 0 or dh > 0) and cw <= 2048 and ch <= 2048 and cw * ch >= need * need * 0.9 then
+        cands[#cands+1] = { cw, ch }
+      end
+    end
+  end
+  -- small area, but not a long thin strip
+  local function score(c) return c[1] * c[2] * math.sqrt(max(c[1], c[2]) / min(c[1], c[2])) end
+  table.sort(cands, function(a, b)
+    local sa, sb = score(a), score(b)
+    if sa ~= sb then return sa < sb end
+    return a[1] < b[1]
+  end)
+  for i = 1, min(#cands, 60) do
+    local c = cands[i]
+    ok, info = M.unwrap(mesh, c[1], c[2], gap, mode, { style = prefs.uvStyle, srcW = spr.width, srcH = spr.height })
+    if ok then return ok, info, c[1], c[2] end
+  end
+  -- far too small: grow in big steps
+  for _ = 1, 40 do
+    if h <= w then h = h + 64 else w = w + 64 end
     if w > 2048 or h > 2048 then break end
-    -- undo the partial placement of the failed try
-    ok, info = M.unwrap(mesh, w, h, gap or 2, mode)
+    ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, srcW = spr.width, srcH = spr.height })
     if ok then return ok, info, w, h end
   end
   return ok, info
 end
 
+-- uses Aseprite's own Canvas Size command so the editor notices the new size
+-- (a plain sprite:crop left the new area undrawn until it was painted on)
 function growCanvas(spr, w, h)
-  if w and h then spr:crop(Rectangle(0, 0, w, h)) end
+  if not (w and h) then return end
+  local dw, dh = w - spr.width, h - spr.height
+  if dw == 0 and dh == 0 then return end
+  local ok = pcall(function()
+    app.command.CanvasSize { ui = false, left = 0, top = 0, right = dw, bottom = dh, trimOutside = true }
+  end)
+  if not ok or spr.width ~= w or spr.height ~= h then spr:crop(Rectangle(0, 0, w, h)) end
 end
 
 function fitMessage(ok, info, w, h)
   if not ok then return info.failed .. " faces did not fit the texture (max 2048 px)", true end
-  if w then return "Texture grown to " .. w .. "x" .. h .. " so everything fits", false end
+  if w then return "Texture is now " .. w .. "x" .. h, false end
   return nil
 end
 
@@ -2170,34 +2267,33 @@ local function opRename(oi)
   end
 end
 
-local function movePixels_(moves)
-  if #moves == 0 then return end
-  for _, cel in ipairs(S.sprite.cels) do
-    if cel.layer.isImage then
-      local full = Image(S.sprite.width, S.sprite.height, cel.image.colorMode)
-      full:drawImage(cel.image, cel.position)
-      local out = Image(full)
-      for _, mv in ipairs(moves) do
-        for y = 0, mv.from.h - 1 do for x = 0, mv.from.w - 1 do out:drawPixel(mv.from.x + x, mv.from.y + y, 0) end end
-      end
-      for _, mv in ipairs(moves) do
-        for y = 0, mv.from.h - 1 do for x = 0, mv.from.w - 1 do
-          out:drawPixel(mv.to.x + x, mv.to.y + y, full:getPixel(mv.from.x + x, mv.from.y + y))
-        end end
-      end
-      cel.image = out
-      cel.position = Point(0, 0)
-    end
-  end
-end
-
 local function opUnwrap(mode)
   if not needModel() then return end
-  if mode == "all" then
-    local ok, info, nw, nh = commitMesh("Repack UVs", function(info) movePixels_(info.moves) end, "all")
-    if ok and not nw then say("UVs repacked") end
+  if mode == "tight" or mode == "tightFresh" then
+    -- smallest square-ish texture that holds everything; pixels move along
+    local um = mode == "tight" and "all" or "fresh"
+    local side = M.tightSize(S.mesh, S.gap, um)
+    local test = M.copy(S.mesh)
+    local w, h = side, side
+    local okFit = false
+    for _ = 1, 400 do
+      if M.unwrap(test, w, h, S.gap, um, { style = prefs.uvStyle }) then okFit = true break end
+      test = M.copy(S.mesh)
+      if h <= w then h = h + 8 else w = w + 8 end
+      if w > 2048 or h > 2048 then break end
+    end
+    if not okFit then say("Could not pack the texture", true); return end
+    local ow, oh = S.sprite.width, S.sprite.height
+    local ok = commitMesh(mode == "tight" and "Pack UVs Tight" or "Unwrap Everything", nil, um, { w, h })
+    if ok then say("Packed: texture " .. ow .. "x" .. oh .. " -> " .. w .. "x" .. h .. " (painting kept)") end
+  elseif mode == "all" then
+    local ok, info, nw = commitMesh("Repack UVs", nil, "all")
+    if ok and not nw then say("UVs repacked (painting kept)") end
+  elseif mode == "fresh" then
+    local ok, info, nw = commitMesh("Unwrap Everything", nil, "fresh")
+    if ok and not nw then say("Unwrapped again into islands (painting kept)") end
   else
-    local ok, info, nw, nh = commitMesh("Unwrap", function(info) movePixels_(info.moves) end, "smart")
+    local ok, info, nw, nh = commitMesh("Unwrap", nil, "smart")
     if ok and not nw then
       say(info.placed > 0 and ("Unwrapped " .. info.placed .. " faces") or "Nothing new to unwrap")
     end
@@ -2664,7 +2760,7 @@ local function buildModel(spr, shape, size, fillColor)
     local oi = M.addObject(mesh, PRIM_NAMES[shape] or "Object")
     M.addPrimitive(mesh, shape, size, oi)
   end
-  local ok = M.unwrap(mesh, spr.width, spr.height, 2, "smart")
+  local ok = M.unwrap(mesh, spr.width, spr.height, 1, "smart", { style = prefs.uvStyle })
   app.transaction("Create 3D model", function()
     local layer = spr.layers[1]
     if fillColor then
@@ -3048,17 +3144,28 @@ local function menuItems(name)
       "-",
       { text = "Reset to Pixel-Perfect", key = "U", action = X.uvReset },
       { text = "Snap Corners to Pixels", action = X.uvSnap },
-      { text = "Smart Unwrap Object", action = function() opUnwrap("smart") end },
+      { text = "Unwrap New Faces", action = function() opUnwrap("smart") end },
+      { text = "Unwrap Everything Again (islands)", action = function() opUnwrap("fresh") end },
+      { text = "Pack Tight (smallest texture)", action = function() opUnwrap("tight") end },
       "-",
       { text = "Fit View", key = "Home", action = X.uvFit },
     }
   elseif name == "uv" then
     return {
       { text = "Unwrap New Faces", key = "U", action = function() opUnwrap("smart") end },
-      { text = "Repack All (moves pixels)", action = function() opUnwrap("all") end },
+      { text = "Unwrap Everything Again (islands)", action = function() opUnwrap("fresh") end },
+      { text = "Repack All", action = function() opUnwrap("all") end },
+      { text = "Pack Tight (smallest texture)", action = function() opUnwrap("tight") end },
       "-",
       { text = "Fill Empty Faces", action = X.opFillEmpty },
       { text = "Base Color...", action = X.baseColorDialog },
+      "-",
+      { text = "Style: Strips (smooth parts joined)", check = function() return (prefs.uvStyle or "strips") == "strips" end,
+        action = function() prefs.uvStyle = "strips"; say("New unwraps join smooth surfaces into strips (use Unwrap Everything Again to redo)") end },
+      { text = "Style: Islands (boxes unfold to crosses)", check = function() return prefs.uvStyle == "islands" end,
+        action = function() prefs.uvStyle = "islands"; say("New unwraps unfold whole shapes (use Unwrap Everything Again to redo)") end },
+      { text = "Style: Separate Faces (most compact)", check = function() return prefs.uvStyle == "faces" end,
+        action = function() prefs.uvStyle = "faces"; say("New unwraps keep every face apart (use Unwrap Everything Again to redo)") end },
       "-",
       { text = "Grow texture when full", check = function() return prefs.autoGrow ~= false end,
         action = function() prefs.autoGrow = (prefs.autoGrow == false) end },
@@ -3772,7 +3879,7 @@ function X.uvApply(kind, a, b)
   for fi in pairs(sel) do
     local f = S.mesh.faces[fi]
     srcRects[f.o] = srcRects[f.o] or {}
-    table.insert(srcRects[f.o], M.uvRect(f))
+    for _, r in ipairs(M.faceCover(f)) do table.insert(srcRects[f.o], r) end
     objs[f.o] = true
   end
   for fi in pairs(sel) do
@@ -3799,7 +3906,7 @@ function X.uvApply(kind, a, b)
         local dst = {}
         for fi in pairs(sel) do
           local f = S.mesh.faces[fi]
-          if f.o == oi then dst[#dst+1] = M.uvRect(f) end
+          if f.o == oi then for _, r in ipairs(M.faceCover(f)) do dst[#dst+1] = r end end
         end
         for _, fr in ipairs(S.sprite.frames) do
           local src = X.celImage(layer, fr)
@@ -4533,7 +4640,7 @@ function Panel.open()
     mode = "object", editTool = "select", objectTool = "select", paintTool = "draw", brush = 1,
     pixelScale = tonumber(prefs.pixelScale) or 2,
     shading = true, xray = false, grid = true, snap = true, paintWire = false,
-    primSize = 16, gap = 2, outlinerOpen = true, outScroll = 0, gridStep = 1, mirror = false,
+    primSize = 16, gap = 1, outlinerOpen = true, outScroll = 0, gridStep = 1, mirror = false,
     cam = R.newCamera(), sel = emptySel("vert"), objSel = {},
     sceneDirty = true, texDirty = true, cw = 640, ch = 480, hits = {},
   }

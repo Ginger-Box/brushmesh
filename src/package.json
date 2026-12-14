@@ -2,7 +2,7 @@
   "name": "pixel3d",
   "displayName": "Pixel 3D",
   "description": "A small 3D modeler inside Aseprite: build low-poly models and paint pixel-perfect textures on them.",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": { "name": "Pixel 3D" },
   "license": "MIT",
   "categories": ["Scripts"],
