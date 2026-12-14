@@ -2410,7 +2410,7 @@ function X.latheDialog(given)
       onpaint = function(ev)
         local gc = ev.context
         gc.antialias = false
-        gc.color = T.listFace or Color { r = 40, g = 40, b = 48 }
+        gc.color = Color { r = 52, g = 52, b = 64 }
         gc:fillRect(Rectangle(0, 0, CW, CH))
         gc.color = Color { r = 128, g = 128, b = 128, a = 40 }
         for gx = AX % U, CW, U do gc:fillRect(Rectangle(gx, 0, 1, CH)) end
