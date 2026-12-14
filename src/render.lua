@@ -309,7 +309,8 @@ function R.render(B, V, st)
 
   -- light: a headlight from the upper left (view space) by default, or a
   -- fixed sun in world space (st.sun = direction towards the light)
-  local L = { -0.45, 0.65, -0.6 }
+  -- L = the direction the light travels: from upper left, behind the camera
+  local L = { 0.45, -0.65, 0.6 }
   if st.sun then
     local d = st.sun
     L = { -(d[1]*V.r[1] + d[2]*V.r[2] + d[3]*V.r[3]), -(d[1]*V.u[1] + d[2]*V.u[2] + d[3]*V.u[3]),
@@ -672,5 +673,216 @@ function R.edgeDistance(B, V, p, q, bx, by, xray)
   end
   return d
 end
+
+-------------------------------------------------------------------------------
+-- sprite baking: turns a rendered buffer into a clean pixel-art frame
+-- opts: pal = { {r,g,b}, ... } (snap to these colors), dither = 0 | 2 | 4,
+--   clean = drop stray silhouette pixels, lines = dark lines where parts
+--   overlap, outline = nil | "outside" | "inside", outlineColor = pixel or
+--   nil (a darker shade of the edge color), corners = 8-way outline,
+--   bg = pixel or nil, x0, y0, w, h = the part of the buffer to bake
+-------------------------------------------------------------------------------
+local BAYER4 = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 }
+local BAYER2 = { 0, 2, 3, 1 }
+
+local function rgbOf(p) return p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff end
+local function pack(r, g, b, a)
+  return ((a or 255) << 24) | (b << 16) | (g << 8) | r
+end
+
+-- Oklab (perceptual) of an sRGB color; shading by a factor k scales L, a
+-- and b alike (by cbrt-ish), so a/L and b/L describe the "ramp" a color is on
+local function lin(c) c = c / 255; return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4 end
+local function oklab(r, g, b)
+  r, g, b = lin(r), lin(g), lin(b)
+  local l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ^ (1 / 3)
+  local m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ^ (1 / 3)
+  local s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ^ (1 / 3)
+  return 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+         1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+         0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+end
+R.oklab = oklab
+
+-- Palette shading. For a texel color and a light factor: the texel's own
+-- palette color sets the ramp (hue), the light sets how bright; the result is
+-- the palette color on that ramp nearest in brightness (plus the runner-up
+-- and how far toward it, for dithering).
+function R.paletteMatcher(pal)
+  local P = {}
+  for i, c in ipairs(pal) do
+    local L, a, b = oklab(c[1], c[2], c[3])
+    local Ld = math.max(L, 0.08)
+    P[i] = { L = L, a = a, b = b, ca = a / Ld, cb = b / Ld, pix = pack(c[1], c[2], c[3]) }
+  end
+  local n = #P
+  local nearest = {}
+  local function nearestOf(p)
+    local key = p & 0xffffff
+    local hit = nearest[key]
+    if hit then return hit end
+    local L, a, b = oklab(rgbOf(p))
+    local bd = math.huge
+    for i = 1, n do
+      local q = P[i]
+      local d = (q.L - L) ^ 2 + (q.a - a) ^ 2 + (q.b - b) ^ 2
+      if d < bd then bd, hit = d, i end
+    end
+    nearest[key] = hit
+    return hit
+  end
+  local cache = {}
+  return function(tex, shade)
+    shade = shade or 1
+    local sq = math.floor(shade * 64 + 0.5)
+    local key = (tex & 0xffffff) * 128 + sq
+    local hit = cache[key]
+    if hit then return hit end
+    local base = P[nearestOf(tex)]
+    -- sRGB factor k is about k^2.2 in linear light, Oklab L goes with its cube root
+    local Lt = base.L * (sq / 64) ^ 0.73
+    local d1, d2, i1, i2 = math.huge, math.huge, 1, 1
+    for i = 1, n do
+      local q = P[i]
+      local d = (q.L - Lt) ^ 2 + 0.6 * ((q.ca - base.ca) ^ 2 + (q.cb - base.cb) ^ 2)
+      if d < d1 then d2, i2 = d1, i1; d1, i1 = d, i
+      elseif d < d2 then d2, i2 = d, i end
+    end
+    local A, B = P[i1], P[i2]
+    local t = 0
+    -- dither only toward a color of the same ramp on the other side of Lt
+    local sameRamp = (A.ca - B.ca) ^ 2 + (A.cb - B.cb) ^ 2 < 0.02
+    if sameRamp and (B.L - Lt) * (A.L - Lt) < 0 and math.abs(B.L - A.L) > 1e-6 then
+      t = math.min(0.5, math.abs(Lt - A.L) / math.abs(B.L - A.L))
+    end
+    hit = { A.pix, B.pix, t }
+    cache[key] = hit
+    return hit
+  end
+end
+
+function R.bake(B, img, opts)
+  local W = B.w
+  local x0, y0 = opts.x0 or 0, opts.y0 or 0
+  local w, h = opts.w or img.width, opts.h or img.height
+  local face, color, depth = B.face, B.color, B.depth
+  local c = {}        -- baked colors, 0 = empty
+  local dz, sh = {}, {}
+  local fshade = B.fshade or {}
+  for y = 0, h - 1 do
+    for x = 0, w - 1 do
+      local bi = (y + y0) * W + x + x0 + 1
+      local i = y * w + x + 1
+      if face[bi] ~= 0 then
+        c[i] = color[bi]; dz[i] = depth[bi]
+        sh[i] = fshade[face[bi]] or 1
+      else c[i] = 0; dz[i] = math.huge end
+    end
+  end
+  local function filled(x, y)
+    return x >= 0 and y >= 0 and x < w and y < h and c[y * w + x + 1] ~= 0
+  end
+  if opts.clean then
+    -- stray pixels: at most one filled neighbour (spikes and specks)
+    local drop = {}
+    for y = 0, h - 1 do
+      for x = 0, w - 1 do
+        if filled(x, y) then
+          local nb = (filled(x - 1, y) and 1 or 0) + (filled(x + 1, y) and 1 or 0)
+                   + (filled(x, y - 1) and 1 or 0) + (filled(x, y + 1) and 1 or 0)
+          if nb <= 1 then drop[#drop+1] = y * w + x + 1 end
+        end
+      end
+    end
+    for _, i in ipairs(drop) do c[i] = 0; dz[i] = math.huge end
+  end
+  local function darker(p, k)
+    local r, g, b = rgbOf(p)
+    -- darker and a bit cooler, the usual pixel-art shadow shift
+    return pack(math.floor(r * k * 0.92), math.floor(g * k * 0.96), math.min(255, math.floor(b * k + 12)))
+  end
+  if opts.lines then
+    -- the far side of a depth jump gets a darker pixel
+    local thr = opts.lineDepth or 2.5
+    local mark = {}
+    for y = 0, h - 1 do
+      for x = 0, w - 1 do
+        local i = y * w + x + 1
+        if c[i] ~= 0 then
+          local z = dz[i]
+          for _, o in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+            local xx, yy = x + o[1], y + o[2]
+            if filled(xx, yy) and z - dz[yy * w + xx + 1] > thr then mark[#mark+1] = i break end
+          end
+        end
+      end
+    end
+    for _, i in ipairs(mark) do c[i] = darker(c[i], 0.55); sh[i] = (sh[i] or 1) * 0.55 end
+  end
+  local match = opts.pal and #opts.pal > 0 and R.paletteMatcher(opts.pal) or nil
+  if match then
+    local dither = opts.dither or 0
+    for y = 0, h - 1 do
+      for x = 0, w - 1 do
+        local i = y * w + x + 1
+        if c[i] ~= 0 then
+          -- back out the light: texel color + light factor
+          local k = sh[i] or 1
+          local p = c[i]
+          if k > 0.05 and k ~= 1 then
+            local r, g, b = rgbOf(p)
+            p = pack(math.min(255, math.floor(r / k + 0.5)), math.min(255, math.floor(g / k + 0.5)), math.min(255, math.floor(b / k + 0.5)))
+          end
+          local m = match(p, k)
+          local th = 0
+          -- flat faces stay solid unless the light sits well between two steps
+          local t = m[3]
+          t = t < 0.18 and 0 or (t - 0.18) / 0.32 * 0.5
+          if dither == 4 then th = (BAYER4[(y % 4) * 4 + x % 4 + 1] + 0.5) / 16
+          elseif dither == 2 then th = (BAYER2[(y % 2) * 2 + x % 2 + 1] + 0.5) / 4 end
+          c[i] = (dither > 0 and t > th) and m[2] or m[1]
+        end
+      end
+    end
+  end
+  local outline = opts.outline
+  if outline then
+    local dirs = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+    if opts.corners then
+      dirs[5] = { 1, 1 }; dirs[6] = { -1, 1 }; dirs[7] = { 1, -1 }; dirs[8] = { -1, -1 }
+    end
+    local put = {}
+    for y = 0, h - 1 do
+      for x = 0, w - 1 do
+        local i = y * w + x + 1
+        local here = c[i] ~= 0
+        if (outline == "outside") ~= here then
+          for _, o in ipairs(dirs) do
+            local xx, yy = x + o[1], y + o[2]
+            local there = filled(xx, yy)
+            -- inside: the edge of the image counts as outside too
+            if outline == "inside" and not (xx >= 0 and yy >= 0 and xx < w and yy < h) then there = false end
+            if there ~= here then
+              local src = here and c[i] or c[yy * w + xx + 1]
+              local col = opts.outlineColor or darker(src, 0.4)
+              if match and not opts.outlineColor then col = match(src, 0.3)[1] end
+              put[#put+1] = { i, col }
+              break
+            end
+          end
+        end
+      end
+    end
+    for _, e in ipairs(put) do c[e[1]] = e[2] end
+  end
+  local bg = opts.bg
+  for y = 0, h - 1 do
+    for x = 0, w - 1 do
+      local p = c[y * w + x + 1]
+      if p ~= 0 then img:drawPixel(x, y, p) elseif bg then img:drawPixel(x, y, bg) end
+    end
+  end
+end
+
 
 return R

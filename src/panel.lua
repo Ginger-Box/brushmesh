@@ -2570,85 +2570,181 @@ Panel._applyScene = X.applySceneBg
 -------------------------------------------------------------------------------
 -- turntable: renders the model turning around into frames of a new sprite
 -------------------------------------------------------------------------------
-function X.renderTurntable()
-  if not needModel() then return end
-  local sc = X.sceneProps()
-  local d = Dialog { title = "Render Turntable" }
-  d:number { id = "frames", label = "Frames", text = "8", decimals = 0 }
-  d:number { id = "scale", label = "Screen px per texel", text = "1", decimals = 1 }
-  d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = floor(math.deg(S.cam.pitch)) }
-  d:check { id = "start", label = "Start", text = "from the current view angle", selected = true }
-  d:check { id = "bg", label = "Background", text = "fill (else transparent)", selected = false }
-  d:check { id = "outline", label = "Outline", text = "1 px outline in the foreground color", selected = false }
-  d:number { id = "ms", label = "Frame time (ms)", text = "100", decimals = 0 }
-  d:label { text = "Uses the Scene light. 1 px per texel keeps every texture pixel one screen pixel." }
-  d:button { id = "ok", text = "Render" }
-  d:button { id = "cancel", text = "Cancel" }
-  d:show()
-  local data = d.data
-  if not data.ok or not S or not S.mesh then return end
-  local n = max(1, min(64, floor(tonumber(data.frames) or 8)))
-  local k = max(0.25, tonumber(data.scale) or 1)
+-- Render the model into game-ready sprites: 4 / 8 directions (one tagged
+-- frame each), the current view, or a smooth turntable. Colors can be snapped
+-- to the model's palette (with optional ordered dithering), and an outline,
+-- overlap lines and stray-pixel cleanup make it read like hand-made pixel art.
+X.DIR_NAMES = {
+  [4] = { "S", "W", "N", "E" },
+  [8] = { "S", "SW", "W", "NW", "N", "NE", "E", "SE" },
+}
+X.BAKE_KEYS = { "views", "start", "pitch", "light", "colors", "dither", "outline", "corners", "lines",
+  "clean", "trim", "bg", "frames", "scale", "ms" }
+X.BAKE_VIEWS = { "8 directions", "4 directions", "Current view", "Turntable (smooth spin)" }
+X.BAKE_LIGHT = { "Scene light", "Scene light, smooth (good with dithering)", "No light (texture only)" }
+X.BAKE_COLORS = { "Only the model's palette", "Any colors" }
+X.BAKE_DITHER = { "No dithering", "Dither 2x2", "Dither 4x4" }
+X.BAKE_OUTLINE = { "No outline", "Outside, darker shade", "Outside, foreground color", "Inside, darker shade" }
+
+function X.bakeSprites(o)
   local hid = hiddenSet()
   local vset = {}
   for _, f in ipairs(S.mesh.faces) do if not hid[f.o] then for _, vi in ipairs(f.v) do vset[vi] = true end end end
   local mn, mx = M.bounds(S.mesh, vset)
-  if not mn then say("Nothing visible to render"); return end
+  if not mn then return nil, "Nothing visible to render" end
   local c = { (mn[1]+mx[1])/2, (mn[2]+mx[2])/2, (mn[3]+mx[3])/2 }
   local rad = V3.len(V3.sub(mx, mn)) / 2
-  local size = max(8, ceil(rad * 2 * k) + 4)
+  local k = o.scale
+  local size = max(8, ceil(rad * 2 * k) + 6)
   if S.texDirty then refreshTexture() end
-  local outline = data.outline and app.fgColor.rgbaPixel or nil
-  local bgColor = data.bg and R.BG or nil
-  local frames = {}
+  -- which camera angles, and the tag of each frame
+  local yaws, names = {}, {}
+  if o.views == X.BAKE_VIEWS[1] or o.views == X.BAKE_VIEWS[2] then
+    local n = o.views == X.BAKE_VIEWS[1] and 8 or 4
+    for i = 0, n - 1 do yaws[#yaws+1] = i * 2 * math.pi / n; names[#names+1] = X.DIR_NAMES[n][i + 1] end
+  elseif o.views == X.BAKE_VIEWS[3] then
+    yaws[1] = S.cam.yaw
+  else
+    local n = max(1, min(64, floor(o.frames or 8)))
+    local y0 = o.start and S.cam.yaw or 0
+    for i = 0, n - 1 do yaws[#yaws+1] = y0 + i * 2 * math.pi / n end
+  end
+  local pal
+  if o.colors == X.BAKE_COLORS[1] then
+    pal = {}
+    local P = S.sprite.palettes[1]
+    local seen = {}
+    for i = 0, #P - 1 do
+      local col = P:getColor(i)
+      local key = col.red * 65536 + col.green * 256 + col.blue
+      if col.alpha > 0 and not seen[key] then seen[key] = true; pal[#pal+1] = { col.red, col.green, col.blue } end
+    end
+    if #pal == 0 then pal = nil end
+  end
+  local ol = o.outline
+  local bakeOpts = {
+    pal = pal,
+    dither = (o.dither == X.BAKE_DITHER[2] and 2) or (o.dither == X.BAKE_DITHER[3] and 4) or 0,
+    clean = o.clean, lines = o.lines, lineDepth = 2.5, corners = o.corners,
+    outline = (ol == X.BAKE_OUTLINE[2] or ol == X.BAKE_OUTLINE[3]) and "outside" or (ol == X.BAKE_OUTLINE[4] and "inside") or nil,
+    outlineColor = ol == X.BAKE_OUTLINE[3] and app.fgColor.rgbaPixel or nil,
+  }
   local B = R.newBuffers(size, size)
-  local yaw0 = data.start and S.cam.yaw or 0
-  for i = 0, n - 1 do
-    local cam = { yaw = yaw0 + i * 2 * math.pi / n, pitch = math.rad(data.pitch), target = c,
+  local imgs = {}
+  local bx0, by0, bx1, by1 = size, size, -1, -1
+  for i, yaw in ipairs(yaws) do
+    local cam = { yaw = yaw, pitch = math.rad(o.pitch or 30), target = c,
                   dist = rad * 4 + 10, fov = S.cam.fov, ortho = true }
     local V = R.setup(cam, size, size)
     V.k = k
     local st = renderState { clean = true }
     st.hidden = hid
-    st.shading = true
+    st.shading = o.light ~= X.BAKE_LIGHT[3]
+    if o.light == X.BAKE_LIGHT[2] then st.bands = 0 end
     R.render(B, V, st)
     local img = Image(size, size, ColorMode.RGB)
+    R.bake(B, img, bakeOpts)
+    imgs[i] = img
+    -- the part every frame uses (frames stay aligned when cropped)
     for y = 0, size - 1 do
       for x = 0, size - 1 do
-        local idx = y * size + x + 1
-        if B.face[idx] ~= 0 then img:drawPixel(x, y, B.color[idx])
-        elseif bgColor then img:drawPixel(x, y, bgColor) end
-      end
-    end
-    if outline then
-      for y = 0, size - 1 do
-        for x = 0, size - 1 do
-          local idx = y * size + x + 1
-          if B.face[idx] == 0 then
-            local near = false
-            for _, o in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
-              local xx, yy = x + o[1], y + o[2]
-              if xx >= 0 and yy >= 0 and xx < size and yy < size and B.face[yy * size + xx + 1] ~= 0 then near = true break end
-            end
-            if near then img:drawPixel(x, y, outline) end
-          end
+        if img:getPixel(x, y) >> 24 ~= 0 then
+          if x < bx0 then bx0 = x end
+          if x > bx1 then bx1 = x end
+          if y < by0 then by0 = y end
+          if y > by1 then by1 = y end
         end
       end
     end
-    frames[#frames+1] = img
   end
   S.sceneDirty = true
-  local spr = Sprite(size, size, ColorMode.RGB)
-  app.transaction("Turntable", function()
-    spr.layers[1].name = "Turntable"
-    for i = 2, n do spr:newEmptyFrame(i) end
-    for i, img in ipairs(frames) do
+  if bx1 < 0 then return nil, "Nothing visible to render" end
+  local W, H, ox, oy = size, size, 0, 0
+  if o.trim then
+    local pad = o.pad or 1
+    ox, oy = max(0, bx0 - pad), max(0, by0 - pad)
+    W, H = min(size, bx1 + pad + 1) - ox, min(size, by1 + pad + 1) - oy
+  end
+  local out = {}
+  for i, img in ipairs(imgs) do
+    local cut = Image(W, H, ColorMode.RGB)
+    if o.bg then cut:clear(o.bg) end
+    cut:drawImage(img, Point(-ox, -oy))
+    out[i] = cut
+  end
+  return { images = out, names = names, w = W, h = H, pal = pal and S.sprite.palettes[1] or nil }
+end
+
+function X.renderSprites(preset)
+  if not needModel() then return end
+  local last = {}
+  for _, key in ipairs(X.BAKE_KEYS) do last[key] = prefs["bake_" .. key] end
+  local o = preset
+  if not o then
+    local d = Dialog { title = "Render Sprites" }
+    local function pick(t, v) for _, x in ipairs(t) do if x == v then return v end end return t[1] end
+    d:combobox { id = "views", label = "Views", options = X.BAKE_VIEWS, option = pick(X.BAKE_VIEWS, last.views) }
+    d:number { id = "frames", label = "Turntable frames", text = tostring(last.frames or 8), decimals = 0 }
+    d:check { id = "start", label = "", text = "turntable starts at the current view", selected = last.start ~= false }
+    d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = last.pitch or 30 }
+    d:number { id = "scale", label = "Pixels per unit", text = tostring(last.scale or 1), decimals = 2 }
+    d:separator { text = "Look" }
+    d:combobox { id = "light", label = "Light", options = X.BAKE_LIGHT, option = pick(X.BAKE_LIGHT, last.light) }
+    d:combobox { id = "colors", label = "Colors", options = X.BAKE_COLORS, option = pick(X.BAKE_COLORS, last.colors) }
+    d:combobox { id = "dither", label = "Dithering", options = X.BAKE_DITHER, option = pick(X.BAKE_DITHER, last.dither) }
+    d:combobox { id = "outline", label = "Outline", options = X.BAKE_OUTLINE, option = pick(X.BAKE_OUTLINE, last.outline) }
+    d:check { id = "corners", label = "", text = "outline corners too (thicker look)", selected = last.corners == true }
+    d:check { id = "lines", label = "", text = "dark lines where parts overlap", selected = last.lines ~= false }
+    d:check { id = "clean", label = "", text = "remove stray edge pixels", selected = last.clean ~= false }
+    d:separator { text = "Output" }
+    d:check { id = "trim", label = "", text = "crop to the model (same size every frame)", selected = last.trim ~= false }
+    d:check { id = "bg", label = "", text = "fill the background (else transparent)", selected = last.bg == true }
+    d:number { id = "ms", label = "Frame time (ms)", text = tostring(last.ms or 100), decimals = 0 }
+    d:label { text = "Directions: S faces you, then clockwise. Each becomes a tagged frame." }
+    d:button { id = "ok", text = "Render" }
+    d:button { id = "cancel", text = "Cancel" }
+    d:show()
+    local data = d.data
+    if not data or not data.ok or not S or not S.mesh then return end
+    o = {}
+    for _, key in ipairs({ "views", "start", "pitch", "light", "colors", "dither", "outline", "corners", "lines", "clean", "trim", "bg" }) do
+      o[key] = data[key]
+    end
+    o.frames = tonumber(data.frames) or 8
+    o.scale = tonumber(data.scale) or 1
+    o.ms = tonumber(data.ms) or 100
+    for _, key in ipairs(X.BAKE_KEYS) do prefs["bake_" .. key] = o[key] end
+  end
+  local given = o
+  o = {}
+  for key, v in pairs(given) do o[key] = v end
+  o.scale = max(0.25, min(8, o.scale or 1))
+  if o.bg == true then o.bg = R.BG end
+  local res, err = X.bakeSprites(o)
+  if not res then say(err); return end
+  local name = (S.sprite.filename ~= "" and app.fs.fileTitle(S.sprite.filename)) or "model"
+  local spr = Sprite(res.w, res.h, ColorMode.RGB)
+  app.transaction("Render Sprites", function()
+    if res.pal then spr:setPalette(res.pal) end
+    spr.layers[1].name = name
+    for i = 2, #res.images do spr:newEmptyFrame(i) end
+    for i, img in ipairs(res.images) do
       if i == 1 then spr.cels[1].image = img else spr:newCel(spr.layers[1], spr.frames[i], img, Point(0, 0)) end
-      spr.frames[i].duration = max(10, tonumber(data.ms) or 100) / 1000
+      spr.frames[i].duration = max(10, o.ms or 100) / 1000
+    end
+    for i, nm in ipairs(res.names) do
+      local tag = spr:newTag(i, i)
+      tag.name = nm
     end
   end)
   app.refresh()
-  say("Rendered " .. n .. " frames (" .. size .. "x" .. size .. ") into a new sprite")
+  say("Rendered " .. #res.images .. " frame(s), " .. res.w .. "x" .. res.h .. ", into a new sprite")
+  return spr
+end
+
+-- old name, kept for scripts
+function X.renderTurntable()
+  return X.renderSprites()
 end
 
 -------------------------------------------------------------------------------
@@ -3149,6 +3245,7 @@ local HELP = {
   "          G R S move/rotate/scale | Shift+D duplicate | X delete | H hide | Alt+H unhide",
   "          Ctrl+J join | F2 rename | Shift+A add (next to the others)",
   "          Ctrl+C / Ctrl+V copy and paste objects with their pixels (also into another model)",
+  "Render    F12 or menu > Render Sprites: 4/8 directions as tagged frames, palette ramps, dithering, outline",
   "          after Add: the box bottom left changes sides, rings, size (wheel over a number)",
   "EDIT      1 vertex | 2 edge | 3 face | click / drag select (Shift adds) | Alt+click loop",
   "          G R S, then X / Y / Z axis | click confirms | RMB / Esc cancel | Ctrl no snap",
@@ -3393,7 +3490,7 @@ local function menuItems(name)
       { text = "Import OBJ...", action = function() Panel.importOBJ() end },
       { text = "Export Model (OBJ, glTF, STL, PLY)...", action = exportOBJ },
       { text = "Snapshot View to New Sprite", action = snapshot },
-      { text = "Render Turntable...", action = X.renderTurntable },
+      { text = "Render Sprites (directions, turntable)...", action = function() X.renderSprites() end },
       "-",
       { text = "Scene (background, light)...", action = X.sceneDialog },
       "-",
@@ -4894,6 +4991,7 @@ local function onKeyDown(ev)
     elseif k == "x" or k == "delete" or k == "backspace" then opDelete()
     elseif k == "a" and shift then opAddPrimitive("cube")
     elseif k == "a" then selectAll()
+    elseif k == "f12" then X.renderSprites()
     elseif k == "n" then opFlip()
     elseif k == "z" then S.xray = not S.xray; sceneChanged()
     elseif S.mode == "object" then
@@ -5033,7 +5131,7 @@ Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onM
   buildModel = buildModel, attach = attachSprite, loop = loopSelect, separate = opSeparate,
   join = opJoin, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
   layerMap = X.layerMap, fillEmpty = X.opFillEmpty, armLoopCut = X.armLoopCut, doLoopCut = X.doLoopCut,
-  turntable = X.renderTurntable, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
+  turntable = X.renderTurntable, renderSprites = X.renderSprites, bake = X.bakeSprites, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
   pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge } end
 
 return Panel
