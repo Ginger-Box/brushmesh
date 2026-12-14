@@ -8,6 +8,7 @@ local R = {}
 
 local floor, ceil, min, max, sqrt = math.floor, math.ceil, math.min, math.max, math.sqrt
 local NEAR = 0.05
+R.BG = 0xff393939 -- Blender-like viewport grey (57,57,57)
 
 -------------------------------------------------------------------------------
 -- camera
@@ -65,19 +66,34 @@ end
 
 -------------------------------------------------------------------------------
 -- frame buffers
+-- color: 0xAABBGGRR, depth: view z, face: face index (0 = none),
+-- texel: texture pixel index (y*texW + x) or -1
 -------------------------------------------------------------------------------
 function R.newBuffers(w, h)
-  return { w = w, h = h, color = {}, depth = {}, face = {}, tu = {}, tv = {} }
+  local n = w * h
+  local B = { w = w, h = h, color = {}, depth = {}, face = {}, texel = {}, fbox = {},
+              tplColor = {}, tplDepth = {}, tplZero = {}, tplNeg = {} }
+  local bg = R.BG
+  for i = 1, n do
+    B.tplColor[i] = bg; B.tplDepth[i] = math.huge; B.tplZero[i] = 0; B.tplNeg[i] = -1
+  end
+  return B
 end
 
-local function clear(B, bg)
-  local color, depth, face = B.color, B.depth, B.face
+-- table.move runs in C: clearing 500k cells costs about a millisecond
+local function clear(B)
   local n = B.w * B.h
-  for i = 1, n do color[i] = bg; depth[i] = math.huge; face[i] = 0 end
+  table.move(B.tplColor, 1, n, 1, B.color)
+  table.move(B.tplDepth, 1, n, 1, B.depth)
+  table.move(B.tplZero, 1, n, 1, B.face)
+  table.move(B.tplNeg, 1, n, 1, B.texel)
+  B.fbox = {}
+  B.fshade = {}
+  B.fsel = {}
 end
 
 -------------------------------------------------------------------------------
--- triangle rasterization (perspective-correct UVs)
+-- triangle rasterization (perspective-correct UVs, incremental edge functions)
 -- verts: {sx, sy, z, u, v}
 -------------------------------------------------------------------------------
 local function rasterTri(B, V, a, b, c, fi, shade, tex, opts)
@@ -91,73 +107,96 @@ local function rasterTri(B, V, a, b, c, fi, shade, tex, opts)
   local y1 = min(H - 1, ceil(max(ay, by, cy)))
   if x0 > x1 or y0 > y1 then return end
 
-  -- per-vertex 1/w weights (w = z in perspective, 1 in ortho)
+  local fb = B.fbox[fi]
+  if not fb then B.fbox[fi] = { x0, y0, x1, y1 }
+  else
+    if x0 < fb[1] then fb[1] = x0 end
+    if y0 < fb[2] then fb[2] = y0 end
+    if x1 > fb[3] then fb[3] = x1 end
+    if y1 > fb[4] then fb[4] = y1 end
+  end
+
   local ortho = V.ortho
   local wa = ortho and 1 or 1 / a[3]
   local wb = ortho and 1 or 1 / b[3]
   local wc = ortho and 1 or 1 / c[3]
-  local ua, va, ub, vb, uc, vc = a[4]*wa, a[5]*wa, b[4]*wb, b[5]*wb, c[4]*wc, c[5]*wc
-  local za, zb, zc = a[3]*wa, b[3]*wb, c[3]*wc
   local inv = 1 / area
+  -- barycentric weights are linear in x and y: step them instead of recomputing
+  local d0x, d0y = (by - cy) * inv, (cx - bx) * inv
+  local d1x, d1y = (cy - ay) * inv, (ax - cx) * inv
 
-  local color, depth, face, tu, tv = B.color, B.depth, B.face, B.tu, B.tv
-  local texW, texH, texPix = tex and tex.w or 0, tex and tex.h or 0, tex and tex.pix
   local hasUV = a[4] ~= nil and tex ~= nil
-  local baseR, baseG, baseB = opts.baseR, opts.baseG, opts.baseB
-  local checker = opts.checker
+  -- attributes premultiplied by 1/w, expressed as A = Ac + w0*(Aa-Ac) + w1*(Ab-Ac)
+  local iwc, iwA, iwB = wc, wa - wc, wb - wc
+  local zc, zA, zB = c[3]*wc, a[3]*wa - c[3]*wc, b[3]*wb - c[3]*wc
+  local uc, uA, uB, vc, vA, vB = 0, 0, 0, 0, 0, 0
+  if hasUV then
+    uc, uA, uB = c[4]*wc, a[4]*wa - c[4]*wc, b[4]*wb - c[4]*wc
+    vc, vA, vB = c[5]*wc, a[5]*wa - c[5]*wc, b[5]*wb - c[5]*wc
+  end
+
+  local color, depth, face, texel = B.color, B.depth, B.face, B.texel
+  local texW, texH, texPix = 0, 0, nil
+  if hasUV then texW, texH, texPix = tex.w, tex.h, tex.pix end
+  local ck1, ck2 = opts.checker[1], opts.checker[2]
   local tintSel = opts.selected
+  local flat
+  do
+    local r = floor(opts.baseR * shade); local g = floor(opts.baseG * shade); local bl = floor(opts.baseB * shade)
+    if tintSel then r = (r * 3 + 255) // 4; g = (g * 3 + 150) // 4; bl = (bl * 3) // 4 end
+    flat = 0xff000000 | (min(255, bl) << 16) | (min(255, g) << 8) | min(255, r)
+  end
+  local eps = -1e-7
 
   for y = y0, y1 do
     local py = y + 0.5
-    local row = y * W
+    local px = x0 + 0.5
+    local w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv
+    local w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv
+    local idx = y * W + x0 + 1
     for x = x0, x1 do
-      local px = x + 0.5
-      local w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv
-      local w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv
       local w2 = 1 - w0 - w1
-      if w0 >= -1e-7 and w1 >= -1e-7 and w2 >= -1e-7 then
-        local iw = w0 * wa + w1 * wb + w2 * wc
-        local z = (w0 * za + w1 * zb + w2 * zc) / iw
-        local idx = row + x + 1
+      if w0 >= eps and w1 >= eps and w2 >= eps then
+        local iw = iwc + w0 * iwA + w1 * iwB
+        local z = (zc + w0 * zA + w1 * zB) / iw
         if z < depth[idx] then
           depth[idx] = z
           face[idx] = fi
-          local r, g, bl, al
           if hasUV then
-            local u = (w0 * ua + w1 * ub + w2 * uc) / iw
-            local v = (w0 * va + w1 * vb + w2 * vc) / iw
-            local txi, tyi = floor(u), floor(v)
+            local txi = floor((uc + w0 * uA + w1 * uB) / iw)
+            local tyi = floor((vc + w0 * vA + w1 * vB) / iw)
             if txi < 0 then txi = 0 elseif txi >= texW then txi = texW - 1 end
             if tyi < 0 then tyi = 0 elseif tyi >= texH then tyi = texH - 1 end
-            tu[idx], tv[idx] = txi, tyi
-            local p = texPix[tyi * texW + txi + 1] or 0
-            al = (p >> 24) & 0xff
+            local ti = tyi * texW + txi
+            texel[idx] = ti
+            local p = texPix[ti + 1] or 0
+            local al = (p >> 24) & 0xff
+            local r, g, bl
             if al == 0 then
-              local c = ((txi + tyi) % 2 == 0) and checker[1] or checker[2]
-              r, g, bl = c, c, c
+              local ck = ((txi + tyi) % 2 == 0) and ck1 or ck2
+              r, g, bl = ck, ck, ck
             else
               r, g, bl = p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff
-              if al < 255 then -- blend over neutral
-                local c = checker[1]
-                r = (r * al + c * (255 - al)) // 255
-                g = (g * al + c * (255 - al)) // 255
-                bl = (bl * al + c * (255 - al)) // 255
+              if al < 255 then
+                r = (r * al + ck1 * (255 - al)) // 255
+                g = (g * al + ck1 * (255 - al)) // 255
+                bl = (bl * al + ck1 * (255 - al)) // 255
               end
             end
+            r, g, bl = floor(r * shade), floor(g * shade), floor(bl * shade)
+            if tintSel then r = (r * 3 + 255) // 4; g = (g * 3 + 150) // 4; bl = (bl * 3) // 4 end
+            if r > 255 then r = 255 end
+            if g > 255 then g = 255 end
+            if bl > 255 then bl = 255 end
+            color[idx] = 0xff000000 | (bl << 16) | (g << 8) | r
           else
-            tu[idx], tv[idx] = nil, nil
-            r, g, bl = baseR, baseG, baseB
+            texel[idx] = -1
+            color[idx] = flat
           end
-          r, g, bl = floor(r * shade), floor(g * shade), floor(bl * shade)
-          if tintSel then
-            r = (r * 3 + 255) // 4; g = (g * 3 + 150) // 4; bl = (bl * 3) // 4
-          end
-          if r > 255 then r = 255 end
-          if g > 255 then g = 255 end
-          if bl > 255 then bl = 255 end
-          color[idx] = 0xff000000 | (bl << 16) | (g << 8) | r
         end
       end
+      w0 = w0 + d0x; w1 = w1 + d1x
+      idx = idx + 1
     end
   end
 end
@@ -234,6 +273,31 @@ end
 
 local function rgba(r, g, b, a) return ((a or 255) << 24) | (b << 16) | (g << 8) | r end
 R.rgba = rgba
+R.CHECKER = { 200, 185 }
+
+-- color of one textured screen pixel (same math as the rasterizer)
+function R.shadeTexel(p, txi, tyi, shade, sel)
+  local ck1 = R.CHECKER[1]
+  local al = (p >> 24) & 0xff
+  local r, g, bl
+  if al == 0 then
+    local ck = ((txi + tyi) % 2 == 0) and ck1 or R.CHECKER[2]
+    r, g, bl = ck, ck, ck
+  else
+    r, g, bl = p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff
+    if al < 255 then
+      r = (r * al + ck1 * (255 - al)) // 255
+      g = (g * al + ck1 * (255 - al)) // 255
+      bl = (bl * al + ck1 * (255 - al)) // 255
+    end
+  end
+  r, g, bl = floor(r * shade), floor(g * shade), floor(bl * shade)
+  if sel then r = (r * 3 + 255) // 4; g = (g * 3 + 150) // 4; bl = (bl * 3) // 4 end
+  if r > 255 then r = 255 end
+  if g > 255 then g = 255 end
+  if bl > 255 then bl = 255 end
+  return 0xff000000 | (bl << 16) | (g << 8) | r
+end
 
 -------------------------------------------------------------------------------
 -- main render
@@ -241,15 +305,14 @@ R.rgba = rgba
 -------------------------------------------------------------------------------
 function R.render(B, V, st)
   local mesh = st.mesh
-  local bg = rgba(46, 46, 52)
-  clear(B, bg)
+  clear(B)
 
   -- headlight from upper left, in view space
   local L = { -0.45, 0.65, -0.6 }
   local ll = sqrt(L[1]*L[1] + L[2]*L[2] + L[3]*L[3])
   L = { L[1]/ll, L[2]/ll, L[3]/ll }
 
-  local opts = { baseR = 170, baseG = 150, baseB = 160, checker = { 200, 185 } }
+  local opts = { baseR = 170, baseG = 150, baseB = 160, checker = R.CHECKER }
   local verts = mesh.verts
 
   -- view-space vertex cache
@@ -291,6 +354,8 @@ function R.render(B, V, st)
       end
       if sp then
         opts.selected = st.editing and st.sel.mode == "face" and st.sel.faces[fi]
+        B.fshade[fi] = st._shade
+        B.fsel[fi] = opts.selected and true or false
         local hasUV = f.uv ~= nil
         local tex = hasUV and st.tex or nil
         for k = 2, #sp - 1 do
@@ -302,7 +367,7 @@ function R.render(B, V, st)
 
   -- floor grid + axes
   if st.showGrid then
-    local gcol = rgba(70, 70, 80)
+    local gcol = rgba(75, 75, 75)
     local step, ext = 8, 64
     for i = -ext, ext, step do
       if i ~= 0 then
@@ -310,8 +375,8 @@ function R.render(B, V, st)
         R.line3D(B, V, { -ext, 0, i }, { ext, 0, i }, gcol, false, 0.3)
       end
     end
-    R.line3D(B, V, { -ext, 0, 0 }, { ext, 0, 0 }, rgba(170, 60, 60), false, 0.3)
-    R.line3D(B, V, { 0, 0, -ext }, { 0, 0, ext }, rgba(60, 90, 180), false, 0.3)
+    R.line3D(B, V, { -ext, 0, 0 }, { ext, 0, 0 }, rgba(160, 60, 70), false, 0.3)
+    R.line3D(B, V, { 0, 0, -ext }, { 0, 0, ext }, rgba(70, 100, 170), false, 0.3)
   end
 
   -- wireframe and vertices while modeling

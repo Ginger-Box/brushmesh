@@ -12,7 +12,7 @@ function init(plugin)
     local M = load("mesh.lua")
     local R = load("render.lua")
     Panel = load("panel.lua")
-    Panel.init(M, R)
+    Panel.init(M, R, plugin)
   end)
   if not ok then
     Panel = nil
@@ -26,11 +26,11 @@ function init(plugin)
   }
   plugin:newCommand {
     id = "Pixel3DOpenPanel",
-    title = "Open 3D Panel",
+    title = "Show / Hide 3D Panel",
     group = "pixel3d_group",
     onclick = function()
       if not Panel then return end
-      local ok2, e = pcall(Panel.open)
+      local ok2, e = pcall(Panel.toggle)
       if not ok2 then app.alert("Pixel 3D: " .. tostring(e)) end
     end,
   }
