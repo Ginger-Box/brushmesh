@@ -268,17 +268,43 @@ end
 M.SHAPES = { "cube", "plane", "cylinder", "sphere", "cone", "pyramid", "torus" }
 
 -- adds a primitive to object `oi`, moved by `offset` ({x,y,z}); returns the new face indices
-function M.addPrimitive(mesh, kind, size, oi, offset)
+-- settings of each shape (Blender's "Adjust Last Operation"):
+-- { key, label, min, max } ; values are whole pixels / counts
+M.PRIM_PARAMS = {
+  cube = { { "w", "Width", 1, 256 }, { "h", "Height", 1, 256 }, { "d", "Depth", 1, 256 } },
+  plane = { { "w", "Width", 1, 256 }, { "d", "Depth", 1, 256 } },
+  cylinder = { { "seg", "Sides", 3, 64 }, { "r", "Radius", 1, 128 }, { "h", "Height", 1, 256 } },
+  sphere = { { "seg", "Segments", 3, 64 }, { "rings", "Rings", 2, 32 }, { "r", "Radius", 1, 128 } },
+  cone = { { "seg", "Sides", 3, 64 }, { "r", "Radius", 1, 128 }, { "h", "Height", 1, 256 } },
+  pyramid = { { "w", "Width", 1, 256 }, { "h", "Height", 1, 256 } },
+  torus = { { "seg", "Segments", 3, 64 }, { "sides", "Ring sides", 3, 32 }, { "R", "Radius", 2, 128 }, { "tube", "Thickness", 1, 64 } },
+}
+
+function M.primDefaults(kind, size)
   size = size or 16
+  local h = math.max(1, size // 2)
+  if kind == "cube" then return { w = size, h = size, d = size }
+  elseif kind == "plane" then return { w = size, d = size }
+  elseif kind == "cylinder" or kind == "cone" then return { seg = 8, r = h, h = size }
+  elseif kind == "sphere" then return { seg = 8, rings = 6, r = h }
+  elseif kind == "pyramid" then return { w = size, h = size }
+  elseif kind == "torus" then return { seg = 8, sides = 4, R = math.max(2, h - size // 8), tube = math.max(1, size // 6) }
+  end
+  return {}
+end
+
+function M.addPrimitive(mesh, kind, size, oi, offset, params)
+  size = size or 16
+  local p = params or M.primDefaults(kind, size)
   local firstV = #mesh.verts + 1
   local added = {}
-  if kind == "cube" then added = M.addCube(mesh, size, size, size)
-  elseif kind == "plane" then added = M.addPlane(mesh, size, size)
-  elseif kind == "cylinder" then added = M.addCylinder(mesh, size / 2, size, 8)
-  elseif kind == "sphere" then added = M.addSphere(mesh, size / 2, 8, 6)
-  elseif kind == "cone" then added = M.addCone(mesh, size / 2, size, 8)
-  elseif kind == "pyramid" then added = M.addPyramid(mesh, size, size)
-  elseif kind == "torus" then added = M.addTorus(mesh, size / 2 - size / 8, size / 6, 8, 4)
+  if kind == "cube" then added = M.addCube(mesh, p.w, p.h, p.d)
+  elseif kind == "plane" then added = M.addPlane(mesh, p.w, p.d)
+  elseif kind == "cylinder" then added = M.addCylinder(mesh, p.r, p.h, p.seg)
+  elseif kind == "sphere" then added = M.addSphere(mesh, p.r, p.seg, p.rings)
+  elseif kind == "cone" then added = M.addCone(mesh, p.r, p.h, p.seg)
+  elseif kind == "pyramid" then added = M.addPyramid(mesh, p.w, p.h)
+  elseif kind == "torus" then added = M.addTorus(mesh, p.R, p.tube, p.seg, p.sides)
   end
   for _, fi in ipairs(added) do mesh.faces[fi].o = oi or 1 end
   if offset then
@@ -1033,42 +1059,86 @@ function M.unwrap(mesh, texW, texH, gap, mode, opts)
       else
         islands = buildIslands(mesh, fis, maxIsl, sep, minDot)
       end
-      if mode == "all" or mode == "fresh" then
-        -- a full repack: every island is placed on its own (tightest)
-        for _, isl in ipairs(islands) do
-          isl.ox, isl.oy = 0, 0
-          blocks[#blocks+1] = { o = o, islands = { isl }, rects = isl.rects, w = isl.w, h = isl.h, n = #isl.faces }
-        end
-      else
-        -- new pieces of one object stay together
-        local rects, bw, bh = packBlock(islands, gap, math.max(texW, 8))
-        blocks[#blocks+1] = { o = o, islands = islands, rects = rects, w = bw, h = bh, n = #fis }
+      -- every island is placed on its own: small pieces fill the holes
+      -- between big ones
+      for _, isl in ipairs(islands) do
+        isl.ox, isl.oy = 0, 0
+        blocks[#blocks+1] = { o = o, isl = isl, w = isl.w, h = isl.h, n = #isl.faces }
       end
     end
   end
-  -- tallest first, then widest (classic shelf order packs tightest)
-  table.sort(blocks, function(a, b)
-    if a.h ~= b.h then return a.h > b.h end
-    if a.w ~= b.w then return a.w > b.w end
-    return a.o < b.o
-  end)
-  local placements = {}
-  local failed = 0
-  for _, b in ipairs(blocks) do
-    local x, y = gridFind(grid, b.rects, b.w, b.h)
-    if not x then
-      failed = failed + b.n
+
+  -- a quarter-turned copy of an island (used when it fits better that way)
+  local allowRot = opts.rotate ~= false
+  local function rotated(isl)
+    if isl.rot ~= nil then return isl.rot end
+    if isl.w == isl.h and #isl.faces == 1 and #mesh.faces[isl.faces[1]].v == 4 then isl.rot = false; return false end
+    local r = { faces = isl.faces, pts = {}, rects = {}, w = isl.h, h = isl.w, ox = 0, oy = 0, rot = false }
+    for _, fi in ipairs(isl.faces) do
+      local t = {}
+      -- 90 degrees clockwise with y down: (x, y) -> (H - y, x)
+      for k, p in ipairs(isl.pts[fi]) do t[k] = { isl.h - p[2], p[1] } end
+      r.pts[fi] = t
+      for _, run in ipairs(M.cover(t)) do r.rects[#r.rects+1] = run end
+    end
+    isl.rot = r
+    return r
+  end
+
+  local orders = {
+    function(a, b) if a.h ~= b.h then return a.h > b.h end if a.w ~= b.w then return a.w > b.w end return a.isl.faces[1] < b.isl.faces[1] end,
+    function(a, b) local aa, bb = a.w * a.h, b.w * b.h if aa ~= bb then return aa > bb end return a.isl.faces[1] < b.isl.faces[1] end,
+    function(a, b) local ma, mb = math.max(a.w, a.h), math.max(b.w, b.h) if ma ~= mb then return ma > mb end
+      if a.w * a.h ~= b.w * b.h then return a.w * a.h > b.w * b.h end return a.isl.faces[1] < b.isl.faces[1] end,
+  }
+  -- with many pieces one ordering is enough (keeps it fast)
+  local nOrders = (#blocks <= 120 and (opts.thorough or mode ~= "new")) and #orders or 1
+  local baseCells = grid.cells
+  local best, failed
+  for oiN = 1, nOrders do
+    local list = {}
+    for k, b in ipairs(blocks) do list[k] = b end
+    table.sort(list, orders[oiN])
+    local cells = {}
+    for k, v in pairs(baseCells) do cells[k] = v end
+    local g = { w = grid.w, h = grid.h, cells = cells }
+    local placements, nFail = {}, 0
+    local maxX, maxY = 0, 0
+    for _, b in ipairs(list) do
+      -- lowest bottom edge wins, then the leftmost; upright first
+      local bestP
+      local variants = { b.isl }
+      if allowRot then local r = rotated(b.isl); if r then variants[2] = r end end
+      for _, v in ipairs(variants) do
+        local x, y = gridFind(g, v.rects, v.w, v.h)
+        if x and (not bestP or y + v.h < bestP.y + bestP.v.h or (y + v.h == bestP.y + bestP.v.h and x < bestP.x)) then
+          bestP = { x = x, y = y, v = v }
+        end
+      end
+      if not bestP then
+        nFail = nFail + b.n
+        break
+      end
+      placements[#placements+1] = { isl = bestP.v, x = bestP.x, y = bestP.y }
+      for _, r in ipairs(bestP.v.rects) do gridMarkRect(g, { x = r.x + bestP.x, y = r.y + bestP.y, w = r.w, h = r.h }, gap) end
+      maxX = math.max(maxX, bestP.x + bestP.v.w)
+      maxY = math.max(maxY, bestP.y + bestP.v.h)
+    end
+    if nFail == 0 then
+      local score = maxX * maxY
+      if not best or score < best.score then best = { score = score, placements = placements } end
     else
-      placements[#placements+1] = { b = b, x = x, y = y }
-      for _, r in ipairs(b.rects) do gridMarkRect(grid, { x = r.x + x, y = r.y + y, w = r.w, h = r.h }, gap) end
+      failed = nFail
     end
   end
+  failed = best and 0 or math.max(1, failed or 1)
+  local placements = best and best.placements or {}
   local info = { placed = 0, failed = failed, placedFaces = {}, remap = {}, moves = {} }
   if failed > 0 then return false, info end
   -- apply
   for _, pl in ipairs(placements) do
-    for _, isl in ipairs(pl.b.islands) do
-      local dx, dy = pl.x + isl.ox, pl.y + isl.oy
+    for _, isl in ipairs({ pl.isl }) do
+      local dx, dy = pl.x, pl.y
       for _, fi in ipairs(isl.faces) do
         local f = mesh.faces[fi]
         local old

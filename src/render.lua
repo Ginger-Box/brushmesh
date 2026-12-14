@@ -535,15 +535,26 @@ function R.overlay(B, V, st, ps)
               verts = {}, vertsSel = {}, dots = {}, dotsSel = {}, outline = {}, outlineActive = {} }
   local mesh, ML = st.mesh, st.MeshLib
   if st.showGrid then
-    local step, ext = 8, 64
+    -- the floor reaches far past the view: its size follows the zoom, the
+    -- line spacing doubles when zoomed out so there are never too many lines
+    local dist = st.camDist or 64
+    local reach = math.max(st.gridReach or 0, dist * 4, 128)
+    local step = 8
+    while reach / step > 48 do step = step * 2 end
+    local ext = math.ceil(reach / step) * step
+    -- centered under the camera target (snapped to the lines), so it never ends
+    local cx = math.floor((st.camTarget and st.camTarget[1] or 0) / step + 0.5) * step
+    local cz = math.floor((st.camTarget and st.camTarget[3] or 0) / step + 0.5) * step
     for i = -ext, ext, step do
-      if i ~= 0 then
-        R.segmentRuns(B, V, { i, 0, -ext }, { i, 0, ext }, ps, false, 0.3, O.grid)
-        R.segmentRuns(B, V, { -ext, 0, i }, { ext, 0, i }, ps, false, 0.3, O.grid)
+      if cx + i ~= 0 then
+        R.segmentRuns(B, V, { cx + i, 0, cz - ext }, { cx + i, 0, cz + ext }, ps, false, 0.3, O.grid)
+      end
+      if cz + i ~= 0 then
+        R.segmentRuns(B, V, { cx - ext, 0, cz + i }, { cx + ext, 0, cz + i }, ps, false, 0.3, O.grid)
       end
     end
-    R.segmentRuns(B, V, { -ext, 0, 0 }, { ext, 0, 0 }, ps, false, 0.3, O.axisX)
-    R.segmentRuns(B, V, { 0, 0, -ext }, { 0, 0, ext }, ps, false, 0.3, O.axisZ)
+    R.segmentRuns(B, V, { cx - ext, 0, 0 }, { cx + ext, 0, 0 }, ps, false, 0.3, O.axisX)
+    R.segmentRuns(B, V, { 0, 0, cz - ext }, { 0, 0, cz + ext }, ps, false, 0.3, O.axisZ)
   end
   local hidden = st.hidden or {}
   if st.editing then

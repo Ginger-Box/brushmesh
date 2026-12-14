@@ -1050,6 +1050,12 @@ local function renderState(opts)
     active = S.active, hidden = hiddenSet(),
     shading = S.shading, xray = S.xray,
     showGrid = S.grid and not opts.clean,
+    camDist = S.cam.dist, camTarget = S.cam.target,
+    gridReach = S.mesh and (function()
+      local mn, mx = M.bounds(S.mesh)
+      if not mn then return 0 end
+      return max(abs(mn[1]), abs(mx[1]), abs(mn[3]), abs(mx[3])) * 2
+    end)() or 0,
     objSel = (S.mode == "object" and not opts.clean) and S.objSel or nil,
     wireAll = S.mode == "paint" and S.paintWire and not opts.clean,
   }
@@ -1913,7 +1919,7 @@ function fitUnwrap(mesh, spr, gap, mode, size)
   gap = gap or 1
   local w, h = spr.width, spr.height
   if size then w, h = size[1], size[2] end
-  local ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, srcW = spr.width, srcH = spr.height })
+  local ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
   if ok then
     if w ~= spr.width or h ~= spr.height then return ok, info, w, h end
     return ok, info
@@ -1940,14 +1946,14 @@ function fitUnwrap(mesh, spr, gap, mode, size)
   end)
   for i = 1, min(#cands, 60) do
     local c = cands[i]
-    ok, info = M.unwrap(mesh, c[1], c[2], gap, mode, { style = prefs.uvStyle, srcW = spr.width, srcH = spr.height })
+    ok, info = M.unwrap(mesh, c[1], c[2], gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
     if ok then return ok, info, c[1], c[2] end
   end
   -- far too small: grow in big steps
   for _ = 1, 40 do
     if h <= w then h = h + 64 else w = w + 64 end
     if w > 2048 or h > 2048 then break end
-    ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, srcW = spr.width, srcH = spr.height })
+    ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
     if ok then return ok, info, w, h end
   end
   return ok, info
@@ -1971,7 +1977,7 @@ function fitMessage(ok, info, w, h)
   return nil
 end
 
-local function opAddPrimitive(kind)
+local function opAddPrimitive(kind, params, place)
   if not needModel() then return end
   local mesh = S.mesh
   local oi
@@ -1980,7 +1986,9 @@ local function opAddPrimitive(kind)
   else
     oi = M.addObject(mesh, PRIM_NAMES[kind] or "Object")
   end
-  local added = M.addPrimitive(mesh, kind, S.primSize, oi, newPlacement(S.primSize))
+  params = params or M.primDefaults(kind, S.primSize)
+  place = place or newPlacement(max(params.w or 0, params.d or 0, (params.r or 0) * 2, ((params.R or 0) + (params.tube or 0)) * 2, 1))
+  local added = M.addPrimitive(mesh, kind, S.primSize, oi, place, params)
   if S.mode == "edit" then
     S.active = oi
     S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
@@ -1999,9 +2007,37 @@ local function opAddPrimitive(kind)
   end
   local ok, info, nw, nh = commitMesh("Add " .. kind)
   if ok and not nw then
-    say("Added " .. mesh.objects[oi].name .. (S.mode == "edit" and "" or " (new layer)"))
+    say("Added " .. mesh.objects[oi].name .. (S.mode == "edit" and "" or " (new layer)") .. " - settings bottom left")
+  end
+  -- the settings box (bottom left) can still change it, until anything else happens
+  if ok then
+    S.adjust = { kind = kind, params = params, place = place, rev = S.rev, mode = S.mode, name = mesh.objects[oi].name }
   end
 end
+
+-- re-makes the last added shape with new settings: undo the add, add again
+function X.adjustShape(key, delta)
+  local a = S.adjust
+  if not a or a.rev ~= S.rev or app.sprite ~= S.sprite then S.adjust = nil; sceneChanged(); return end
+  local spec
+  for _, sp in ipairs(M.PRIM_PARAMS[a.kind] or {}) do if sp[1] == key then spec = sp end end
+  if not spec then return end
+  local nv = max(spec[3], min(spec[4], (a.params[key] or spec[3]) + delta))
+  if nv == a.params[key] then return end
+  local params = {}
+  for k, v in pairs(a.params) do params[k] = v end
+  params[key] = nv
+  S.busy = true
+  app.command.Undo()
+  S.busy = false
+  loadMesh()
+  pcall(X.pullLayers)
+  S.texDirty = true
+  if S.mode ~= a.mode then S.mode = a.mode end
+  opAddPrimitive(a.kind, params, a.place)
+end
+
+
 
 local function edgesFromVerts(vs)
   local keys = {}
@@ -2277,7 +2313,7 @@ local function opUnwrap(mode)
     local w, h = side, side
     local okFit = false
     for _ = 1, 400 do
-      if M.unwrap(test, w, h, S.gap, um, { style = prefs.uvStyle }) then okFit = true break end
+      if M.unwrap(test, w, h, S.gap, um, { style = prefs.uvStyle, rotate = prefs.uvRotate, thorough = true }) then okFit = true break end
       test = M.copy(S.mesh)
       if h <= w then h = h + 8 else w = w + 8 end
       if w > 2048 or h > 2048 then break end
@@ -2760,7 +2796,7 @@ local function buildModel(spr, shape, size, fillColor)
     local oi = M.addObject(mesh, PRIM_NAMES[shape] or "Object")
     M.addPrimitive(mesh, shape, size, oi)
   end
-  local ok = M.unwrap(mesh, spr.width, spr.height, 1, "smart", { style = prefs.uvStyle })
+  local ok = M.unwrap(mesh, spr.width, spr.height, prefs.uvGap or 1, "smart", { style = prefs.uvStyle, rotate = prefs.uvRotate })
   app.transaction("Create 3D model", function()
     local layer = spr.layers[1]
     if fillColor then
@@ -3044,6 +3080,8 @@ local function menuItems(name)
       { text = "Front", key = "Num 1", action = function() setView(0, 0) end },
       { text = "Right", key = "Num 3", action = function() setView(90, 0) end },
       { text = "Top", key = "Num 7", action = function() setView(0, 89.9) end },
+      { text = "Scene: Background & Light...", action = X.sceneDialog },
+      "-",
       { text = "Trackpad Navigation", check = function() return prefs.trackpad end,
         action = function() prefs.trackpad = not prefs.trackpad
           say(prefs.trackpad and "Trackpad: two fingers orbit, Shift+two fingers pan, pinch zooms" or "Mouse navigation") end },
@@ -3166,6 +3204,13 @@ local function menuItems(name)
         action = function() prefs.uvStyle = "islands"; say("New unwraps unfold whole shapes (use Unwrap Everything Again to redo)") end },
       { text = "Style: Separate Faces (most compact)", check = function() return prefs.uvStyle == "faces" end,
         action = function() prefs.uvStyle = "faces"; say("New unwraps keep every face apart (use Unwrap Everything Again to redo)") end },
+      "-",
+      { text = "Padding: none (most compact)", check = function() return S.gap == 0 end,
+        action = function() S.gap = 0; prefs.uvGap = 0; say("No space between pieces (Pack Tight to apply to old pieces)") end },
+      { text = "Padding: 1 px", check = function() return S.gap == 1 end,
+        action = function() S.gap = 1; prefs.uvGap = 1; say("1 px between pieces") end },
+      { text = "Rotate pieces to fit", check = function() return prefs.uvRotate ~= false end,
+        action = function() prefs.uvRotate = (prefs.uvRotate == false); say(prefs.uvRotate ~= false and "Pieces may turn 90 degrees when that packs tighter" or "Pieces stay upright") end },
       "-",
       { text = "Grow texture when full", check = function() return prefs.autoGrow ~= false end,
         action = function() prefs.autoGrow = (prefs.autoGrow == false) end },
@@ -4147,6 +4192,45 @@ function X.uvKey(k, shift, ctrl)
   return true
 end
 
+local ADJ_ROW = 18
+function X.drawAdjust(gc, vx, vy)
+  local a = S.adjust
+  if not a or S.mode == "uvedit" then return end
+  if a.rev ~= S.rev then S.adjust = nil; return end
+  local specs = M.PRIM_PARAMS[a.kind] or {}
+  local w = 150
+  local h = 20 + #specs * ADJ_ROW + 4
+  local x = vx + 6
+  local y = S.ch - STATUS_H - h - 6
+  gc.color = T.border
+  gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
+  gc.color = T.face
+  gc:fillRect(Rectangle(x, y, w, h))
+  gc.color = T.tlActive
+  gc:fillRect(Rectangle(x, y, w, 16))
+  gc.color = T.tlActiveText
+  gc:fillText("Adjust " .. (PRIM_NAMES[a.kind] or a.kind), x + 4, y + (16 - textH(gc)) // 2)
+  button(gc, x + w - 16, y + 1, 15, 14, { label = "x", style = "flat",
+    tip = { "Close", nil, "Keeps the shape as it is." }, action = function() S.adjust = nil; sceneChanged() end })
+  local ry = y + 20
+  for _, sp in ipairs(specs) do
+    local key = sp[1]
+    gc.color = T.text
+    gc:fillText(sp[2], x + 4, ry + (ADJ_ROW - textH(gc)) // 2)
+    local bx = x + w - 4 - 16 - 30 - 16
+    button(gc, bx, ry + 1, 16, ADJ_ROW - 2, { label = "-", action = function() X.adjustShape(key, S.lastShift and -4 or -1) end,
+      tip = { sp[2], "wheel", "Click to change (Shift = 4 at a time), or turn the mouse wheel over the number." } })
+    local val = tostring(a.params[key])
+    gc.color = T.listFace
+    gc:fillRect(Rectangle(bx + 16, ry + 1, 30, ADJ_ROW - 2))
+    gc.color = T.listText
+    gc:fillText(val, bx + 16 + (30 - textW(gc, val)) // 2, ry + (ADJ_ROW - textH(gc)) // 2)
+    hit(bx + 16, ry + 1, 30, ADJ_ROW - 2, function() end, { id = "adj:" .. key, tip = { sp[2], "wheel", "Turn the mouse wheel over the number to change it." } })
+    button(gc, bx + 46, ry + 1, 16, ADJ_ROW - 2, { label = "+", action = function() X.adjustShape(key, S.lastShift and 4 or 1) end })
+    ry = ry + ADJ_ROW
+  end
+end
+
 local function onPaint(ev)
   pcall(X.pushActiveLayer)
   local gc = ev.context
@@ -4162,6 +4246,7 @@ local function onPaint(ev)
     updateDisplay()
     gc:drawImage(S.display, vx, vy)
     drawOverlay(gc, vx, vy)
+    X.drawAdjust(gc, vx, vy)
     drawBrushPreview(gc, vx, vy)
     if S.drag and S.drag.kind == "box" and S.drag.moved then
       local d = S.drag
@@ -4472,6 +4557,11 @@ local function onWheel(ev)
     end
   end
   if S.mode == "uvedit" and S.uvView then X.uvWheel(dy); return end
+  if S.adjust then
+    local h = hitAt(ev.x, ev.y)
+    local key = h and h.id and h.id:match("^adj:(.+)$")
+    if key then X.adjustShape(key, dy > 0 and -1 or 1); return end
+  end
   if S.loopCut then
     S.loopCut.cuts = max(1, min(16, S.loopCut.cuts + (dy > 0 and -1 or 1)))
     X.loopCutHover(S.mouse.lx, S.mouse.ly)
@@ -4640,7 +4730,7 @@ function Panel.open()
     mode = "object", editTool = "select", objectTool = "select", paintTool = "draw", brush = 1,
     pixelScale = tonumber(prefs.pixelScale) or 2,
     shading = true, xray = false, grid = true, snap = true, paintWire = false,
-    primSize = 16, gap = 1, outlinerOpen = true, outScroll = 0, gridStep = 1, mirror = false,
+    primSize = 16, gap = prefs.uvGap or 1, outlinerOpen = true, outScroll = 0, gridStep = 1, mirror = false,
     cam = R.newCamera(), sel = emptySel("vert"), objSel = {},
     sceneDirty = true, texDirty = true, cw = 640, ch = 480, hits = {},
   }
@@ -4715,7 +4805,7 @@ Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onM
   buildModel = buildModel, attach = attachSprite, loop = loopSelect, separate = opSeparate,
   join = opJoin, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
   layerMap = X.layerMap, fillEmpty = X.opFillEmpty, armLoopCut = X.armLoopCut, doLoopCut = X.doLoopCut,
-  turntable = X.renderTurntable, scene = X.sceneDialog, separateLoose = opSeparateLoose,
+  turntable = X.renderTurntable, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
   pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge } end
 
 return Panel
