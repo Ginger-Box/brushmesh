@@ -31,7 +31,7 @@ local HEADER_H, TOOL_W, STATUS_H = 22, 26, 16
 local BTN_H = 18
 local GIZMO_R = 30
 local GRIP = 4
-local OUT_W, ROW_H = 150, 16
+local OUT_W, ROW_H = 120, 16
 
 -------------------------------------------------------------------------------
 -- theme: colors and frames come from the active Aseprite theme
@@ -61,6 +61,13 @@ local function loadTheme()
   T.menuText = themeColor("menuitem_normal_text", 0, 0, 0)
   T.menuHotFace = themeColor("menuitem_hot_face", 255, 235, 182)
   T.menuHotText = themeColor("menuitem_hot_text", 0, 0, 0)
+  T.menuHlFace = themeColor("menuitem_highlight_face", 255, 85, 85)
+  T.menuHlText = themeColor("menuitem_highlight_text", 255, 255, 255)
+  T.tlFace = themeColor("timeline_normal", 211, 203, 190)
+  T.tlText = themeColor("timeline_normal_text", 0, 0, 0)
+  T.tlActive = themeColor("timeline_active", 255, 85, 85)
+  T.tlActiveText = themeColor("timeline_active_text", 255, 255, 255)
+  T.tlHover = themeColor("timeline_hover", 255, 235, 182)
   T.tipFace = themeColor("tooltip_face", 255, 255, 125)
   T.tipText = themeColor("tooltip_text", 0, 0, 0)
   T.editorFace = themeColor("editor_face", 101, 85, 97)
@@ -84,6 +91,7 @@ local function loadTheme()
   T.error = Color { r = 200, g = 30, b = 30 }
   local e = T.editorFace
   R.BG = R.rgba(e.red, e.green, e.blue)
+  T.viewBg = R.BG
 end
 
 -- draw a theme frame (button, tool button, tooltip...), flat color if unavailable
@@ -93,6 +101,20 @@ local function part(gc, id, x, y, w, h, fallback)
     gc.color = fallback or T.face
     gc:fillRect(Rectangle(x, y, w, h))
   end
+end
+
+-- Aseprite's own tool icons where one fits (theme part id, size)
+local THEME_ICONS = {
+  select = { "tool_rectangular_marquee", 16, 16 }, move = { "tool_move", 16, 16 },
+  draw = { "tool_pencil", 16, 16 }, erase = { "tool_eraser", 16, 16 },
+  fill = { "tool_paint_bucket", 16, 16 }, pick = { "tool_eyedropper", 16, 16 },
+  rotate = { "arrow_circle_cw", 10, 10 },
+}
+
+-- draws a theme part image; false when the theme can't (headless, old API)
+local function themeImage(gc, id, x, y)
+  if Panel._flat then return false end
+  return (pcall(function() gc:drawThemeImage(id, Point(x, y)) end))
 end
 
 -- pixel-art icons ('#' = pixel), drawn in the text color like Aseprite's own
@@ -128,50 +150,36 @@ local ICONS = {
     "......#......",
   },
   rotate = {
-    "....#####....",
-    "..##.....#...",
-    ".#........#..",
-    ".#.......###.",
-    "#.......#####",
-    "#............",
-    "#............",
-    "#............",
-    "#...........#",
-    ".#.........#.",
-    ".#.........#.",
-    "..##.....##..",
-    "....#####....",
+    "...#......",
+    "...##.....",
+    "..####....",
+    ".#.##..#..",
+    ".#.#....#.",
+    ".#......#.",
+    ".#......#.",
+    "..#....#..",
+    "...####...",
   },
   scale = {
-    ".......######",
-    "............#",
-    ".........##.#",
-    "........##..#",
-    ".......##...#",
-    "......##.....",
-    "#######......",
-    "#.....#......",
-    "#.....#......",
-    "#.....#......",
-    "#.....#......",
-    "#.....#......",
-    "#######......",
+    ".....#####",
+    "........##",
+    ".......#.#",
+    "......#..#",
+    ".....#...#",
+    "####......",
+    "#..#......",
+    "#..#......",
+    "####......",
   },
   extrude = {
-    "......#......",
-    ".....###.....",
-    "....#####....",
-    "......#......",
-    "......#......",
-    "......#......",
-    ".###########.",
-    ".#.........#.",
-    ".#.#.#.#.#.#.",
-    ".#..#.#.#..#.",
-    ".#.#.#.#.#.#.",
-    ".###########.",
-    ".............",
-  },
+    "....#....",
+    "...###...",
+    "..#.#.#..",
+    "....#....",
+    "....#....",
+    "#########",
+    "#.......#",
+    "#########",  },
   draw = {
     ".........###.",
     "........#..##",
@@ -391,10 +399,193 @@ local function emptySel(mode) return { mode = mode or "vert", verts = {}, edges 
 
 local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end
 
+-- helpers added in v0.4 live in one table (Lua allows 200 locals per chunk)
+local X = {}
+
+-------------------------------------------------------------------------------
+-- objects <-> Aseprite layers. Every object owns one image layer (tagged with
+-- the object's uid in the layer's properties). The object's texture is that
+-- layer; its UV islands sit in their own spot of the shared canvas.
+-------------------------------------------------------------------------------
+local LKEY = "pixel3d"
+
+function X.allLayers(container, list)
+  list = list or {}
+  for _, l in ipairs(container.layers) do
+    list[#list+1] = l
+    if l.isGroup then X.allLayers(l, list) end
+  end
+  return list
+end
+
+function X.layerUid(l)
+  local ok, uid = pcall(function() return l.properties(LKEY).obj end)
+  return ok and type(uid) == "number" and uid or nil
+end
+
+-- uid -> layer
+function X.layerMap()
+  local map = {}
+  if not S or not S.sprite then return map end
+  for _, l in ipairs(X.allLayers(S.sprite)) do
+    if l.isImage then
+      local uid = X.layerUid(l)
+      if uid and not map[uid] then map[uid] = l end
+    end
+  end
+  return map
+end
+
+function X.objLayer(oi, map)
+  local o = S.mesh and S.mesh.objects[oi]
+  if not o then return nil end
+  return (map or X.layerMap())[o.uid]
+end
+
+function X.objectOfLayer(layer)
+  if not layer or not S.mesh then return nil end
+  local uid = X.layerUid(layer)
+  if not uid then return nil end
+  for oi, o in ipairs(S.mesh.objects) do if o.uid == uid then return oi end end
+  return nil
+end
+
+-- full-canvas copy of a layer's cel in a frame
+function X.celImage(layer, frame)
+  local img = Image(S.sprite.width, S.sprite.height, ColorMode.RGB)
+  local cel = layer:cel(frame)
+  if cel then img:drawImage(cel.image, cel.position) end
+  return img
+end
+
+function X.setCelImage(layer, frame, img)
+  local cel = layer:cel(frame)
+  if cel then
+    cel.image = img
+    cel.position = Point(0, 0)
+  else
+    S.sprite:newCel(layer, frame, img, Point(0, 0))
+  end
+end
+
+function X.baseColor()
+  local v = S.sprite and S.sprite.properties(KEY).base
+  if type(v) == "number" then return v end
+  return app.pixelColor.rgba(180, 170, 150)
+end
+
+function X.fillRect(img, r, color)
+  for y = max(0, r.y), min(img.height, r.y + r.h) - 1 do
+    for x = max(0, r.x), min(img.width, r.x + r.w) - 1 do img:drawPixel(x, y, color) end
+  end
+end
+
+-- (inside a transaction) a new layer for object oi, on top
+function X.createObjLayer(oi)
+  local o = S.mesh.objects[oi]
+  local l = S.sprite:newLayer()
+  l.name = o.name
+  l.properties(LKEY).obj = o.uid
+  l.isVisible = not o.hidden
+  return l
+end
+
+function X.ensureObjLayer(oi, map)
+  return X.objLayer(oi, map) or X.createObjLayer(oi)
+end
+
+-- (inside a transaction) paint freshly unwrapped faces with the base color
+function X.fillNewFaces(fis)
+  if not fis or #fis == 0 then return end
+  local byObj = {}
+  for _, fi in ipairs(fis) do
+    local f = S.mesh.faces[fi]
+    if f and f.uv then
+      byObj[f.o] = byObj[f.o] or {}
+      table.insert(byObj[f.o], M.uvRect(f))
+    end
+  end
+  local color = X.baseColor()
+  local map = X.layerMap()
+  for oi, rects in pairs(byObj) do
+    local layer = X.ensureObjLayer(oi, map)
+    for _, fr in ipairs(S.sprite.frames) do
+      local img = X.celImage(layer, fr)
+      for _, r in ipairs(rects) do X.fillRect(img, r, color) end
+      X.setCelImage(layer, fr, img)
+    end
+  end
+end
+
+-- (inside a transaction) copy rectangles of pixels between layers:
+-- pairs = { {from=rect, to=rect}, ... }; clear = also erase the source rects
+function X.copyRects(src, dst, rectPairs, clear, keepClear)
+  for _, fr in ipairs(S.sprite.frames) do
+    local a = X.celImage(src, fr)
+    local b = (dst == src) and a or X.celImage(dst, fr)
+    local orig = Image(a)
+    for _, pr in ipairs(rectPairs) do
+      local f, t = pr.from, pr.to or pr.from
+      for y = 0, f.h - 1 do
+        for x = 0, f.w - 1 do
+          local sx, sy = f.x + x, f.y + y
+          if sx >= 0 and sy >= 0 and sx < orig.width and sy < orig.height then
+            b:drawPixel(t.x + x, t.y + y, orig:getPixel(sx, sy))
+          end
+        end
+      end
+    end
+    if clear then
+      for _, pr in ipairs(rectPairs) do
+        if not (keepClear and keepClear(pr.from)) then X.fillRect(a, pr.from, 0) end
+      end
+      X.setCelImage(src, fr, a)
+    end
+    if dst ~= src then X.setCelImage(dst, fr, b) end
+  end
+end
+
+function X.rectsOf(objs)
+  local list = {}
+  for _, f in ipairs(S.mesh.faces) do
+    if objs[f.o] and f.uv then list[#list+1] = { from = M.uvRect(f) } end
+  end
+  return list
+end
+
+function X.rectOverlaps(r, objs)
+  for _, f in ipairs(S.mesh.faces) do
+    if objs[f.o] and f.uv then
+      local q = M.uvRect(f)
+      if r.x < q.x + q.w and q.x < r.x + r.w and r.y < q.y + q.h and q.y < r.y + r.h then return true end
+    end
+  end
+  return false
+end
+
 local function hiddenSet()
   local h = {}
-  if S.mesh then for i, o in ipairs(S.mesh.objects) do if o.hidden then h[i] = true end end end
+  if S.mesh then
+    local map = X.layerMap()
+    for i, o in ipairs(S.mesh.objects) do
+      local l = map[o.uid]
+      -- an object's layer visibility (timeline eye) decides; no layer: its flag
+      if l then
+        if not l.isVisible then h[i] = true end
+      elseif o.hidden then h[i] = true end
+    end
+  end
   return h
+end
+
+-- changes when layers are shown/hidden/renamed in Aseprite's timeline
+function X.layerSignature()
+  if not S.sprite then return "" end
+  local parts = {}
+  for _, l in ipairs(X.allLayers(S.sprite)) do
+    parts[#parts+1] = (l.isVisible and "1" or "0") .. l.name
+  end
+  return table.concat(parts, "|")
 end
 
 local function activeObj()
@@ -437,20 +628,51 @@ local function loadMesh()
   sanitizeSel()
 end
 
-local function commitMesh(label, extra)
+-- forward: defined with the unwrap helpers below
+local fitUnwrap, growCanvas, fitMessage, movePiecesToLayers, syncLayerVisibility
+
+-- Saves the mesh as one undo step. Faces without UVs get a spot on the
+-- texture first (the canvas grows when needed) and are filled with the base
+-- color on their object's layer. Returns ok, info, newW, newH of that unwrap.
+local function commitMesh(label, extra, unwrapMode)
   if app.sprite ~= S.sprite then error("switch to the model's tab first") end
+  local uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, unwrapMode or "new")
   S.busy = true
   local ok, err = pcall(app.transaction, label, function()
+    growCanvas(S.sprite, nw, nh)
+    X.fillNewFaces(uinfo.placedFaces)
+    if extra then extra(uinfo) end
+    if S.afterCommit then local f = S.afterCommit; S.afterCommit = nil; f(uinfo) end
+    -- object names follow into their layers
+    local map = X.layerMap()
+    for _, o in ipairs(S.mesh.objects) do
+      local l = map[o.uid]
+      if l and l.name ~= o.name then l.name = o.name end
+    end
     local p = S.sprite.properties(KEY)
     S.rev = (p.rev or 0) + 1
     p.mesh = M.serialize(S.mesh)
     p.rev = S.rev
-    if extra then extra() end
   end)
   S.busy = false
   if not ok then error(err) end
   S.texDirty = true
   sceneChanged()
+  local m, isErr = fitMessage(uok, uinfo, nw, nh)
+  if m then say(m, isErr) end
+  return uok, uinfo, nw, nh
+end
+
+function X.readPixels(img)
+  local w, h = img.width, img.height
+  local bytes = img.bytes
+  local pix = {}
+  local fmt = "<" .. string.rep("I4", w)
+  for y = 0, h - 1 do
+    local row = { string.unpack(fmt, bytes, 1 + y * w * 4) }
+    table.move(row, 1, w, y * w + 1, pix)
+  end
+  return pix
 end
 
 local function refreshTexture()
@@ -459,10 +681,23 @@ local function refreshTexture()
   if not frame or frame.sprite ~= spr then frame = spr.frames[1] end
   local img = Image(spr.width, spr.height, ColorMode.RGB)
   img:drawSprite(spr, frame.frameNumber)
-  local pix, n = {}, 0
-  for it in img:pixels() do n = n + 1; pix[n] = it() end
-  S.tex = { w = spr.width, h = spr.height, pix = pix }
+  S.tex = { w = spr.width, h = spr.height, pix = X.readPixels(img) }
+  -- each object samples its own layer
+  S.texByObj = {}
+  local map = X.layerMap()
+  for oi, o in ipairs(S.mesh and S.mesh.objects or {}) do
+    local l = map[o.uid]
+    if l then
+      local li = X.celImage(l, frame)
+      S.texByObj[oi] = { w = spr.width, h = spr.height, pix = X.readPixels(li) }
+    end
+  end
+  S.texFrame = frame
   S.texDirty = false
+end
+
+function X.texOf(oi)
+  return (S.texByObj and S.texByObj[oi]) or S.tex
 end
 
 -------------------------------------------------------------------------------
@@ -486,6 +721,8 @@ local function onSpriteChange()
     S.modal = nil
   end
   S.texDirty = true
+  pcall(X.pullLayers)
+  if Panel._applyScene then pcall(Panel._applyScene) end
   sceneChanged()
 end
 
@@ -509,6 +746,45 @@ local function frameModel(vset)
   S.cam.dist = max(8, V3.len(V3.sub(mx, mn)) / 2 * 2.6)
 end
 
+-- Older models (v0.3 and before) kept every object on the same layer(s).
+-- Give each object its own layer: the first keeps the existing one, the
+-- others get their pixels moved to new layers. One undo step.
+function X.linkLayers()
+  local map = X.layerMap()
+  local missing = {}
+  for oi, o in ipairs(S.mesh.objects) do if not map[o.uid] then missing[#missing+1] = oi end end
+  if #missing == 0 or app.sprite ~= S.sprite or S.sprite.colorMode ~= ColorMode.RGB then return end
+  local base
+  if next(map) == nil then
+    for _, l in ipairs(X.allLayers(S.sprite)) do
+      if l.isImage and not X.layerUid(l) then base = l end  -- topmost plain image layer
+    end
+  end
+  S.busy = true
+  pcall(app.transaction, "Link 3D objects to layers", function()
+    local first = true
+    for _, oi in ipairs(missing) do
+      local o = S.mesh.objects[oi]
+      if first and base then
+        base.properties(LKEY).obj = o.uid
+        base.name = o.name
+        first = false
+      else
+        local l = X.createObjLayer(oi)
+        if base then
+          local src = { [base] = true }
+          X.copyRects(base, l, X.rectsOf({ [oi] = true }), true, function(r)
+            -- keep pixels still used by the base layer's object
+            return X.rectOverlaps(r, { [missing[1]] = true })
+          end)
+        end
+      end
+    end
+  end)
+  S.busy = false
+  S.texDirty = true
+end
+
 local function attachSprite(spr, force)
   if S.sprite == spr and not force then return end
   detachSprite()
@@ -518,17 +794,71 @@ local function attachSprite(spr, force)
     S.sprite = spr
     loadMesh()
     if S.mesh.objects[1] then S.active = 1 end
+    pcall(X.linkLayers)
+    local oi = X.objectOfLayer(app.layer)
+    if oi then S.active = oi; S.objSel = { [oi] = true } end
+    S.lastLayer, S.syncedActive = app.layer, S.active
+    S.layerSig = X.layerSignature()
     S.texDirty = true
+    if Panel._applyScene then pcall(Panel._applyScene) end
     S.spriteListener = spr.events:on("change", safe(onSpriteChange))
     frameModel()
   end
   sceneChanged()
 end
 
+-- the object follows the layer picked in Aseprite's timeline
+function X.followLayer()
+  local l = app.layer
+  if l == S.lastLayer then return end
+  S.lastLayer = l
+  local oi = X.objectOfLayer(l)
+  if not oi or oi == S.active or S.modal or S.stroke then return end
+  S.active, S.syncedActive = oi, oi
+  if S.mode == "edit" then
+    S.sel = emptySel(S.sel.mode); S.sel.obj = oi
+  end
+  S.objSel = { [oi] = true }
+end
+
+-- names / visibility changed in the timeline
+function X.pullLayers()
+  if not S.sprite or not S.mesh then return end
+  local sig = X.layerSignature()
+  if sig == S.layerSig then return end
+  S.layerSig = sig
+  local map = X.layerMap()
+  for _, o in ipairs(S.mesh.objects) do
+    local l = map[o.uid]
+    if l then
+      o.hidden = not l.isVisible
+      if l.name ~= o.name and l.name ~= "" then o.name = l.name end
+    end
+  end
+  S.texDirty = true
+  sceneChanged()
+end
+
+-- the layer follows the object picked in the panel
+function X.pushActiveLayer()
+  if not S.sprite or S.active == S.syncedActive or app.sprite ~= S.sprite then return end
+  S.syncedActive = S.active
+  local l = S.active and X.objLayer(S.active)
+  if l then
+    S.lastLayer = l
+    if app.layer ~= l then pcall(function() app.layer = l end) end
+  end
+end
+
 local function onSiteChange()
   if not S then return end
   if app.sprite ~= S.sprite then attachSprite(app.sprite)
-  elseif S.sprite then S.texDirty = true; sceneChanged() end
+  elseif S.sprite then
+    X.followLayer()
+    if S.texFrame ~= app.frame then S.texDirty = true end
+    X.pullLayers()
+    sceneChanged()
+  end
 end
 
 -------------------------------------------------------------------------------
@@ -649,7 +979,10 @@ end
 local function renderState(opts)
   opts = opts or {}
   return {
-    mesh = S.mesh, tex = S.tex, sel = S.sel, MeshLib = M,
+    mesh = S.mesh, tex = S.tex, texByObj = S.texByObj, sel = S.sel, MeshLib = M,
+    sun = S.sceneSun,
+    ambient = S.scene and (S.scene.ambient or 55) / 100 or nil,
+    bands = S.scene and S.scene.bands or nil,
     selVerts = M.selectedVerts(S.mesh, S.sel),
     editing = S.mode == "edit" and not opts.clean and S.active ~= nil,
     active = S.active, hidden = hiddenSet(),
@@ -686,14 +1019,15 @@ end
 
 -- repaint only the screen pixels showing the given texels (fast path while painting)
 local function recolorTexels(changed, faces)
-  local B, tex = S.B, S.tex
-  if not B or not tex then return end
+  local B = S.B
+  if not B or not S.tex then return end
   local ps, disp, img = S.ps, S.display, S.img
   local color, texel, face, fshade, fsel = B.color, B.texel, B.face, B.fshade, B.fsel
   local W = B.w
   for fi in pairs(faces) do
     local fb = B.fbox[fi]
-    if fb then
+    local tex = S.mesh.faces[fi] and X.texOf(S.mesh.faces[fi].o)
+    if fb and tex then
       for y = fb[2], fb[4] do
         local row = y * W
         for x = fb[1], fb[3] do
@@ -734,32 +1068,46 @@ local function pickAt(lx, ly)
   return { face = fi, tx = ti % S.tex.w, ty = ti // S.tex.w }
 end
 
-local function targetLayer()
-  local layer = app.layer
-  if not layer or layer.sprite ~= S.sprite then error("select a layer of the model") end
-  if not layer.isImage then error("select an image layer to paint on") end
-  if not layer.isEditable then error("the active layer is locked") end
-  if not layer.isVisible then error("the active layer is hidden") end
-  return layer
+-- the layer a face's pixels live on: its object's layer, else the active layer
+function X.faceLayer(fi)
+  local f = S.mesh.faces[fi]
+  local l = f and X.objLayer(f.o)
+  if not l then
+    l = app.layer
+    if not l or l.sprite ~= S.sprite then error("select a layer of the model") end
+  end
+  if not l.isImage then error("select an image layer to paint on") end
+  if not l.isEditable then error("layer \"" .. l.name .. "\" is locked") end
+  return l
 end
 
 local function beginStroke()
   if app.sprite ~= S.sprite then error("switch to the model's tab first") end
   if S.sprite.colorMode ~= ColorMode.RGB then error("painting needs an RGB sprite") end
-  local layer = targetLayer()
   local frame = app.frame or S.sprite.frames[1]
-  local cel = layer:cel(frame)
-  local img = Image(S.sprite.width, S.sprite.height, ColorMode.RGB)
-  if cel then img:drawImage(cel.image, cel.position) end
-  S.stroke = { layer = layer, frame = frame, img = img, changed = false }
+  S.stroke = { frame = frame, layers = {}, changed = false }
 end
 
-local function strokePixel(x, y, value, rect, changed)
+-- full-canvas working image of a layer for the current stroke
+function X.strokeImage(layer)
+  local st = S.stroke
+  local e = st.layers[layer]
+  if not e then
+    e = { layer = layer, img = X.celImage(layer, st.frame) }
+    st.layers[layer] = e
+  end
+  return e.img
+end
+
+local function strokePixel(x, y, value, rect, changed, fi)
   if x < rect.x or y < rect.y or x >= rect.x + rect.w or y >= rect.y + rect.h then return end
   if x < 0 or y < 0 or x >= S.tex.w or y >= S.tex.h then return end
-  S.stroke.img:drawPixel(x, y, value)
+  local layer = X.faceLayer(fi)
+  X.strokeImage(layer):drawPixel(x, y, value)
   local ti = y * S.tex.w + x
-  S.tex.pix[ti + 1] = value
+  local f = S.mesh.faces[fi]
+  local ot = S.texByObj and S.texByObj[f.o]
+  if ot then ot.pix[ti + 1] = value else S.tex.pix[ti + 1] = value end
   changed[ti] = true
   S.stroke.changed = true
 end
@@ -772,7 +1120,7 @@ local function paintDab(hit, changed, faces)
   local r0 = floor((S.brush - 1) / 2)
   for dy = 0, S.brush - 1 do
     for dx = 0, S.brush - 1 do
-      strokePixel(hit.tx - r0 + dx, hit.ty - r0 + dy, value, rect, changed)
+      strokePixel(hit.tx - r0 + dx, hit.ty - r0 + dy, value, rect, changed, hit.face)
     end
   end
   faces[hit.face] = true
@@ -799,13 +1147,7 @@ local function endStroke()
   if not st or not st.changed then return end
   S.busy = true
   local ok, err = pcall(app.transaction, "Paint 3D", function()
-    local cel = st.layer:cel(st.frame)
-    if cel then
-      cel.image = st.img
-      cel.position = Point(0, 0)
-    else
-      S.sprite:newCel(st.layer, st.frame, st.img, Point(0, 0))
-    end
+    for layer, e in pairs(st.layers) do X.setCelImage(layer, st.frame, e.img) end
   end)
   S.busy = false
   if not ok then error(err) end
@@ -819,7 +1161,7 @@ local function fillAt(hit)
   if not f or not f.uv or not hit.tx then return end
   beginStroke()
   local rect = M.uvRect(f)
-  local img = S.stroke.img
+  local img = X.strokeImage(X.faceLayer(hit.face))
   local target = img:getPixel(hit.tx, hit.ty)
   local value = app.fgColor.rgbaPixel
   if target == value then S.stroke = nil return end
@@ -832,7 +1174,7 @@ local function fillAt(hit)
     if not seen[k] and x >= rect.x and y >= rect.y and x < rect.x + rect.w and y < rect.y + rect.h
       and x >= 0 and y >= 0 and x < img.width and y < img.height and img:getPixel(x, y) == target then
       seen[k] = true
-      strokePixel(x, y, value, rect, changed)
+      strokePixel(x, y, value, rect, changed, hit.face)
       stack[#stack+1] = { x + 1, y }; stack[#stack+1] = { x - 1, y }
       stack[#stack+1] = { x, y + 1 }; stack[#stack+1] = { x, y - 1 }
     end
@@ -1171,6 +1513,7 @@ local function cancelModal()
   local m = S.modal
   if not m then return end
   S.modal = nil
+  S.afterCommit = nil
   if m.backup then
     S.mesh = m.backup.mesh or m.backup
     if m.backup.objSel then S.objSel, S.active = m.backup.objSel, m.backup.active end
@@ -1217,24 +1560,27 @@ local PRIM_NAMES = { cube = "Cube", plane = "Plane", cylinder = "Cylinder" }
 -- Unwrap new faces. When they do not fit, the texture canvas grows (bottom /
 -- right, existing pixels stay where they are) until they do.
 -- Returns ok, info, newW, newH (newW/newH only when the canvas must grow).
-local function fitUnwrap(mesh, spr, gap)
+function fitUnwrap(mesh, spr, gap, mode)
+  mode = mode or "smart"
   local w, h = spr.width, spr.height
-  local ok, info = M.unwrap(mesh, w, h, gap or 2, "smart")
+  local ok, info = M.unwrap(mesh, w, h, gap or 2, mode)
   if ok or prefs.autoGrow == false then return ok, info end
+  local w0, h0 = w, h
   for _ = 1, 8 do
     if h <= w then h = h * 2 else w = w * 2 end
     if w > 2048 or h > 2048 then break end
-    ok, info = M.unwrap(mesh, w, h, gap or 2, "smart")
+    -- undo the partial placement of the failed try
+    ok, info = M.unwrap(mesh, w, h, gap or 2, mode)
     if ok then return ok, info, w, h end
   end
   return ok, info
 end
 
-local function growCanvas(spr, w, h)
+function growCanvas(spr, w, h)
   if w and h then spr:crop(Rectangle(0, 0, w, h)) end
 end
 
-local function fitMessage(ok, info, w, h)
+function fitMessage(ok, info, w, h)
   if not ok then return info.failed .. " faces did not fit the texture (max 2048 px)", true end
   if w then return "Texture grown to " .. w .. "x" .. h .. " so everything fits", false end
   return nil
@@ -1266,10 +1612,10 @@ local function opAddPrimitive(kind)
     S.objSel = { [oi] = true }
     S.active = oi
   end
-  local ok, info, nw, nh = fitUnwrap(mesh, S.sprite, S.gap)
-  commitMesh("Add " .. kind, function() growCanvas(S.sprite, nw, nh) end)
-  local m, err = fitMessage(ok, info, nw, nh)
-  say(m or ("Added " .. (PRIM_NAMES[kind] or kind) .. (S.mode == "edit" and (" to " .. mesh.objects[oi].name) or "")), err)
+  local ok, info, nw, nh = commitMesh("Add " .. kind)
+  if ok and not nw then
+    say("Added " .. mesh.objects[oi].name .. (S.mode == "edit" and "" or " (new layer)"))
+  end
 end
 
 local function edgesFromVerts(vs)
@@ -1309,7 +1655,24 @@ local function opDuplicate()
   if S.mode == "object" then
     if next(S.objSel) == nil then say("Select objects to duplicate"); return end
     local backup = { mesh = M.copy(S.mesh), objSel = S.objSel, active = S.active }
-    local ids = M.duplicateObjects(S.mesh, S.objSel)
+    local ids, faceMap, srcOf = M.duplicateObjects(S.mesh, S.objSel)
+    S.afterCommit = function()
+      -- the copies get their own layers with the originals' pixels
+      local map = X.layerMap()
+      local byNew = {}
+      for nfi, sfi in pairs(faceMap) do
+        local nf, sf = S.mesh.faces[nfi], S.mesh.faces[sfi]
+        if nf and sf and nf.uv and sf.uv and not M.isForeignUV(sf) then
+          byNew[nf.o] = byNew[nf.o] or {}
+          table.insert(byNew[nf.o], { from = M.uvRect(sf), to = M.uvRect(nf) })
+        end
+      end
+      for no, src in pairs(srcOf) do
+        local dst = X.ensureObjLayer(no, map)
+        local sl = map[S.mesh.objects[src] and S.mesh.objects[src].uid]
+        if sl and byNew[no] then X.copyRects(sl, dst, byNew[no], false) end
+      end
+    end
     S.objSel = {}
     for _, oi in ipairs(ids) do S.objSel[oi] = true end
     S.active = ids[#ids]
@@ -1335,19 +1698,33 @@ local function opDelete()
   if not needModel() then return end
   if S.mode == "object" then
     if next(S.objSel) == nil then return end
+    local map = X.layerMap()
+    local gone = {}
+    for oi in pairs(S.objSel) do
+      local l = map[S.mesh.objects[oi].uid]
+      if l then gone[#gone+1] = l end
+    end
     local remap = M.deleteObjects(S.mesh, S.objSel)
     S.objSel = {}
     fixActiveAfterRemap(remap)
-    commitMesh("Delete objects")
+    commitMesh("Delete objects", function()
+      for _, l in ipairs(gone) do pcall(function() S.sprite:deleteLayer(l) end) end
+    end)
     return
   end
   local sel = S.sel
   if next(sel.verts) == nil and next(sel.faces) == nil and next(sel.edges) == nil then return end
   M.delete(S.mesh, sel)
   sel.verts, sel.edges, sel.faces = {}, {}, {}
+  local before = {}
+  for _, o in ipairs(S.mesh.objects) do before[o.uid] = true end
   local remap = M.pruneObjects(S.mesh)
+  for _, o in ipairs(S.mesh.objects) do before[o.uid] = nil end
   fixActiveAfterRemap(remap)
-  commitMesh("Delete")
+  commitMesh("Delete", function()
+    local map = X.layerMap()
+    for uid in pairs(before) do if map[uid] then pcall(function() S.sprite:deleteLayer(map[uid]) end) end end
+  end)
   if not S.active then S.mode = "object" end
 end
 
@@ -1363,9 +1740,7 @@ local function opMakeFace()
   if not needActive() or S.mode ~= "edit" then return end
   local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
   if M.makeFace(S.mesh, M.selectedVerts(S.mesh, S.sel), V.f, S.active) then
-    local ok, info, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap)
-    commitMesh("Make face", function() growCanvas(S.sprite, nw, nh) end)
-    say(fitMessage(ok, info, nw, nh))
+    commitMesh("Make face")
   else say("Select 3+ vertices (or 2 edges) to make a face") end
 end
 
@@ -1381,6 +1756,28 @@ local function opFlip()
   if next(faces) == nil then return end
   M.flip(S.mesh, { faces = faces })
   commitMesh("Flip normals")
+end
+
+-- (inside a transaction) faces that moved from object src to the objects in
+-- ids take their pixels along to new layers
+function movePiecesToLayers(src, ids)
+  local map = X.layerMap()
+  local from = map[S.mesh.objects[src] and S.mesh.objects[src].uid]
+  for _, no in ipairs(ids) do
+    local dst = X.ensureObjLayer(no, map)
+    if from then
+      X.copyRects(from, dst, X.rectsOf({ [no] = true }), true,
+        function(r) return X.rectOverlaps(r, { [src] = true }) end)
+    end
+  end
+end
+
+function syncLayerVisibility()
+  local map = X.layerMap()
+  for _, o in ipairs(S.mesh.objects) do
+    local l = map[o.uid]
+    if l and l.isVisible == (o.hidden and true or false) then l.isVisible = not o.hidden end
+  end
 end
 
 local function opSeparate()
@@ -1399,20 +1796,27 @@ local function opSeparate()
     end
   end
   if next(faces) == nil then say("Select the faces to separate"); return end
+  local src = S.active
   local no = M.addObject(S.mesh, S.mesh.objects[S.active].name)
   M.separateFaces(S.mesh, faces, no)
   S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
-  commitMesh("Separate")
+  commitMesh("Separate", function() movePiecesToLayers(src, { no }) end)
   say("Separated into " .. S.mesh.objects[no].name)
 end
 
 local function opSeparateLoose()
   if not needActive() then return end
   local objs = S.mode == "object" and S.objSel or { [S.active] = true }
-  local made = 0
-  for oi in pairs(objs) do made = made + #M.separateLoose(S.mesh, oi) end
+  local made, pieces = 0, {}
+  for oi in pairs(objs) do
+    local ids = M.separateLoose(S.mesh, oi)
+    made = made + #ids
+    pieces[oi] = ids
+  end
   if made == 0 then say("Nothing to separate: each object is one piece"); return end
-  commitMesh("Separate loose parts")
+  commitMesh("Separate loose parts", function()
+    for oi, ids in pairs(pieces) do movePiecesToLayers(oi, ids) end
+  end)
   say(made .. " new objects")
 end
 
@@ -1420,10 +1824,26 @@ local function opJoin()
   if not needActive() or S.mode ~= "object" then return end
   if count(S.objSel) < 2 then say("Select 2+ objects (the active one receives the rest)"); return end
   S.objSel[S.active] = true
+  -- the joined objects' pixels move into the active object's layer
+  local map = X.layerMap()
+  local into = map[S.mesh.objects[S.active].uid]
+  local moves = {}
+  for oi in pairs(S.objSel) do
+    if oi ~= S.active then
+      local l = map[S.mesh.objects[oi].uid]
+      if l then moves[#moves+1] = { layer = l, rects = X.rectsOf({ [oi] = true }) } end
+    end
+  end
   local target = M.joinObjects(S.mesh, S.objSel, S.active)
   S.active = target
   S.objSel = { [target] = true }
-  commitMesh("Join")
+  commitMesh("Join", function()
+    into = into or X.ensureObjLayer(target)
+    for _, mv in ipairs(moves) do
+      X.copyRects(mv.layer, into, mv.rects, false)
+      pcall(function() S.sprite:deleteLayer(mv.layer) end)
+    end
+  end)
 end
 
 local function opHide(unhideAll)
@@ -1435,15 +1855,15 @@ local function opHide(unhideAll)
     for oi in pairs(S.objSel) do S.mesh.objects[oi].hidden = true end
     S.objSel = {}
   end
-  commitMesh(unhideAll and "Unhide all" or "Hide")
+  commitMesh(unhideAll and "Unhide all" or "Hide", syncLayerVisibility)
 end
 
 local function toggleHidden(oi)
   local o = S.mesh.objects[oi]
   if not o then return end
-  o.hidden = not o.hidden
+  o.hidden = not (hiddenSet()[oi] or false)
   if o.hidden then S.objSel[oi] = nil end
-  commitMesh(o.hidden and "Hide" or "Unhide")
+  commitMesh(o.hidden and "Hide" or "Unhide", syncLayerVisibility)
 end
 
 local function opRename(oi)
@@ -1462,7 +1882,7 @@ local function opRename(oi)
   end
 end
 
-local function movePixels(moves)
+local function movePixels_(moves)
   if #moves == 0 then return end
   for _, cel in ipairs(S.sprite.cels) do
     if cel.layer.isImage then
@@ -1486,16 +1906,244 @@ end
 local function opUnwrap(mode)
   if not needModel() then return end
   if mode == "all" then
-    local ok, info = M.unwrap(S.mesh, S.sprite.width, S.sprite.height, S.gap, "all")
-    commitMesh("Repack UVs", function() movePixels(info.moves) end)
-    say(ok and "UVs repacked" or (info.failed .. " faces did not fit the texture"), not ok)
+    local ok, info, nw, nh = commitMesh("Repack UVs", function(info) movePixels_(info.moves) end, "all")
+    if ok and not nw then say("UVs repacked") end
   else
-    local ok, info, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap)
-    commitMesh("Unwrap", function() growCanvas(S.sprite, nw, nh) end)
-    local m, err = fitMessage(ok, info, nw, nh)
-    if m then say(m, err)
-    else say(info.placed > 0 and ("Unwrapped " .. info.placed .. " new faces") or "Nothing new to unwrap") end
+    local ok, info, nw, nh = commitMesh("Unwrap", function(info) movePixels_(info.moves) end, "smart")
+    if ok and not nw then
+      say(info.placed > 0 and ("Unwrapped " .. info.placed .. " faces") or "Nothing new to unwrap")
+    end
   end
+end
+
+-- transparent pixels inside faces get the base color (old models had holes)
+function X.opFillEmpty()
+  if not needModel() then return end
+  local objs = (S.mode == "object" and next(S.objSel)) and S.objSel or (S.active and { [S.active] = true }) or {}
+  if next(objs) == nil then for oi in ipairs(S.mesh.objects) do objs[oi] = true end end
+  local color = X.baseColor()
+  local filled = 0
+  S.busy = true
+  local ok, err = pcall(app.transaction, "Fill empty faces", function()
+    local map = X.layerMap()
+    for oi in pairs(objs) do
+      local layer = X.ensureObjLayer(oi, map)
+      for _, fr in ipairs(S.sprite.frames) do
+        local img = X.celImage(layer, fr)
+        local any = false
+        for _, f in ipairs(S.mesh.faces) do
+          if f.o == oi and f.uv then
+            local r = M.uvRect(f)
+            for y = max(0, r.y), min(img.height, r.y + r.h) - 1 do
+              for x = max(0, r.x), min(img.width, r.x + r.w) - 1 do
+                if (img:getPixel(x, y) >> 24) == 0 then img:drawPixel(x, y, color); any = true; filled = filled + 1 end
+              end
+            end
+          end
+        end
+        if any then X.setCelImage(layer, fr, img) end
+      end
+    end
+  end)
+  S.busy = false
+  if not ok then error(err) end
+  S.texDirty = true
+  app.refresh()
+  sceneChanged()
+  say(filled > 0 and ("Filled " .. filled .. " empty pixels with the base color") or "No empty pixels on the faces")
+end
+
+function X.baseColorDialog()
+  if not needModel() then return end
+  local d = Dialog { title = "Base color" }
+  d:label { text = "New faces are filled with this color on their object's layer." }
+  local c = X.baseColor()
+  d:color { id = "color", label = "Base color",
+    color = Color { r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff, a = (c >> 24) & 0xff } }
+  d:button { id = "ok", text = "OK" }
+  d:button { id = "fg", text = "Use foreground color" }
+  d:button { id = "cancel", text = "Cancel" }
+  d:show()
+  local v
+  if d.data.ok then v = d.data.color.rgbaPixel elseif d.data.fg then v = app.fgColor.rgbaPixel end
+  if v and S and S.sprite then
+    app.transaction("Base color", function() S.sprite.properties(KEY).base = v end)
+    say("Base color set")
+  end
+end
+
+-------------------------------------------------------------------------------
+-- scene: background and light, stored in the sprite (undoable)
+-------------------------------------------------------------------------------
+X.SCENE_DEFAULT = { light = "camera", az = 45, el = 50, ambient = 55, bands = 0 }
+
+function X.sceneProps()
+  local sc = {}
+  for k, v in pairs(X.SCENE_DEFAULT) do sc[k] = v end
+  if S and S.sprite then
+    local t = S.sprite.properties(KEY).scene
+    if type(t) == "table" then for k, v in pairs(t) do sc[k] = v end end
+  end
+  return sc
+end
+
+function X.sunDir(sc)
+  local az, el = math.rad(sc.az or 45), math.rad(sc.el or 50)
+  return { math.cos(el) * math.sin(az), math.sin(el), math.cos(el) * math.cos(az) }
+end
+
+-- applies the scene's light and background (theme color when unset)
+function X.applySceneBg()
+  local sc = X.sceneProps()
+  S.scene = sc
+  S.sceneSun = sc.light == "sun" and X.sunDir(sc) or nil
+  local want = (type(sc.bg) == "number" and sc.bg ~= 0) and sc.bg or T.viewBg
+  if want and R.BG ~= want then
+    R.BG = want
+    S.bufCache = {}
+    S.sceneDirty = true
+  end
+end
+
+function X.sceneDialog()
+  if not needModel() then return end
+  local sc = X.sceneProps()
+  local bg = (type(sc.bg) == "number" and sc.bg ~= 0) and sc.bg or T.viewBg or 0xff615565
+  local d = Dialog { title = "Scene" }
+  d:separator { text = "Background" }
+  d:check { id = "useBg", label = "Background", text = "own color (else theme)", selected = type(sc.bg) == "number" and sc.bg ~= 0 }
+  d:color { id = "bg", color = Color { r = bg & 0xff, g = (bg >> 8) & 0xff, b = (bg >> 16) & 0xff } }
+  d:separator { text = "Light" }
+  d:combobox { id = "light", label = "Light", option = sc.light == "sun" and "Sun (fixed in the scene)" or "Camera (follows the view)",
+    options = { "Camera (follows the view)", "Sun (fixed in the scene)" } }
+  d:slider { id = "az", label = "Sun direction", min = -180, max = 180, value = floor(sc.az or 45) }
+  d:slider { id = "el", label = "Sun height", min = 5, max = 90, value = floor(sc.el or 50) }
+  d:slider { id = "ambient", label = "Shadow lightness %", min = 0, max = 100, value = floor(sc.ambient or 55) }
+  d:slider { id = "bands", label = "Shade steps (0 = smooth)", min = 0, max = 6, value = floor(sc.bands or 0) }
+  d:label { text = "Sun + steps gives flat pixel-art shading that stays put while the model turns." }
+  d:button { id = "ok", text = "OK" }
+  d:button { id = "cancel", text = "Cancel" }
+  d:show()
+  local data = d.data
+  if not data.ok or not S or not S.sprite then return end
+  local t = {
+    bg = data.useBg and data.bg.rgbaPixel or 0,
+    light = data.light:match("^Sun") and "sun" or "camera",
+    az = data.az, el = data.el, ambient = data.ambient, bands = data.bands,
+  }
+  app.transaction("Scene settings", function() S.sprite.properties(KEY).scene = t end)
+  if t.light == "sun" then S.shading = true end
+  X.applySceneBg()
+  sceneChanged()
+end
+Panel._applyScene = X.applySceneBg
+
+-------------------------------------------------------------------------------
+-- turntable: renders the model turning around into frames of a new sprite
+-------------------------------------------------------------------------------
+function X.renderTurntable()
+  if not needModel() then return end
+  local sc = X.sceneProps()
+  local d = Dialog { title = "Render Turntable" }
+  d:number { id = "frames", label = "Frames", text = "8", decimals = 0 }
+  d:number { id = "scale", label = "Screen px per texel", text = "1", decimals = 1 }
+  d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = floor(math.deg(S.cam.pitch)) }
+  d:check { id = "start", label = "Start", text = "from the current view angle", selected = true }
+  d:check { id = "bg", label = "Background", text = "fill (else transparent)", selected = false }
+  d:check { id = "outline", label = "Outline", text = "1 px outline in the foreground color", selected = false }
+  d:number { id = "ms", label = "Frame time (ms)", text = "100", decimals = 0 }
+  d:label { text = "Uses the Scene light. 1 px per texel keeps every texture pixel one screen pixel." }
+  d:button { id = "ok", text = "Render" }
+  d:button { id = "cancel", text = "Cancel" }
+  d:show()
+  local data = d.data
+  if not data.ok or not S or not S.mesh then return end
+  local n = max(1, min(64, floor(tonumber(data.frames) or 8)))
+  local k = max(0.25, tonumber(data.scale) or 1)
+  local hid = hiddenSet()
+  local vset = {}
+  for _, f in ipairs(S.mesh.faces) do if not hid[f.o] then for _, vi in ipairs(f.v) do vset[vi] = true end end end
+  local mn, mx = M.bounds(S.mesh, vset)
+  if not mn then say("Nothing visible to render"); return end
+  local c = { (mn[1]+mx[1])/2, (mn[2]+mx[2])/2, (mn[3]+mx[3])/2 }
+  local rad = V3.len(V3.sub(mx, mn)) / 2
+  local size = max(8, ceil(rad * 2 * k) + 4)
+  if S.texDirty then refreshTexture() end
+  local outline = data.outline and app.fgColor.rgbaPixel or nil
+  local bgColor = data.bg and R.BG or nil
+  local frames = {}
+  local B = R.newBuffers(size, size)
+  local yaw0 = data.start and S.cam.yaw or 0
+  for i = 0, n - 1 do
+    local cam = { yaw = yaw0 + i * 2 * math.pi / n, pitch = math.rad(data.pitch), target = c,
+                  dist = rad * 4 + 10, fov = S.cam.fov, ortho = true }
+    local V = R.setup(cam, size, size)
+    V.k = k
+    local st = renderState { clean = true }
+    st.hidden = hid
+    st.shading = true
+    R.render(B, V, st)
+    local img = Image(size, size, ColorMode.RGB)
+    for y = 0, size - 1 do
+      for x = 0, size - 1 do
+        local idx = y * size + x + 1
+        if B.face[idx] ~= 0 then img:drawPixel(x, y, B.color[idx])
+        elseif bgColor then img:drawPixel(x, y, bgColor) end
+      end
+    end
+    if outline then
+      for y = 0, size - 1 do
+        for x = 0, size - 1 do
+          local idx = y * size + x + 1
+          if B.face[idx] == 0 then
+            local near = false
+            for _, o in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+              local xx, yy = x + o[1], y + o[2]
+              if xx >= 0 and yy >= 0 and xx < size and yy < size and B.face[yy * size + xx + 1] ~= 0 then near = true break end
+            end
+            if near then img:drawPixel(x, y, outline) end
+          end
+        end
+      end
+    end
+    frames[#frames+1] = img
+  end
+  S.sceneDirty = true
+  local spr = Sprite(size, size, ColorMode.RGB)
+  app.transaction("Turntable", function()
+    spr.layers[1].name = "Turntable"
+    for i = 2, n do spr:newEmptyFrame(i) end
+    for i, img in ipairs(frames) do
+      if i == 1 then spr.cels[1].image = img else spr:newCel(spr.layers[1], spr.frames[i], img, Point(0, 0)) end
+      spr.frames[i].duration = max(10, tonumber(data.ms) or 100) / 1000
+    end
+  end)
+  app.refresh()
+  say("Rendered " .. n .. " frames (" .. size .. "x" .. size .. ") into a new sprite")
+end
+
+-------------------------------------------------------------------------------
+-- loop cut (Ctrl+R): click an edge, the ring of quads across it is split
+-------------------------------------------------------------------------------
+function X.armLoopCut()
+  if not needActive() then return end
+  if S.mode ~= "edit" then setMode("edit") end
+  S.loopCut = true
+  say("Loop Cut: click an edge - the faces across it are cut in the middle (Esc cancels)")
+  sceneChanged()
+end
+
+function X.doLoopCut(lx, ly)
+  S.loopCut = nil
+  local key = pickEdge(lx, ly, 14)
+  if not key then say("No edge there"); return end
+  local edges = M.loopCut(S.mesh, key, activeFilter())
+  if not edges or next(edges) == nil then say("That edge has no quads to cut across"); return end
+  setSelMode("edge")
+  S.sel.edges = edges
+  S.sel.verts = {}
+  commitMesh("Loop cut")
+  say("Loop cut - painted pixels stay where they were")
 end
 
 local function setMode(mode)
@@ -1588,16 +2236,24 @@ local function buildModel(spr, shape, size, fillColor)
   end
   local ok = M.unwrap(mesh, spr.width, spr.height, 2, "smart")
   app.transaction("Create 3D model", function()
+    local layer = spr.layers[1]
     if fillColor then
       local cel = spr.cels[1]
       if cel and cel.layer.isImage then
+        -- only the faces get the base color; the rest of the canvas stays free
         local img = Image(spr.width, spr.height, ColorMode.RGB)
-        img:clear(fillColor)
+        for _, f in ipairs(mesh.faces) do if f.uv then X.fillRect(img, M.uvRect(f), fillColor) end end
         cel.image = img
         cel.position = Point(0, 0)
+        layer = cel.layer
       end
     end
     local p = spr.properties(KEY)
+    if fillColor then p.base = fillColor end
+    if mesh.objects[1] and layer and layer.isImage then
+      layer.name = mesh.objects[1].name
+      layer.properties(LKEY).obj = mesh.objects[1].uid
+    end
     p.mesh = M.serialize(mesh)
     p.rev = 1
   end)
@@ -1692,7 +2348,6 @@ function Panel.importOBJ()
     local w, h = 64, 64
     if texImg then w, h = min(1024, texImg.width), min(1024, texImg.height) end
     spr = Sprite(w, h, ColorMode.RGB)
-    pcall(function() spr.layers[1].name = "Texture" end)
     app.transaction("New 3D model", function()
       local p = spr.properties(KEY)
       p.mesh = M.serialize(M.new())
@@ -1700,8 +2355,11 @@ function Panel.importOBJ()
     end)
   end
   if spr.colorMode ~= ColorMode.RGB then app.alert("The model's sprite must be RGB.") return end
+  Panel.open()
+  if not S then return end
+  attachSprite(spr, true)
 
-  local mesh = M.deserialize(spr.properties(KEY).mesh)
+  local mesh = S.mesh
   local s = max(0.001, tonumber(data.scale) or 16)
   local x = 0
   local _, mx = M.bounds(mesh)
@@ -1709,40 +2367,44 @@ function Panel.importOBJ()
   local ids = M.addOBJ(mesh, parsed, { scale = s, texW = spr.width, texH = spr.height,
     useUV = data.uv, floor = data.floor, x = x })
   local tw, th = spr.width, spr.height  -- the imported UVs are relative to this
-  local ok, info, nw, nh = fitUnwrap(mesh, spr, 2)
-  app.transaction("Import OBJ", function()
-    growCanvas(spr, nw, nh)
+  local ok = commitMesh("Import OBJ", function()
+    local map = X.layerMap()
+    local t
     if texImg then
-      local img = Image(spr.width, spr.height, ColorMode.RGB)
-      local t = Image(texImg)
+      t = Image(texImg)
       if t.width ~= tw or t.height ~= th then t:resize(tw, th) end
-      img:drawImage(t, Point(0, 0))
-      if newSprite then
-        spr.cels[1].image = img
-        spr.cels[1].position = Point(0, 0)
-      else
-        local layer = spr:newLayer()
-        layer.name = "Imported texture"
-        spr:newCel(layer, spr.frames[1], img, Point(0, 0))
+    end
+    for _, oi in ipairs(ids) do
+      local layer = X.ensureObjLayer(oi, map)
+      if t then
+        -- each object's layer gets the parts of the image its faces use
+        local img = X.celImage(layer, spr.frames[1])
+        for _, f in ipairs(mesh.faces) do
+          if f.o == oi and f.uv and M.isForeignUV(f) then
+            local r = M.uvRect(f)
+            for yy = max(0, r.y), min(th, r.y + r.h) - 1 do
+              for xx = max(0, r.x), min(tw, r.x + r.w) - 1 do img:drawPixel(xx, yy, t:getPixel(xx, yy)) end
+            end
+          end
+        end
+        X.setCelImage(layer, spr.frames[1], img)
       end
     end
-    local p = spr.properties(KEY)
-    p.mesh = M.serialize(mesh)
-    p.rev = (p.rev or 0) + 1
+    if newSprite then
+      -- the empty starting layer is not needed
+      for _, l in ipairs(spr.layers) do
+        if l.isImage and not X.layerUid(l) and #spr.layers > 1 then pcall(function() spr:deleteLayer(l) end) break end
+      end
+    end
   end)
   app.refresh()
-  Panel.open()
-  if S then
-    attachSprite(spr, true)
-    S.mode = "object"
-    S.objSel = {}
-    for _, oi in ipairs(ids) do S.objSel[oi] = true end
-    S.active = ids[#ids]
-    frameModel()
-    local m, err = fitMessage(ok, info, nw, nh)
-    say("Imported " .. #ids .. " object(s), " .. nfaces .. " faces" .. (m and (" - " .. m) or ""), err)
-    sceneChanged()
-  end
+  S.mode = "object"
+  S.objSel = {}
+  for _, oi in ipairs(ids) do S.objSel[oi] = true end
+  S.active = ids[#ids]
+  frameModel()
+  if ok then say("Imported " .. #ids .. " object(s), " .. nfaces .. " faces") end
+  sceneChanged()
 end
 
 local function convertSprite()
@@ -1809,7 +2471,8 @@ local TIPS = {
   split = { "Split", nil, "Shrinks the panel to the right so Aseprite's canvas (the flat UV texture) stays visible on the left." },
   main = { "Menu", nil, "New model, import / export OBJ, snapshot, panel position, keys." },
   close = { "Close panel", nil, "Hides the 3D panel. Your model stays inside the sprite." },
-  outliner = { "Objects", nil, "Every object of this model. Click selects, Shift+click adds, double-click renames, the eye hides." },
+  outliner = { "Objects", nil, "Every object is a layer of this sprite (same names as in the timeline). Click selects, Shift+click adds, double-click renames." },
+  menus = { "Menu", nil, "Commands for the current mode, like Blender's header menus." },
   gizmo = { "View axis", nil, "Click an axis ball to look along it, drag to orbit." },
   persp = { "Perspective / Ortho", "Num 5", "Switches between perspective and flat (orthographic) projection." },
   frame = { "Frame", "Home", "Zooms to show the whole model (. on the numpad frames the selection)." },
@@ -1845,6 +2508,7 @@ local function menuItems(name)
       { text = "X-Ray", key = "Z", check = function() return S.xray end, action = function() S.xray = not S.xray; sceneChanged() end },
       { text = "Shading", check = function() return S.shading end, action = function() S.shading = not S.shading; sceneChanged() end },
       { text = "Floor grid", check = function() return S.grid end, action = function() S.grid = not S.grid; sceneChanged() end },
+      { text = "Object list", check = function() return S.outlinerOpen end, action = function() S.outlinerOpen = not S.outlinerOpen; sceneChanged() end },
       { text = "Edges while painting", check = function() return S.paintWire end, action = function() S.paintWire = not S.paintWire; sceneChanged() end },
       { text = "Snap", key = "Ctrl inverts", check = function() return S.snap end, action = function() S.snap = not S.snap end },
       "-",
@@ -1901,6 +2565,7 @@ local function menuItems(name)
       { text = "Scale", key = "S", action = function() startModal("scale", { label = "Scale" }) end },
       "-",
       { text = "Extrude", key = "E", action = function() opExtrude() end },
+      { text = "Loop Cut", key = "Ctrl+R", action = X.armLoopCut },
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
       { text = "Merge at Center", key = "M", action = opMerge },
       { text = "Make Face", key = "F", action = opMakeFace },
@@ -1913,6 +2578,9 @@ local function menuItems(name)
     return {
       { text = "Unwrap New Faces", key = "U", action = function() opUnwrap("smart") end },
       { text = "Repack All (moves pixels)", action = function() opUnwrap("all") end },
+      "-",
+      { text = "Fill Empty Faces", action = X.opFillEmpty },
+      { text = "Base Color...", action = X.baseColorDialog },
       "-",
       { text = "Grow texture when full", check = function() return prefs.autoGrow ~= false end,
         action = function() prefs.autoGrow = (prefs.autoGrow == false) end },
@@ -1932,6 +2600,9 @@ local function menuItems(name)
       { text = "Import OBJ...", action = function() Panel.importOBJ() end },
       { text = "Export OBJ...", action = exportOBJ },
       { text = "Snapshot View to New Sprite", action = snapshot },
+      { text = "Render Turntable...", action = X.renderTurntable },
+      "-",
+      { text = "Scene (background, light)...", action = X.sceneDialog },
       "-",
       { text = "Split with texture", check = function() return (prefs.split or 0) > 0 end, action = toggleSplit },
       { text = "Panel Position...", action = positionDialog },
@@ -1992,7 +2663,10 @@ local function button(gc, x, y, w, h, o)
   local col = (o.active and style == "btn") and T.btnSelText or T.btnText
   -- pushed buttons draw their content one pixel lower, like Aseprite's
   local dy = (o.active and (style == "tool" or style == "set")) and 1 or 0
-  if o.icon then
+  local ti = o.icon and THEME_ICONS[o.icon]
+  if ti and themeImage(gc, ti[1], x + (w - ti[2]) // 2, y + (h - ti[3]) // 2 + dy) then
+    -- drawn with Aseprite's own icon
+  elseif o.icon then
     local iw, ih = iconSize(o.icon)
     drawIcon(gc, o.icon, x + (w - iw) // 2, y + (h - ih) // 2 + dy, col)
   elseif o.label then
@@ -2036,7 +2710,8 @@ local function drawShelf(gc)
 end
 
 local function drawHeader(gc)
-  gc.color = T.workspace
+  -- looks like Aseprite's menu bar
+  gc.color = T.menuFace
   gc:fillRect(Rectangle(0, 0, S.cw, HEADER_H))
   local y, h = 2, BTN_H
   local x = 2
@@ -2063,9 +2738,17 @@ local function drawHeader(gc)
   else menus = { "View", "Brush" } end
   for _, name in ipairs(menus) do
     local mx = x
-    local w = textW(gc, name) + 12
-    x = button(gc, x, y, w, h, { label = name, style = "flat", active = S.menu and S.menu.name == name:lower(),
-      action = function() openMenu(name:lower(), mx, HEADER_H) end })
+    local w = textW(gc, name) + 10
+    local open = S.menu and S.menu.name == name:lower()
+    local hot = open or isHover(x, 0, w, HEADER_H)
+    if hot then
+      gc.color = open and T.menuHlFace or T.menuHotFace
+      gc:fillRect(Rectangle(x, 1, w, HEADER_H - 2))
+    end
+    gc.color = open and T.menuHlText or (hot and T.menuHotText or T.menuText)
+    gc:fillText(name, x + 5, (HEADER_H - textH(gc)) // 2)
+    hit(x, 0, w, HEADER_H, function() openMenu(name:lower(), mx, HEADER_H) end, { tip = TIPS.menus })
+    x = x + w
   end
 
   -- right side, from the right edge leftwards
@@ -2214,43 +2897,42 @@ local function outlinerRect()
   local rows = S.mesh and #S.mesh.objects or 0
   local maxRows = max(1, floor((vy + vh - y - 24) / ROW_H))
   local shown = S.outlinerOpen and min(rows, maxRows) or 0
-  return x, y, OUT_W, 18 + shown * ROW_H, maxRows
+  return x, y, OUT_W, shown * ROW_H, maxRows
 end
 
+-- the object list looks like rows of Aseprite's timeline (each object is a layer)
 local function drawOutliner(gc)
-  if not S.mesh then return end
+  if not S.mesh or not S.outlinerOpen or #S.mesh.objects == 0 then return end
   local x, y, w, h, maxRows = outlinerRect()
   local objs = S.mesh.objects
-  part(gc, "sunken_normal", x, y, w, h, T.listFace)
-  -- header row
-  local title = "Objects (" .. #objs .. ")"
-  gc.color = T.listText
-  drawIcon(gc, "down", x + 6, y + 7, T.listText)
-  gc:fillText(title, x + 16, y + (18 - textH(gc)) // 2)
-  hit(x, y, w, 18, function() S.outlinerOpen = not S.outlinerOpen end, { tip = TIPS.outliner })
-  if not S.outlinerOpen then return end
+  local hid = hiddenSet()
   S.outScroll = max(0, min(S.outScroll or 0, #objs - maxRows))
   local first = S.outScroll + 1
-  local ry = y + 18
+  gc.color = T.border
+  gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
+  local ry = y
   for oi = first, min(#objs, first + maxRows - 1) do
     local o = objs[oi]
-    local selected = S.objSel[oi]
     local active = oi == S.active
-    if selected or active then
-      gc.color = active and T.listSelFace or Color { r = T.listSelFace.red, g = T.listSelFace.green, b = T.listSelFace.blue, a = 110 }
-      gc:fillRect(Rectangle(x + 3, ry, w - 6, ROW_H))
-    elseif isHover(x + 3, ry, w - 6, ROW_H) then
-      gc.color = T.menuHotFace
-      gc:fillRect(Rectangle(x + 3, ry, w - 6, ROW_H))
+    local selected = S.objSel[oi] or active
+    local hov = isHover(x, ry, w, ROW_H)
+    local pid = selected and "timeline_active" or (hov and "timeline_hover" or "timeline_normal")
+    part(gc, pid, x, ry, w, ROW_H, selected and T.tlActive or (hov and T.tlHover or T.tlFace))
+    local col = selected and T.tlActiveText or (hid[oi] and T.disabled or T.tlText)
+    -- eye cell, like the timeline
+    local eid = hid[oi] and "timeline_closed_eye_normal" or "timeline_open_eye_normal"
+    if not themeImage(gc, eid, x + 2, ry + (ROW_H - 12) // 2) then
+      drawIcon(gc, hid[oi] and "eyeoff" or "eye", x + 3, ry + 5, col)
     end
-    local col = active and T.listSelText or (o.hidden and T.disabled or T.listText)
+    local oiC = oi
+    hit(x, ry, 16, ROW_H, function() toggleHidden(oiC) end,
+      { tip = { hid[oi] and "Show" or "Hide", "H", "Same as the eye in Aseprite's timeline: the object's layer is shown or hidden." } })
     gc.color = col
     local name = o.name
-    while #name > 3 and textW(gc, name) > w - 34 do name = name:sub(1, -2) end
+    while #name > 3 and textW(gc, name) > w - 24 do name = name:sub(1, -2) end
     if name ~= o.name then name = name .. ".." end
-    gc:fillText(name, x + 8, ry + (ROW_H - textH(gc)) // 2)
-    local oiC = oi
-    hit(x + 3, ry, w - 24, ROW_H, function()
+    gc:fillText(name, x + 18, ry + (ROW_H - textH(gc)) // 2)
+    hit(x + 16, ry, w - 16, ROW_H, function()
       if S.mode ~= "object" then setMode("object") end
       local shift = S.lastShift
       if not shift then S.objSel = {} end
@@ -2258,11 +2940,6 @@ local function drawOutliner(gc)
       else S.objSel[oiC] = true; S.active = oiC end
       sceneChanged()
     end, { tip = TIPS.outliner, dbl = function() opRename(oiC) end })
-    -- eye
-    local ex = x + w - 20
-    drawIcon(gc, o.hidden and "eyeoff" or "eye", ex + 2, ry + 5, col)
-    hit(ex, ry, 18, ROW_H, function() toggleHidden(oiC) end,
-      { tip = { o.hidden and "Show" or "Hide", "H", "Hides the object in the 3D view (it stays in the model)." } })
     ry = ry + ROW_H
   end
 end
@@ -2466,6 +3143,7 @@ local function drawGrip(gc)
 end
 
 local function onPaint(ev)
+  pcall(X.pushActiveLayer)
   local gc = ev.context
   gc.antialias = false
   S.cw, S.ch = gc.width, gc.height
@@ -2610,6 +3288,7 @@ local function onMouseDown(ev)
   if ev.button ~= MouseButton.LEFT then return end
 
   local lx, ly = S.mouse.lx, S.mouse.ly
+  if S.loopCut then X.doLoopCut(lx, ly); requestPaint(); return end
   if S.mode == "paint" then
     local hitp = pickAt(lx, ly)
     if ev.altKey or S.paintTool == "pick" then
@@ -2791,7 +3470,8 @@ local function onKeyDown(ev)
   hideTip()
 
   if k == "escape" then
-    if S.menu then S.menu = nil elseif S.modal then cancelModal() end
+    if S.menu then S.menu = nil elseif S.modal then cancelModal()
+    elseif S.loopCut then S.loopCut = nil; say("Cancelled") end
   elseif S.menu then
     handled = false
   elseif S.modal then
@@ -2822,6 +3502,7 @@ local function onKeyDown(ev)
   else
     -- object and edit mode share most keys
     if k == "g" then startModal("grab", { label = "Move" })
+    elseif k == "r" and ctrl and S.mode == "edit" then X.armLoopCut()
     elseif k == "r" then startModal("rotate", { label = "Rotate" })
     elseif k == "s" then startModal("scale", { label = "Scale" })
     elseif k == "w" then setTool("select")
@@ -2847,6 +3528,7 @@ local function onKeyDown(ev)
       elseif k == "f" then opMakeFace()
       elseif k == "p" then opSeparate()
       elseif k == "u" then opUnwrap("smart")
+      elseif k == "r" and ctrl then X.armLoopCut()
       else handled = false end
     end
   end
@@ -2864,6 +3546,7 @@ local function cleanup(st)
   pcall(function() if st.sprite and st.spriteListener then st.sprite.events:off(st.spriteListener) end end)
   pcall(function() if st.timer then st.timer:stop() end end)
   pcall(function() if st.tipTimer then st.tipTimer:stop() end end)
+  pcall(function() if st.layerTimer then st.layerTimer:stop() end end)
 end
 
 function Panel.isOpen() return S ~= nil end
@@ -2916,6 +3599,17 @@ function Panel.open()
       S.timer:stop()
       if S.lowres and not S.drag then S.lowres = false; sceneChanged() end
     end) }
+    -- notices layer show/hide/rename in the timeline
+    S.layerTimer = Timer { interval = 0.5, ontick = safe(function()
+      if not S then return end
+      if S.sprite and S.sprite == app.sprite then X.pullLayers() end
+      -- a newer build in the extension folder: reload while open
+      S.updTick = (S.updTick or 0) + 1
+      if S.updTick % 4 == 0 and Panel._host and Panel._host.checkUpdate and not S.modal and not S.stroke and not S.drag then
+        Panel._host.checkUpdate()
+      end
+    end) }
+    S.layerTimer:start()
     -- shows the tooltip after the mouse rests on a button
     S.tipTimer = Timer { interval = 0.45, ontick = safe(function()
       if not S then return end
@@ -2929,10 +3623,11 @@ function Panel.open()
   attachSprite(app.sprite, true)
 end
 
-function Panel.init(meshLib, renderLib, plugin)
+function Panel.init(meshLib, renderLib, plugin, host)
   M, R = meshLib, renderLib
   V3 = M.vec
   if plugin then prefs = plugin.preferences end
+  Panel._host = host
 end
 
 -- for tests
@@ -2941,6 +3636,9 @@ Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onM
   key = onKeyDown, wheel = onWheel, dbl = onDblClick, extrude = opExtrude, unwrap = opUnwrap, setMode = setMode,
   setSelMode = setSelMode, confirm = confirmModal, add = opAddPrimitive, snapshot = snapshot,
   buildModel = buildModel, attach = attachSprite, loop = loopSelect, separate = opSeparate,
-  join = opJoin, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu } end
+  join = opJoin, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
+  layerMap = X.layerMap, fillEmpty = X.opFillEmpty, armLoopCut = X.armLoopCut, doLoopCut = X.doLoopCut,
+  turntable = X.renderTurntable, scene = X.sceneDialog, separateLoose = opSeparateLoose,
+  pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge } end
 
 return Panel

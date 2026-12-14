@@ -40,7 +40,8 @@ function M.copy(mesh)
     end
     m.faces[i] = nf
   end
-  for i, o in ipairs(mesh.objects or {}) do m.objects[i] = { name = o.name, hidden = o.hidden } end
+  for i, o in ipairs(mesh.objects or {}) do m.objects[i] = { name = o.name, hidden = o.hidden, uid = o.uid } end
+  m.nextUid = mesh.nextUid
   return m
 end
 
@@ -410,6 +411,15 @@ function M.projectFace(mesh, f)
 end
 
 -- integer bounds of the UVs a face already has
+function M.isForeignUV(f)
+  for _, uv in ipairs(f.uv or {}) do
+    if math.abs(uv[1] - math.floor(uv[1] + 0.5)) > 1e-3 or math.abs(uv[2] - math.floor(uv[2] + 0.5)) > 1e-3 then
+      return true
+    end
+  end
+  return false
+end
+
 function M.uvRect(f)
   if not f.uv then return nil end
   local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
@@ -481,9 +491,11 @@ function M.unwrap(mesh, texW, texH, gap, mode)
         end
       end
     end
-    local keep = mode == "smart" and r and (foreign or (r.w == w and r.h == h))
-      and r.x >= 0 and r.y >= 0 and r.x + r.w <= texW and r.y + r.h <= texH
-      and #f.uv == #f.v
+    -- "new" only places faces that have no UVs yet; "smart" also re-places
+    -- faces whose size changed; "all" re-places everything
+    local inside = r and #f.uv == #f.v and r.x >= 0 and r.y >= 0 and r.x + r.w <= texW and r.y + r.h <= texH
+    local keep = (mode == "smart" and inside and (foreign or (r.w == w and r.h == h)))
+      or (mode == "new" and inside)
     if keep then
       gridMark(grid, r.x, r.y, r.w, r.h, gap)
     else
@@ -491,29 +503,60 @@ function M.unwrap(mesh, texW, texH, gap, mode)
     end
   end
 
-  -- big islands first packs tighter
-  table.sort(todo, function(a, b)
-    if a.h ~= b.h then return a.h > b.h end
-    if a.w ~= b.w then return a.w > b.w end
-    return a.fi < b.fi
-  end)
-
-  local failed = 0
+  -- Faces are packed per object as one block: a new cube's six faces end up
+  -- next to each other on the texture instead of scattered into old gaps.
+  local groups, order = {}, {}
   for _, t in ipairs(todo) do
-    local x, y = gridFind(grid, t.w, t.h)
-    if not x then
-      failed = failed + 1
+    local o = mesh.faces[t.fi].o or 1
+    if not groups[o] then groups[o] = {}; order[#order+1] = o end
+    table.insert(groups[o], t)
+  end
+  table.sort(order)
+
+  local failed, placedFaces = 0, {}
+  for _, o in ipairs(order) do
+    local items = groups[o]
+    -- big islands first packs tighter
+    table.sort(items, function(a, b)
+      if a.h ~= b.h then return a.h > b.h end
+      if a.w ~= b.w then return a.w > b.w end
+      return a.fi < b.fi
+    end)
+    -- shelf-pack the group into a roughly square block
+    local area, widest = 0, 0
+    for _, t in ipairs(items) do
+      area = area + (t.w + gap) * (t.h + gap)
+      widest = math.max(widest, t.w)
+    end
+    local rowW = math.min(texW, math.max(widest, math.ceil(math.sqrt(area) * 1.25)))
+    local x, y, rowH, bw = 0, 0, 0, 0
+    for _, t in ipairs(items) do
+      if x > 0 and x + t.w > rowW then x = 0; y = y + rowH + gap; rowH = 0 end
+      t.lx, t.ly = x, y
+      x = x + t.w + gap
+      rowH = math.max(rowH, t.h)
+      bw = math.max(bw, t.lx + t.w)
+    end
+    local bh = y + rowH
+    local bx, by = gridFind(grid, bw, bh)
+    if not bx then
+      failed = failed + #items
     else
-      gridMark(grid, x, y, t.w, t.h, gap)
-      local f = mesh.faces[t.fi]
-      f.uv = {}
-      for k, p in ipairs(t.pts) do f.uv[k] = { p[1] + x, p[2] + y } end
-      if t.old and t.old.w == t.w and t.old.h == t.h then
-        moves[#moves+1] = { from = t.old, to = { x = x, y = y, w = t.w, h = t.h } }
+      for _, t in ipairs(items) do
+        local px, py = bx + t.lx, by + t.ly
+        gridMark(grid, px, py, t.w, t.h, gap)
+        local f = mesh.faces[t.fi]
+        f.uv = {}
+        for k, p in ipairs(t.pts) do f.uv[k] = { p[1] + px, p[2] + py } end
+        if t.old and t.old.w == t.w and t.old.h == t.h then
+          moves[#moves+1] = { from = t.old, to = { x = px, y = py, w = t.w, h = t.h } }
+        else
+          placedFaces[#placedFaces+1] = t.fi   -- needs fresh pixels
+        end
       end
     end
   end
-  return failed == 0, { moves = moves, placed = #todo - failed, failed = failed }
+  return failed == 0, { moves = moves, placed = #todo - failed, failed = failed, placedFaces = placedFaces }
 end
 
 -------------------------------------------------------------------------------
@@ -532,7 +575,10 @@ function M.uniqueName(mesh, base)
 end
 
 function M.addObject(mesh, name)
-  mesh.objects[#mesh.objects+1] = { name = M.uniqueName(mesh, name or "Object"), hidden = false }
+  local uid = mesh.nextUid or 1
+  for _, o in ipairs(mesh.objects) do if (o.uid or 0) >= uid then uid = o.uid + 1 end end
+  mesh.nextUid = uid + 1
+  mesh.objects[#mesh.objects+1] = { name = M.uniqueName(mesh, name or "Object"), hidden = false, uid = uid }
   return #mesh.objects
 end
 
@@ -547,6 +593,16 @@ function M.normalize(mesh)
   for _, f in ipairs(mesh.faces) do
     if type(f.o) ~= "number" or not mesh.objects[f.o] then f.o = 1 end
   end
+  -- every object gets a stable id (it links the object to its Aseprite layer)
+  local maxUid, seen = 0, {}
+  for _, o in ipairs(mesh.objects) do
+    if type(o.uid) == "number" and not seen[o.uid] then seen[o.uid] = true; maxUid = math.max(maxUid, o.uid)
+    else o.uid = nil end
+  end
+  for _, o in ipairs(mesh.objects) do
+    if not o.uid then maxUid = maxUid + 1; o.uid = maxUid end
+  end
+  mesh.nextUid = math.max(mesh.nextUid or 1, maxUid + 1)
 end
 
 function M.objectVerts(mesh, objs)
@@ -597,10 +653,11 @@ function M.duplicateObjects(mesh, objs)
   local ids = {}
   for oi in pairs(objs) do if mesh.objects[oi] then ids[#ids+1] = oi end end
   table.sort(ids)
-  local newIds = {}
+  local newIds, faceMap, srcOf = {}, {}, {}
   for _, oi in ipairs(ids) do
     local no = M.addObject(mesh, mesh.objects[oi].name)
     newIds[#newIds+1] = no
+    srcOf[no] = oi
     local dup = {}
     local nf = #mesh.faces
     for fi = 1, nf do
@@ -615,15 +672,18 @@ function M.duplicateObjects(mesh, objs)
           end
           g.v[k] = dup[vi]
         end
-        if f.uv then
+        -- pixel-aligned UVs get a fresh spot (the pixels are copied over by
+        -- the panel); imported free-form UVs keep pointing at the same image
+        if f.uv and M.isForeignUV(f) then
           g.uv = {}
           for k, uv in ipairs(f.uv) do g.uv[k] = { uv[1], uv[2] } end
         end
         mesh.faces[#mesh.faces+1] = g
+        faceMap[#mesh.faces] = fi
       end
     end
   end
-  return newIds
+  return newIds, faceMap, srcOf
 end
 
 function M.deleteObjects(mesh, objs)
@@ -849,6 +909,75 @@ function M.extrudeEdges(mesh, keys, defaultObj)
   return nedges, nverts
 end
 
+-- Loop cut: split the ring of quads that crosses edge `start` in the middle.
+-- UVs are split too, so painted pixels stay exactly where they were.
+-- Returns the new loop's edge keys (or nil).
+function M.loopCut(mesh, start, faceFilter)
+  local ringEdges, ringFaces = M.edgeRing(mesh, start, faceFilter)
+  if not next(ringFaces) then return nil end
+  local mid = {}
+  local function midpoint(key)
+    if not mid[key] then
+      local a, b = M.edgeVerts(key)
+      local p, q = mesh.verts[a], mesh.verts[b]
+      mesh.verts[#mesh.verts+1] = { (p[1]+q[1])/2, (p[2]+q[2])/2, (p[3]+q[3])/2 }
+      mid[key] = #mesh.verts
+    end
+    return mid[key]
+  end
+  local function avg(u, v) return { (u[1]+v[1])/2, (u[2]+v[2])/2 } end
+  local newEdges = {}
+  local nf = #mesh.faces
+  for fi = 1, nf do
+    local f = mesh.faces[fi]
+    local n = #f.v
+    if ringFaces[fi] and n == 4 then
+      -- rotate so the ring edges are (1,2) and (3,4)
+      local k0
+      for k = 1, 4 do
+        if ringEdges[M.ekey(f.v[k], f.v[k % 4 + 1])] and ringEdges[M.ekey(f.v[(k + 1) % 4 + 1], f.v[(k + 2) % 4 + 1])] then k0 = k break end
+      end
+      if k0 then
+        local v, uv = {}, f.uv and {} or nil
+        for i = 0, 3 do
+          v[i + 1] = f.v[(k0 - 1 + i) % 4 + 1]
+          if uv then uv[i + 1] = f.uv[(k0 - 1 + i) % 4 + 1] end
+        end
+        local m12, m34 = midpoint(M.ekey(v[1], v[2])), midpoint(M.ekey(v[3], v[4]))
+        f.v = { v[1], m12, m34, v[4] }
+        local g = { v = { m12, v[2], v[3], m34 }, o = f.o }
+        if uv then
+          local u12, u34 = avg(uv[1], uv[2]), avg(uv[3], uv[4])
+          f.uv = { uv[1], u12, u34, uv[4] }
+          g.uv = { { u12[1], u12[2] }, uv[2], uv[3], { u34[1], u34[2] } }
+        end
+        mesh.faces[#mesh.faces+1] = g
+        newEdges[M.ekey(m12, m34)] = true
+      end
+    end
+  end
+  -- faces that touch a cut edge without being split get the new vertex too
+  for fi = 1, nf do
+    local f = mesh.faces[fi]
+    if not ringFaces[fi] then
+      local nv, nuv = {}, f.uv and {} or nil
+      local n = #f.v
+      for k = 1, n do
+        local a, b = f.v[k], f.v[k % n + 1]
+        nv[#nv+1] = a
+        if nuv then nuv[#nuv+1] = f.uv[k] end
+        local key = M.ekey(a, b)
+        if mid[key] then
+          nv[#nv+1] = mid[key]
+          if nuv then nuv[#nuv+1] = avg(f.uv[k], f.uv[k % n + 1]) end
+        end
+      end
+      f.v, f.uv = nv, nuv
+    end
+  end
+  return newEdges
+end
+
 -------------------------------------------------------------------------------
 -- serialization into sprite properties (plain nested number arrays: no
 -- 64K string limit, survives save/load, and is undoable by Aseprite)
@@ -868,9 +997,10 @@ function M.serialize(mesh)
     a[#a+1] = f.o or 1
     faces[#faces+1] = a
   end
-  local names, hidden = {}, {}
-  for i, o in ipairs(mesh.objects or {}) do names[i] = o.name; hidden[i] = o.hidden and 1 or 0 end
-  return { version = 2, verts = verts, faces = faces, objects = names, hidden = hidden }
+  local names, hidden, uids = {}, {}, {}
+  for i, o in ipairs(mesh.objects or {}) do names[i] = o.name; hidden[i] = o.hidden and 1 or 0; uids[i] = o.uid or 0 end
+  return { version = 3, verts = verts, faces = faces, objects = names, hidden = hidden, uids = uids,
+           nextUid = mesh.nextUid or 1 }
 end
 
 function M.deserialize(t)
@@ -883,9 +1013,11 @@ function M.deserialize(t)
   end
   if type(t.objects) == "table" then
     for i, name in ipairs(t.objects) do
-      mesh.objects[i] = { name = tostring(name), hidden = type(t.hidden) == "table" and t.hidden[i] == 1 }
+      mesh.objects[i] = { name = tostring(name), hidden = type(t.hidden) == "table" and t.hidden[i] == 1,
+                          uid = type(t.uids) == "table" and tonumber(t.uids[i]) or nil }
     end
   end
+  mesh.nextUid = tonumber(t.nextUid) or 1
   local nv = #mesh.verts
   for _, a in ipairs(t.faces) do
     local n, hasUV = a[1], a[2] == 1

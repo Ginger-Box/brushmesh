@@ -307,10 +307,18 @@ function R.render(B, V, st)
   local mesh = st.mesh
   clear(B)
 
-  -- headlight from upper left, in view space
+  -- light: a headlight from the upper left (view space) by default, or a
+  -- fixed sun in world space (st.sun = direction towards the light)
   local L = { -0.45, 0.65, -0.6 }
+  if st.sun then
+    local d = st.sun
+    L = { -(d[1]*V.r[1] + d[2]*V.r[2] + d[3]*V.r[3]), -(d[1]*V.u[1] + d[2]*V.u[2] + d[3]*V.u[3]),
+          -(d[1]*V.f[1] + d[2]*V.f[2] + d[3]*V.f[3]) }
+  end
   local ll = sqrt(L[1]*L[1] + L[2]*L[2] + L[3]*L[3])
   L = { L[1]/ll, L[2]/ll, L[3]/ll }
+  local amb = st.ambient or 0.55
+  local bands = st.bands or 0
 
   local opts = { baseR = 170, baseG = 150, baseB = 160, checker = R.CHECKER }
   local verts = mesh.verts
@@ -334,7 +342,9 @@ function R.render(B, V, st)
     if st.shading then
       local d = -(nx*L[1] + ny*L[2] + nz*L[3])
       if backface then d = -d end
-      st._shade = 0.55 + 0.45 * max(0, d)
+      d = max(0, d)
+      if bands > 1 then d = floor(d * bands + 0.5) / bands end  -- flat pixel-art steps
+      st._shade = amb + (1 - amb) * d
       if backface then st._shade = st._shade * 0.6 end
     else
       st._shade = backface and 0.7 or 1
@@ -359,7 +369,7 @@ function R.render(B, V, st)
         B.fshade[fi] = st._shade
         B.fsel[fi] = opts.selected and true or false
         local hasUV = f.uv ~= nil
-        local tex = hasUV and st.tex or nil
+        local tex = hasUV and ((st.texByObj and st.texByObj[f.o]) or st.tex) or nil
         for k = 2, #sp - 1 do
           rasterTri(B, V, sp[1], sp[k], sp[k+1], fi, st._shade, tex, opts)
         end
