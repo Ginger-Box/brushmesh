@@ -2472,13 +2472,14 @@ function M.toOBJ(mesh, texW, texH, mtlName, unitScale)
 end
 
 -- faces as triangle fans, per object: { [oi] = { {p1,p2,p3, uv1,uv2,uv3, n} } }
-local function trianglesByObject(mesh, unitScale, texW, texH)
+local function trianglesByObject(mesh, unitScale, texW, texH, pivots)
   local out = {}
   for _, f in ipairs(mesh.faces) do
     local o = f.o or 1
     out[o] = out[o] or {}
     local n = M.faceNormal(mesh, f)
-    local function P(k) local v = mesh.verts[f.v[k]]; return { v[1]*unitScale, v[2]*unitScale, v[3]*unitScale } end
+    local c = pivots and pivots[o] or { 0, 0, 0 }
+    local function P(k) local v = mesh.verts[f.v[k]]; return { (v[1]-c[1])*unitScale, (v[2]-c[2])*unitScale, (v[3]-c[3])*unitScale } end
     local function U(k) local uv = f.uv and f.uv[k] or { 0, 0 }; return { uv[1] / texW, uv[2] / texH } end
     for k = 2, #f.v - 1 do
       table.insert(out[o], { P(1), P(k), P(k + 1), U(1), U(k), U(k + 1), n })
@@ -2537,14 +2538,27 @@ end
 
 -- glTF 2.0, one file: buffers and the texture (PNG bytes) embedded as data
 -- URIs; one node per object; nearest-neighbour sampling keeps pixels crisp
-function M.toGLTF(mesh, texW, texH, pngBytes, unitScale)
-  local tris = trianglesByObject(mesh, unitScale or 1/16, texW, texH)
+-- anim (optional) = { times = { seconds per frame start }, objs = { [oi] =
+--   { pivot = {x,y,z}, poses = { {t,q,s} per frame } } } }: animated objects
+-- become nodes placed at their pivot with a translation/rotation/scale track
+function M.toGLTF(mesh, texW, texH, pngBytes, unitScale, anim)
+  unitScale = unitScale or 1/16
+  local pivots
+  if anim then
+    pivots = {}
+    for oi, a in pairs(anim.objs) do pivots[oi] = a.pivot end
+  end
+  local tris = trianglesByObject(mesh, unitScale, texW, texH, pivots)
   local bin = {}
   local binLen = 0
   local bufferViews, accessors, meshes, nodes = {}, {}, {}, {}
   local function addView(bytes, target)
     bin[#bin+1] = bytes
-    bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":%d}', binLen, #bytes, target)
+    if target then
+      bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":%d}', binLen, #bytes, target)
+    else
+      bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d}', binLen, #bytes)
+    end
     binLen = binLen + #bytes
     return #bufferViews - 1
   end
@@ -2577,7 +2591,48 @@ function M.toGLTF(mesh, texW, texH, pngBytes, unitScale)
     local at = #accessors - 1
     meshes[#meshes+1] = string.format('{"name":"%s","primitives":[{"attributes":{"POSITION":%d,"NORMAL":%d,"TEXCOORD_0":%d},"material":0}]}',
       objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), ap, an, at)
-    nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d}', objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1)
+    local a = anim and anim.objs[oi]
+    if a then
+      local p0 = a.poses[1]
+      local c = a.pivot
+      nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d,"translation":[%.6f,%.6f,%.6f],"rotation":[%.6f,%.6f,%.6f,%.6f],"scale":[%.6f,%.6f,%.6f]}',
+        objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1,
+        (c[1] + p0.t[1]) * unitScale, (c[2] + p0.t[2]) * unitScale, (c[3] + p0.t[3]) * unitScale,
+        p0.q[2], p0.q[3], p0.q[4], p0.q[1], p0.s[1], p0.s[2], p0.s[3])
+      a.node = #nodes - 1
+    else
+      nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d}', objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1)
+    end
+  end
+  local animJson = ""
+  if anim and #anim.times > 1 then
+    local samplers, channels = {}, {}
+    local tb = {}
+    for _, t in ipairs(anim.times) do tb[#tb+1] = string.pack("<f", t) end
+    local vin = addView(table.concat(tb), nil)
+    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"SCALAR","min":[%.6f],"max":[%.6f]}',
+      vin, #anim.times, anim.times[1], anim.times[#anim.times])
+    local ain = #accessors - 1
+    for _, oi in ipairs(oids) do
+      local a = anim.objs[oi]
+      if a and a.node then
+        local tr, ro, sc = {}, {}, {}
+        for _, p in ipairs(a.poses) do
+          tr[#tr+1] = string.pack("<fff", (a.pivot[1] + p.t[1]) * unitScale, (a.pivot[2] + p.t[2]) * unitScale, (a.pivot[3] + p.t[3]) * unitScale)
+          ro[#ro+1] = string.pack("<ffff", p.q[2], p.q[3], p.q[4], p.q[1])
+          sc[#sc+1] = string.pack("<fff", p.s[1], p.s[2], p.s[3])
+        end
+        for _, ch in ipairs({ { "translation", tr, "VEC3" }, { "rotation", ro, "VEC4" }, { "scale", sc, "VEC3" } }) do
+          local v = addView(table.concat(ch[2]), nil)
+          accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"%s"}', v, #a.poses, ch[3])
+          samplers[#samplers+1] = string.format('{"input":%d,"output":%d,"interpolation":"LINEAR"}', ain, #accessors - 1)
+          channels[#channels+1] = string.format('{"sampler":%d,"target":{"node":%d,"path":"%s"}}', #samplers - 1, a.node, ch[1])
+        end
+      end
+    end
+    if #channels > 0 then
+      animJson = '"animations":[{"name":"Animation","samplers":[' .. table.concat(samplers, ",") .. '],"channels":[' .. table.concat(channels, ",") .. ']}],'
+    end
   end
   local nodeIdx = {}
   for i = 0, #nodes - 1 do nodeIdx[#nodeIdx+1] = tostring(i) end
@@ -2590,6 +2645,7 @@ function M.toGLTF(mesh, texW, texH, pngBytes, unitScale)
     .. '"textures":[{"sampler":0,"source":0}],'
     .. '"samplers":[{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}],'
     .. '"images":[{"uri":"data:image/png;base64,' .. M.base64(pngBytes or "") .. '"}],'
+    .. animJson
     .. '"accessors":[' .. table.concat(accessors, ",") .. '],'
     .. '"bufferViews":[' .. table.concat(bufferViews, ",") .. '],'
     .. '"buffers":[{"byteLength":' .. #data .. ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"}]}'

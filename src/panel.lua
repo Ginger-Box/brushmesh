@@ -776,6 +776,7 @@ local function detachSprite()
 end
 
 local function onSpriteChange()
+  if S then S.animCache = nil end
   if not S or S.busy or not S.sprite then return end
   local p = S.sprite.properties(KEY)
   if p.mesh == nil then
@@ -1054,7 +1055,32 @@ function X.curFrame()
   return 1
 end
 
-function X.animData()
+-- read once per change: callers get their own copy to edit
+local function copyAnim(a)
+  local out = { smooth = a.smooth, objs = {} }
+  for uid, keys in pairs(a.objs) do
+    local list = {}
+    for i, k in ipairs(keys) do
+      list[i] = { f = k.f, t = { k.t[1], k.t[2], k.t[3] }, q = { k.q[1], k.q[2], k.q[3], k.q[4] }, s = { k.s[1], k.s[2], k.s[3] } }
+    end
+    out.objs[uid] = list
+  end
+  return out
+end
+
+function X.animData(readOnly)
+  if S and S.animCache and S.animCache.sprite == S.sprite then
+    return readOnly and S.animCache.data or copyAnim(S.animCache.data)
+  end
+  local data = X.readAnim()
+  if S and S.sprite then
+    S.animToken = (S.animToken or 0) + 1
+    S.animCache = { sprite = S.sprite, data = data }
+  end
+  return readOnly and data or copyAnim(data)
+end
+
+function X.readAnim()
   local out = { smooth = false, objs = {} }
   if not (S and S.sprite) then return out end
   local t = S.sprite.properties(KEY).anim
@@ -1073,19 +1099,23 @@ function X.animData()
   return out
 end
 
-function X.animWrite(data, label)
+function X.animStore(data)
   local objs = {}
   for uid, keys in pairs(data.objs) do if #keys > 0 then objs[uid] = keys end end
+  S.sprite.properties(KEY).anim = { smooth = data.smooth == true, objs = objs }
+  S.animCache = nil
+end
+
+function X.animWrite(data, label)
   S.busy = true
-  pcall(app.transaction, label or "Animation", function()
-    S.sprite.properties(KEY).anim = { smooth = data.smooth == true, objs = objs }
-  end)
+  pcall(app.transaction, label or "Animation", function() X.animStore(data) end)
   S.busy = false
+  S.animCache = nil
   sceneChanged()
 end
 
 function X.hasAnim(data)
-  data = data or X.animData()
+  data = data or X.animData(true)
   return next(data.objs) ~= nil
 end
 
@@ -1094,10 +1124,23 @@ function X.objPivot(mesh, oi)
 end
 
 -- the model as it stands on a frame (the rest mesh when nothing is animated)
-function X.posedMesh(frame, data)
-  data = data or X.animData()
+function X.posedMesh(frame, data, extra)
+  local cached = not data and not extra
+  data = data or X.animData(true)
   local mesh = S.mesh
-  if not mesh or not next(data.objs) then return mesh end
+  if not mesh then return mesh end
+  if extra then
+    local merged = { smooth = data.smooth, objs = {} }
+    for k, v in pairs(data.objs) do merged.objs[k] = v end
+    for k, v in pairs(extra) do merged.objs[k] = v end
+    data = merged
+  end
+  if not next(data.objs) then return mesh end
+  local pc = S.poseCache
+  if cached and pc and pc.mesh == mesh and pc.rev == S.rev and pc.frame == frame and pc.token == S.animToken
+     and pc.nv == #mesh.verts then
+    return pc.posed
+  end
   local verts = {}
   for i, v in ipairs(mesh.verts) do verts[i] = v end
   for oi, o in ipairs(mesh.objects) do
@@ -1109,7 +1152,9 @@ function X.posedMesh(frame, data)
       for vi in pairs(set) do verts[vi] = M.posePoint(pose, c, mesh.verts[vi]) end
     end
   end
-  return { verts = verts, faces = mesh.faces, objects = mesh.objects }
+  local posed = { verts = verts, faces = mesh.faces, objects = mesh.objects }
+  if cached then S.poseCache = { mesh = mesh, rev = S.rev, frame = frame, token = S.animToken, nv = #mesh.verts, posed = posed } end
+  return posed
 end
 
 function X.displayMesh()
@@ -1182,29 +1227,42 @@ end
 function X.finishAnimModal(m)
   local posed = S.mesh
   S.mesh = m.anim.rest
-  if not m.op then return end
   local data = X.animData()
+  for uid, keys in pairs(m.anim.dupKeys or {}) do data.objs[uid] = keys end
+  if not m.op and not m.anim.commit then return end
   local fr = X.curFrame()
-  local keyed, restMoved = false, false
-  for _, oi in ipairs(X.selectedObjects()) do
-    local uid = tostring(S.mesh.objects[oi].uid)
-    local keys = data.objs[uid]
-    if (keys and #keys > 0) or S.autoKey then
-      keys = keys or {}
-      local pose = M.poseAt(keys, fr, data.smooth) or M.poseIdentity()
-      setKey(keys, fr, M.poseCompose(pose, X.objPivot(S.mesh, oi), m.op))
-      data.objs[uid] = keys
-      keyed = true
-    else
-      for vi in pairs(M.objectVerts(S.mesh, { [oi] = true })) do S.mesh.verts[vi] = posed.verts[vi] end
-      restMoved = true
+  local keyed, restMoved = m.anim.dupKeys ~= nil, m.anim.commit
+  if m.op then
+    for _, oi in ipairs(X.selectedObjects()) do
+      local uid = tostring(S.mesh.objects[oi].uid)
+      local keys = data.objs[uid]
+      if m.anim.dupKeys and m.anim.dupKeys[uid] and m.op.kind == "grab" then
+        -- a fresh copy: its whole animation moves along
+        for _, k in ipairs(keys) do k.t = V3.add(k.t, m.op.move) end
+      elseif (keys and #keys > 0) or S.autoKey then
+        keys = keys or {}
+        local pose = M.poseAt(keys, fr, data.smooth) or M.poseIdentity()
+        setKey(keys, fr, M.poseCompose(pose, X.objPivot(S.mesh, oi), m.op))
+        data.objs[uid] = keys
+        keyed = true
+      else
+        for vi in pairs(M.objectVerts(S.mesh, { [oi] = true })) do S.mesh.verts[vi] = posed.verts[vi] end
+        restMoved = true
+      end
     end
   end
-  if restMoved then commitMesh(m.label) end
-  if keyed then
+  if restMoved then
+    -- shape and keys in one undo step
+    if keyed then
+      local prev = S.afterCommit
+      S.afterCommit = function(...) if prev then prev(...) end; X.animStore(data) end
+    end
+    commitMesh(m.label)
+    S.animCache = nil
+  elseif keyed then
     X.animWrite(data, m.label .. " (keyframe)")
-    say("Keyframe on frame " .. fr)
   end
+  if keyed and m.op then say("Keyframe on frame " .. fr) end
 end
 
 function X.togglePlay()
@@ -1932,9 +1990,9 @@ local function startModal(kind, opts)
   if not S.mesh then return false end
   -- with animation, Object Mode moves the posed objects (keys follow)
   local anim
-  if S.mode == "object" and (S.autoKey or X.hasAnim()) then
-    anim = { rest = S.mesh }
-    local posed = X.posedMesh(X.curFrame())
+  if S.mode == "object" and (S.autoKey or X.hasAnim() or opts.dupKeys) then
+    anim = { rest = S.mesh, dupKeys = opts.dupKeys, commit = opts.backup ~= nil }
+    local posed = X.posedMesh(X.curFrame(), nil, opts.dupKeys)
     local verts = {}
     for i, v in ipairs(posed.verts) do verts[i] = v end
     S.mesh = { verts = verts, faces = anim.rest.faces, objects = anim.rest.objects }
@@ -2224,7 +2282,8 @@ function X.copyObjects()
   for _, oi in ipairs(order) do
     local layer = map[mesh.objects[oi].uid]
     clip.objects[#clip.objects+1] = { name = mesh.objects[oi].name,
-      img = layer and Image(X.celImage(layer, frame)) or nil }
+      img = layer and Image(X.celImage(layer, frame)) or nil,
+      keys = X.animData().objs[tostring(mesh.objects[oi].uid)] }
     objIdx[oi] = #clip.objects
   end
   for _, f in ipairs(mesh.faces) do
@@ -2271,6 +2330,11 @@ function X.pasteObjects()
   S.active = newObj[1]
   -- after the new faces got their spot on the texture: bring the pixels along
   S.afterCommit = function()
+    local adata, anyKeys = X.animData(), false
+    for i, o in ipairs(clip.objects) do
+      if o.keys then adata.objs[tostring(mesh.objects[newObj[i]].uid)] = o.keys; anyKeys = true end
+    end
+    if anyKeys then X.animStore(adata) end
     local map = X.layerMap()
     local byLayer, order = {}, {}
     for _, e in ipairs(pasted) do
@@ -2578,7 +2642,21 @@ local function opDuplicate()
     S.objSel = {}
     for _, oi in ipairs(ids) do S.objSel[oi] = true end
     S.active = ids[#ids]
-    startModal("grab", { backup = backup, label = "Duplicate" })
+    -- animated originals: the copies get the same keys
+    local data = X.animData(true)
+    local dupKeys
+    for no, src in pairs(srcOf) do
+      local keys = data.objs[tostring(S.mesh.objects[src].uid)]
+      if keys then
+        dupKeys = dupKeys or {}
+        local list = {}
+        for i, k in ipairs(keys) do
+          list[i] = { f = k.f, t = { k.t[1], k.t[2], k.t[3] }, q = { k.q[1], k.q[2], k.q[3], k.q[4] }, s = { k.s[1], k.s[2], k.s[3] } }
+        end
+        dupKeys[tostring(S.mesh.objects[no].uid)] = list
+      end
+    end
+    startModal("grab", { backup = backup, label = "Duplicate", dupKeys = dupKeys })
     return
   end
   if S.sel.mode ~= "face" then setSelMode("face") end
@@ -3067,19 +3145,12 @@ function X.bakeSprites(o)
       st.tex, st.texByObj = texCache[fr][1], texCache[fr][2]
       R.render(B, V, st)
       local img = Image(size, size, ColorMode.RGB)
-      R.bake(B, img, bakeOpts)
+      local x0, y0, x1, y1 = R.bake(B, img, bakeOpts)
       imgs[#imgs+1] = img
       durations[#imgs] = S.sprite.frames[fr].duration
       -- the part every frame uses (frames stay aligned when cropped)
-      for y = 0, size - 1 do
-        for x = 0, size - 1 do
-          if img:getPixel(x, y) >> 24 ~= 0 then
-            if x < bx0 then bx0 = x end
-            if x > bx1 then bx1 = x end
-            if y < by0 then by0 = y end
-            if y > by1 then by1 = y end
-          end
-        end
+      if x0 then
+        bx0, by0, bx1, by1 = min(bx0, x0), min(by0, y0), max(bx1, x1), max(by1, y1)
       end
     end
     if names[vi] then tags[#tags+1] = { name = names[vi], from = first, to = #imgs } end
@@ -3505,6 +3576,11 @@ local function exportOBJ()
   d:file { id = "path", label = "File", save = true, filetypes = { "obj", "gltf", "stl", "ply" }, filename = "model" }
   d:number { id = "unit", label = "Pixels per unit", text = "16", decimals = 0 }
   d:check { id = "hidden", label = "Hidden objects", text = "include", selected = false }
+  local animated = X.hasAnim() and #S.sprite.frames > 1
+  if animated then
+    d:check { id = "anim", label = "Animation", text = "glTF: include it (every frame)", selected = true }
+    d:check { id = "pose", label = "Pose", text = "OBJ / STL / PLY: as on the current frame", selected = true }
+  end
   d:button { id = "ok", text = "Export" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
@@ -3521,10 +3597,12 @@ local function exportOBJ()
   local unit = 1 / max(1, tonumber(data.unit) or 16)
   -- the exported mesh: visible objects only unless asked otherwise
   local mesh = S.mesh
+  local useAnim = animated and ext == "gltf" and data.anim
+  if animated and ext ~= "gltf" and data.pose then mesh = M.copy(X.posedMesh(X.curFrame())) end
   if not data.hidden then
     local hid = hiddenSet()
     if next(hid) then
-      mesh = M.copy(S.mesh)
+      mesh = M.copy(mesh)
       local keep = {}
       for _, f in ipairs(mesh.faces) do if not hid[f.o] then keep[#keep+1] = f end end
       mesh.faces = keep
@@ -3547,7 +3625,22 @@ local function exportOBJ()
     local f = io.open(pngPath, "rb")
     local png = f and f:read("a") or ""
     if f then f:close() end
-    write(path, M.toGLTF(mesh, W, H, png, unit))
+    local anim
+    if useAnim then
+      local adata = X.animData(true)
+      anim = { times = {}, objs = {} }
+      local t = 0
+      for i, fr in ipairs(S.sprite.frames) do anim.times[i] = t; t = t + fr.duration end
+      for oi, o in ipairs(S.mesh.objects) do
+        local keys = adata.objs[tostring(o.uid)]
+        if keys then
+          local poses = {}
+          for i = 1, #S.sprite.frames do poses[i] = M.poseAt(keys, i, adata.smooth) end
+          anim.objs[oi] = { pivot = X.objPivot(S.mesh, oi), poses = poses }
+        end
+      end
+    end
+    write(path, M.toGLTF(mesh, W, H, png, unit, anim))
     say("Exported " .. name .. ".gltf (texture inside, nearest filtering)")
   elseif ext == "stl" then
     write(path, M.toSTL(mesh, name, unit))
@@ -3763,6 +3856,7 @@ local HELP = {
   "Render    F12 or menu > Render Sprites: 4/8 directions as tagged frames, palette ramps, dithering, outline",
   "Animate   Object Mode: I keyframe, Alt+I delete, Alt+A play, arrows prev/next frame, Alt+N new frame",
   "          keys live on Aseprite's frames; moving an animated object on a frame keys it",
+  "          onion skin: red = frame before, green = after | Shift+D / Ctrl+V keep the animation",
   "Model     Ctrl+B bevel edges (width bottom left) | Add > Lathe: draw half an outline, it is spun",
   "          after Add: the box bottom left changes sides, rings, size (wheel over a number)",
   "EDIT      1 vertex | 2 edge | 3 face | click / drag select (Shift adds) | Alt+click loop",
@@ -3901,6 +3995,8 @@ local function menuItems(name)
       { text = "Auto Keying (moves always make keys)", check = function() return S.autoKey end,
         action = function() S.autoKey = not S.autoKey end },
       { text = "Smooth start / stop between keys", check = function() return data.smooth end, action = X.toggleSmooth },
+      { text = "Onion skin (frames before / after)", check = function() return S.onion ~= false end,
+        action = function() S.onion = S.onion == false; sceneChanged() end },
       "-",
       { text = "Play / Stop", key = "Alt+A", action = X.togglePlay },
       { text = "Previous Frame", key = "Left", action = function() X.stepFrame(-1) end },
@@ -4550,6 +4646,7 @@ local function drawOverlay(gc, vx, vy)
   strokeSegs(gc, O.grid, T.grid, 1, vx, vy)
   strokeSegs(gc, O.axisX, T.axisX, 1, vx, vy)
   strokeSegs(gc, O.axisZ, T.axisZ, 1, vx, vy)
+  X.drawOnion(gc, vx, vy)
   fillRects(gc, O.outline, T.outline, vx, vy)
   fillRects(gc, O.outlineActive, T.outlineActive, vx, vy)
   strokeSegs(gc, O.edges, T.wire, 1, vx, vy)
@@ -5050,11 +5147,83 @@ function X.uvKey(k, shift, ctrl)
 end
 
 local ADJ_ROW = 18
+-- onion skin: the animated objects on the frames before / after, as faint
+-- wireframes (red = before, green = after), Object Mode only
+function X.drawOnion(gc, vx, vy)
+  if S.onion == false or S.mode ~= "object" or not S.sprite or not S.V then return end
+  local n = #S.sprite.frames
+  if n < 2 then return end
+  local data = X.animData(true)
+  if not next(data.objs) then return end
+  local mesh = S.mesh
+  -- edges of animated objects (cached per model / animation version)
+  local oc = S.onionCache
+  if not (oc and oc.mesh == mesh and oc.rev == S.rev and oc.token == S.animToken) then
+    local anim = {}
+    for oi, o in ipairs(mesh.objects) do if data.objs[tostring(o.uid)] and not o.hidden then anim[oi] = true end end
+    local seen, edges = {}, {}
+    for _, f in ipairs(mesh.faces) do
+      if anim[f.o] then
+        local m = #f.v
+        for k = 1, m do
+          local a, b = f.v[k], f.v[k % m + 1]
+          local key = M.ekey(a, b)
+          if not seen[key] then seen[key] = true; edges[#edges+1] = a; edges[#edges+1] = b end
+        end
+      end
+    end
+    oc = { mesh = mesh, rev = S.rev, token = S.animToken, edges = edges }
+    S.onionCache = oc
+  end
+  if #oc.edges == 0 or #oc.edges > 6000 then return end
+  local cur = X.curFrame()
+  local ps = S.ps
+  for _, side in ipairs({ { cur - 1, Color { r = 255, g = 90, b = 90, a = 110 } }, { cur + 1, Color { r = 90, g = 230, b = 120, a = 110 } } }) do
+    local fr = side[1]
+    local lc = S.onionLines and S.onionLines[fr]
+    if fr >= 1 and fr <= n and lc and lc.V == S.V and lc.oc == oc and lc.vx == vx and lc.vy == vy then
+      gc.color = side[2]
+      gc.strokeWidth = 1
+      gc:beginPath()
+      local L = lc.lines
+      for k = 1, #L, 4 do gc:moveTo(L[k], L[k + 1]); gc:lineTo(L[k + 2], L[k + 3]) end
+      gc:stroke()
+    elseif fr >= 1 and fr <= n then
+      local lines = {}
+      local pm = X.posedMesh(fr, data)
+      local proj = {}
+      local function P(vi)
+        local p = proj[vi]
+        if p == nil then
+          local x, y = R.project(S.V, pm.verts[vi])
+          p = x and { vx + x * ps, vy + y * ps } or false
+          proj[vi] = p
+        end
+        return p
+      end
+      gc.color = side[2]
+      gc.strokeWidth = 1
+      gc:beginPath()
+      local e = oc.edges
+      for k = 1, #e, 2 do
+        local a, b = P(e[k]), P(e[k + 1])
+        if a and b then
+          gc:moveTo(a[1], a[2]); gc:lineTo(b[1], b[2])
+          lines[#lines+1] = a[1]; lines[#lines+1] = a[2]; lines[#lines+1] = b[1]; lines[#lines+1] = b[2]
+        end
+      end
+      gc:stroke()
+      if not S.onionLines or S.onionLines.V ~= S.V then S.onionLines = { V = S.V } end
+      S.onionLines[fr] = { V = S.V, oc = oc, vx = vx, vy = vy, lines = lines }
+    end
+  end
+end
+
 -- "Frame 3 / 8  key" in the top left of the 3D view (Object Mode)
 function X.drawFrameInfo(gc, vx, vy)
   if not S.sprite or S.mode == "uvedit" then return end
   local n = #S.sprite.frames
-  local data = X.animData()
+  local data = X.animData(true)
   local has = next(data.objs) ~= nil
   if n < 2 and not has then return end
   local fr = X.curFrame()
@@ -5707,7 +5876,7 @@ Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onM
   key = onKeyDown, wheel = onWheel, dbl = onDblClick, extrude = opExtrude, unwrap = opUnwrap, setMode = setMode,
   setSelMode = setSelMode, confirm = confirmModal, add = opAddPrimitive, snapshot = snapshot,
   buildModel = buildModel, attach = attachSprite, loop = loopSelect, separate = opSeparate,
-  join = opJoin, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
+  join = opJoin, export = exportOBJ, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
   layerMap = X.layerMap, fillEmpty = X.opFillEmpty, armLoopCut = X.armLoopCut, doLoopCut = X.doLoopCut,
   turntable = X.renderTurntable, X = X, renderSprites = X.renderSprites, bake = X.bakeSprites, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
   pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge } end

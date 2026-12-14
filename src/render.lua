@@ -833,58 +833,83 @@ function R.paletteMatcher(pal)
   end
 end
 
+local DIRS4 = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+local DIRS8 = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 } }
+
+-- returns the box of non-empty pixels (x0, y0, x1, y1) or nil
 function R.bake(B, img, opts)
   local W = B.w
-  local x0, y0 = opts.x0 or 0, opts.y0 or 0
-  local w, h = opts.w or img.width, opts.h or img.height
+  local w, h = img.width, img.height
   local face, color, depth = B.face, B.color, B.depth
-  local c = {}        -- baked colors, 0 = empty
-  local dz, sh, smooth = {}, {}, {}
-  local fshade = B.fshade or {}
+  local pshade, fshade = B.pshade or {}, B.fshade or {}
+  local HUGE = math.huge
+  -- only the part with something in it (plus room for the outline)
+  local ax0, ay0, ax1, ay1 = w, h, -1, -1
   for y = 0, h - 1 do
+    local row = y * W
     for x = 0, w - 1 do
-      local bi = (y + y0) * W + x + x0 + 1
+      if face[row + x + 1] ~= 0 then
+        if x < ax0 then ax0 = x end
+        if x > ax1 then ax1 = x end
+        if y < ay0 then ay0 = y end
+        ay1 = y
+      end
+    end
+  end
+  local bg = opts.bg
+  if ax1 < 0 then
+    if bg then img:clear(bg) end
+    return nil
+  end
+  ax0, ay0 = max(0, ax0 - 2), max(0, ay0 - 2)
+  ax1, ay1 = min(w - 1, ax1 + 2), min(h - 1, ay1 + 2)
+  local c, dz, sh, smooth = {}, {}, {}, {}
+  for y = ay0, ay1 do
+    for x = ax0, ax1 do
+      local bi = y * W + x + 1
       local i = y * w + x + 1
-      if face[bi] ~= 0 then
+      local fi = face[bi]
+      if fi ~= 0 then
         c[i] = color[bi]; dz[i] = depth[bi]
-        local ps = B.pshade and B.pshade[bi]
-        sh[i] = ps or fshade[face[bi]] or 1
+        local ps = pshade[bi]
+        sh[i] = ps or fshade[fi] or 1
         if ps then smooth[i] = true end
-      else c[i] = 0; dz[i] = math.huge end
+      else c[i] = 0; dz[i] = HUGE end
     end
   end
   local function filled(x, y)
-    return x >= 0 and y >= 0 and x < w and y < h and c[y * w + x + 1] ~= 0
+    return x >= ax0 and y >= ay0 and x <= ax1 and y <= ay1 and c[y * w + x + 1] ~= 0
   end
   if opts.clean then
     -- stray pixels: at most one filled neighbour (spikes and specks)
     local drop = {}
-    for y = 0, h - 1 do
-      for x = 0, w - 1 do
-        if filled(x, y) then
+    for y = ay0, ay1 do
+      for x = ax0, ax1 do
+        if c[y * w + x + 1] ~= 0 then
           local nb = (filled(x - 1, y) and 1 or 0) + (filled(x + 1, y) and 1 or 0)
                    + (filled(x, y - 1) and 1 or 0) + (filled(x, y + 1) and 1 or 0)
           if nb <= 1 then drop[#drop+1] = y * w + x + 1 end
         end
       end
     end
-    for _, i in ipairs(drop) do c[i] = 0; dz[i] = math.huge end
+    for _, i in ipairs(drop) do c[i] = 0; dz[i] = HUGE end
   end
   local function darker(p, k)
     local r, g, b = rgbOf(p)
     -- darker and a bit cooler, the usual pixel-art shadow shift
-    return pack(math.floor(r * k * 0.92), math.floor(g * k * 0.96), math.min(255, math.floor(b * k + 12)))
+    return pack(floor(r * k * 0.92), floor(g * k * 0.96), min(255, floor(b * k + 12)))
   end
   if opts.lines then
     -- the far side of a depth jump gets a darker pixel
     local thr = opts.lineDepth or 2.5
     local mark = {}
-    for y = 0, h - 1 do
-      for x = 0, w - 1 do
+    for y = ay0, ay1 do
+      for x = ax0, ax1 do
         local i = y * w + x + 1
         if c[i] ~= 0 then
           local z = dz[i]
-          for _, o in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+          for d = 1, 4 do
+            local o = DIRS4[d]
             local xx, yy = x + o[1], y + o[2]
             if filled(xx, yy) and z - dz[yy * w + xx + 1] > thr then mark[#mark+1] = i break end
           end
@@ -896,67 +921,81 @@ function R.bake(B, img, opts)
   local match = opts.pal and #opts.pal > 0 and R.paletteMatcher(opts.pal) or nil
   if match then
     local dither = opts.dither or 0
-    for y = 0, h - 1 do
-      for x = 0, w - 1 do
+    for y = ay0, ay1 do
+      for x = ax0, ax1 do
         local i = y * w + x + 1
-        if c[i] ~= 0 then
+        local p = c[i]
+        if p ~= 0 then
           -- back out the light: texel color + light factor
           local k = sh[i] or 1
-          local p = c[i]
           if k > 0.05 and k ~= 1 then
             local r, g, b = rgbOf(p)
-            p = pack(math.min(255, math.floor(r / k + 0.5)), math.min(255, math.floor(g / k + 0.5)), math.min(255, math.floor(b / k + 0.5)))
+            p = pack(min(255, floor(r / k + 0.5)), min(255, floor(g / k + 0.5)), min(255, floor(b / k + 0.5)))
           end
           local m = match(p, k)
-          local th = 0
-          -- flat faces stay solid unless the light sits well between two steps
-          -- only where the light changes across the surface: flat faces stay solid
+          -- dithering only where the light changes across a surface
           local t = smooth[i] and m[3] or 0
+          local th = 1
           if dither == 4 then th = (BAYER4[(y % 4) * 4 + x % 4 + 1] + 0.5) / 16
           elseif dither == 2 then th = (BAYER2[(y % 2) * 2 + x % 2 + 1] + 0.5) / 4 end
-          c[i] = (dither > 0 and t > th) and m[2] or m[1]
+          c[i] = (t > th) and m[2] or m[1]
         end
       end
     end
   end
   local outline = opts.outline
   if outline then
-    local dirs = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
-    if opts.corners then
-      dirs[5] = { 1, 1 }; dirs[6] = { -1, 1 }; dirs[7] = { 1, -1 }; dirs[8] = { -1, -1 }
-    end
+    local dirs = opts.corners and DIRS8 or DIRS4
+    local nd = #dirs
+    local outside = outline == "outside"
     local put = {}
-    for y = 0, h - 1 do
-      for x = 0, w - 1 do
+    for y = ay0, ay1 do
+      for x = ax0, ax1 do
         local i = y * w + x + 1
         local here = c[i] ~= 0
-        if (outline == "outside") ~= here then
-          for _, o in ipairs(dirs) do
+        if outside ~= here then
+          for d = 1, nd do
+            local o = dirs[d]
             local xx, yy = x + o[1], y + o[2]
             local there = filled(xx, yy)
-            -- inside: the edge of the image counts as outside too
-            if outline == "inside" and not (xx >= 0 and yy >= 0 and xx < w and yy < h) then there = false end
             if there ~= here then
               local src = here and c[i] or c[yy * w + xx + 1]
-              local col = opts.outlineColor or darker(src, 0.4)
-              if match and not opts.outlineColor then col = match(src, 0.3)[1] end
-              put[#put+1] = { i, col }
+              local col = opts.outlineColor
+              if not col then col = match and match(src, 0.3)[1] or darker(src, 0.4) end
+              put[#put+1] = i; put[#put+1] = col
               break
             end
           end
         end
       end
     end
-    for _, e in ipairs(put) do c[e[1]] = e[2] end
+    for k = 1, #put, 2 do c[put[k]] = put[k + 1] end
   end
-  local bg = opts.bg
-  for y = 0, h - 1 do
-    for x = 0, w - 1 do
-      local p = c[y * w + x + 1]
-      if p ~= 0 then img:drawPixel(x, y, p) elseif bg then img:drawPixel(x, y, bg) end
+  -- write the whole image in one go
+  local fill = bg or 0
+  local bx0, by0, bx1, by1 = w, h, -1, -1
+  local out = {}
+  local n = w * h
+  for i = 1, n do out[i] = fill end
+  for y = ay0, ay1 do
+    for x = ax0, ax1 do
+      local i = y * w + x + 1
+      local p = c[i]
+      if p ~= 0 then
+        out[i] = p
+        if x < bx0 then bx0 = x end
+        if x > bx1 then bx1 = x end
+        if y < by0 then by0 = y end
+        if y > by1 then by1 = y end
+      end
     end
   end
+  local parts = {}
+  local fmt = "<" .. string.rep("I4", w)
+  for y = 0, h - 1 do parts[#parts+1] = string.pack(fmt, table.unpack(out, y * w + 1, y * w + w)) end
+  img.bytes = table.concat(parts)
+  if bx1 < 0 then return nil end
+  return bx0, by0, bx1, by1
 end
-
 
 return R
