@@ -2819,120 +2819,154 @@ function M.base64(data)
   return table.concat(out)
 end
 
+local function jstr(s)
+  return '"' .. tostring(s):gsub('[%c"\\]', function(c) return string.format("\\u%04x", c:byte()) end) .. '"'
+end
+local function num(x)
+  if x ~= x or x == math.huge or x == -math.huge then x = 0 end
+  return (string.format("%.7g", x))
+end
+local function nums(t)
+  local o = {}
+  for i, x in ipairs(t) do o[i] = num(x) end
+  return "[" .. table.concat(o, ",") .. "]"
+end
+
 -- glTF 2.0, one file: buffers and the texture (PNG bytes) embedded as data
--- URIs; one node per object; nearest-neighbour sampling keeps pixels crisp
--- anim (optional) = { times = { seconds per frame start }, objs = { [oi] =
---   { pivot = {x,y,z}, poses = { {t,q,s} per frame } } } }: animated objects
--- become nodes placed at their pivot with a translation/rotation/scale track
+-- URIs; nearest-neighbour sampling keeps pixels crisp. One node per object,
+-- placed at its pivot and hung on its parent's node, so the parts can be
+-- posed further in the game engine.
+-- anim (optional) = { step = bool, clips = { { name, times = { seconds },
+--   poses = { { [oi] = pose }, ... one per time } } } }: one animation per clip
 function M.toGLTF(mesh, texW, texH, pngBytes, unitScale, anim)
   unitScale = unitScale or 1/16
-  local pivots
-  if anim then
-    pivots = {}
-    for oi, a in pairs(anim.objs) do pivots[oi] = a.pivot end
+  local pivots, parent, used = {}, {}, {}
+  for oi in ipairs(mesh.objects) do pivots[oi] = M.pivotOf(mesh, oi); parent[oi] = M.parentOf(mesh, oi) end
+  for _, f in ipairs(mesh.faces) do used[f.o or 1] = true end
+  -- a parent without visible faces still needs its node
+  for oi in ipairs(mesh.objects) do
+    if used[oi] then local p = parent[oi]; while p do used[p] = true; p = parent[p] end end
   end
   local tris = trianglesByObject(mesh, unitScale, texW, texH, pivots)
-  local bin = {}
-  local binLen = 0
+  local bin, binLen = {}, 0
   local bufferViews, accessors, meshes, nodes = {}, {}, {}, {}
-  local function addView(bytes, target)
+  -- one float array = one buffer view = one accessor; returns its index
+  local function addAccessor(list, size, kind, target, withRange)
+    local mn, mx, parts = {}, {}, {}
+    for k = 1, size do mn[k], mx[k] = math.huge, -math.huge end
+    for i, x in ipairs(list) do
+      parts[i] = string.pack("<f", x)
+      if withRange then
+        local v = string.unpack("<f", parts[i])   -- as stored: 32 bit
+        local k = (i - 1) % size + 1
+        if v < mn[k] then mn[k] = v end
+        if v > mx[k] then mx[k] = v end
+      end
+    end
+    local bytes = table.concat(parts)
     bin[#bin+1] = bytes
-    if target then
-      bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":%d}', binLen, #bytes, target)
-    else
-      bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d}', binLen, #bytes)
-    end
+    bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d%s}', binLen, #bytes,
+      target and (',"target":' .. target) or "")
     binLen = binLen + #bytes
-    return #bufferViews - 1
+    local range = ""
+    if withRange then
+      local a, b = {}, {}
+      for k = 1, size do a[k], b[k] = string.format("%.9g", mn[k]), string.format("%.9g", mx[k]) end
+      range = ',"min":[' .. table.concat(a, ",") .. '],"max":[' .. table.concat(b, ",") .. "]"
+    end
+    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"%s"%s}',
+      #bufferViews - 1, #list // size, kind, range)
+    return #accessors - 1
   end
-  local oids = {}
-  for oi in pairs(tris) do oids[#oids+1] = oi end
-  table.sort(oids)
+  local oids, nodeOf = {}, {}
+  for oi in ipairs(mesh.objects) do if used[oi] then nodeOf[oi] = #oids; oids[#oids+1] = oi end end
+  local function place(oi, pose)
+    local c, p = pivots[oi], parent[oi] and pivots[parent[oi]] or { 0, 0, 0 }
+    local t = pose and pose.t or { 0, 0, 0 }
+    return { (c[1] + t[1] - p[1]) * unitScale, (c[2] + t[2] - p[2]) * unitScale, (c[3] + t[3] - p[3]) * unitScale }
+  end
+  local first = anim and anim.clips[1] and anim.clips[1].poses[1] or {}
+  local roots = {}
   for _, oi in ipairs(oids) do
-    local pos, nrm, tex = {}, {}, {}
-    local mn, mx = { math.huge, math.huge, math.huge }, { -math.huge, -math.huge, -math.huge }
-    local count = 0
-    for _, t in ipairs(tris[oi]) do
-      for k = 1, 3 do
-        local p, u = t[k], t[k + 3]
-        pos[#pos+1] = string.pack("<fff", p[1], p[2], p[3])
-        nrm[#nrm+1] = string.pack("<fff", t[7][1], t[7][2], t[7][3])
-        tex[#tex+1] = string.pack("<ff", u[1], u[2])
-        for a = 1, 3 do mn[a] = math.min(mn[a], p[a]); mx[a] = math.max(mx[a], p[a]) end
-        count = count + 1
-      end
-    end
-    local vp = addView(table.concat(pos), 34962)
-    local vn = addView(table.concat(nrm), 34962)
-    local vt = addView(table.concat(tex), 34962)
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC3","min":[%.5f,%.5f,%.5f],"max":[%.5f,%.5f,%.5f]}',
-      vp, count, mn[1], mn[2], mn[3], mx[1], mx[2], mx[3])
-    local ap = #accessors - 1
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC3"}', vn, count)
-    local an = #accessors - 1
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC2"}', vt, count)
-    local at = #accessors - 1
-    meshes[#meshes+1] = string.format('{"name":"%s","primitives":[{"attributes":{"POSITION":%d,"NORMAL":%d,"TEXCOORD_0":%d},"material":0}]}',
-      objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), ap, an, at)
-    local a = anim and anim.objs[oi]
-    if a then
-      local p0 = a.poses[1]
-      local c = a.pivot
-      nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d,"translation":[%.6f,%.6f,%.6f],"rotation":[%.6f,%.6f,%.6f,%.6f],"scale":[%.6f,%.6f,%.6f]}',
-        objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1,
-        (c[1] + p0.t[1]) * unitScale, (c[2] + p0.t[2]) * unitScale, (c[3] + p0.t[3]) * unitScale,
-        p0.q[2], p0.q[3], p0.q[4], p0.q[1], p0.s[1], p0.s[2], p0.s[3])
-      a.node = #nodes - 1
-    else
-      nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d}', objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1)
-    end
-  end
-  local animJson = ""
-  if anim and #anim.times > 1 then
-    local samplers, channels = {}, {}
-    local tb = {}
-    for _, t in ipairs(anim.times) do tb[#tb+1] = string.pack("<f", t) end
-    local vin = addView(table.concat(tb), nil)
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"SCALAR","min":[%.6f],"max":[%.6f]}',
-      vin, #anim.times, anim.times[1], anim.times[#anim.times])
-    local ain = #accessors - 1
-    for _, oi in ipairs(oids) do
-      local a = anim.objs[oi]
-      if a and a.node then
-        local tr, ro, sc = {}, {}, {}
-        for _, p in ipairs(a.poses) do
-          tr[#tr+1] = string.pack("<fff", (a.pivot[1] + p.t[1]) * unitScale, (a.pivot[2] + p.t[2]) * unitScale, (a.pivot[3] + p.t[3]) * unitScale)
-          ro[#ro+1] = string.pack("<ffff", p.q[2], p.q[3], p.q[4], p.q[1])
-          sc[#sc+1] = string.pack("<fff", p.s[1], p.s[2], p.s[3])
-        end
-        for _, ch in ipairs({ { "translation", tr, "VEC3" }, { "rotation", ro, "VEC4" }, { "scale", sc, "VEC3" } }) do
-          local v = addView(table.concat(ch[2]), nil)
-          accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"%s"}', v, #a.poses, ch[3])
-          samplers[#samplers+1] = string.format('{"input":%d,"output":%d,"interpolation":"LINEAR"}', ain, #accessors - 1)
-          channels[#channels+1] = string.format('{"sampler":%d,"target":{"node":%d,"path":"%s"}}', #samplers - 1, a.node, ch[1])
+    local name = jstr(objName(mesh.objects[oi].name or "Object"))
+    local meshRef = ""
+    if tris[oi] then
+      local pos, nrm, tex = {}, {}, {}
+      for _, t in ipairs(tris[oi]) do
+        local n = t[7]
+        if n[1]^2 + n[2]^2 + n[3]^2 < 0.5 then n = { 0, 1, 0 } end
+        for k = 1, 3 do
+          for a = 1, 3 do pos[#pos+1] = t[k][a]; nrm[#nrm+1] = n[a] end
+          tex[#tex+1] = t[k + 3][1]; tex[#tex+1] = t[k + 3][2]
         end
       end
+      local ap = addAccessor(pos, 3, "VEC3", 34962, true)
+      local an = addAccessor(nrm, 3, "VEC3", 34962)
+      local at = addAccessor(tex, 2, "VEC2", 34962)
+      meshes[#meshes+1] = string.format('{"name":%s,"primitives":[{"attributes":{"POSITION":%d,"NORMAL":%d,"TEXCOORD_0":%d},"material":0}]}',
+        name, ap, an, at)
+      meshRef = ',"mesh":' .. (#meshes - 1)
     end
-    if #channels > 0 then
-      animJson = '"animations":[{"name":"Animation","samplers":[' .. table.concat(samplers, ",") .. '],"channels":[' .. table.concat(channels, ",") .. ']}],'
+    local kids = {}
+    for _, k in ipairs(oids) do if parent[k] == oi then kids[#kids+1] = nodeOf[k] end end
+    if not parent[oi] then roots[#roots+1] = nodeOf[oi] end
+    local pose = first[oi]
+    local s = '{"name":' .. name .. meshRef .. ',"translation":' .. nums(place(oi, pose))
+    if pose then s = s .. ',"rotation":' .. nums({ pose.q[2], pose.q[3], pose.q[4], pose.q[1] }) .. ',"scale":' .. nums(pose.s) end
+    if #kids > 0 then s = s .. ',"children":[' .. table.concat(kids, ",") .. "]" end
+    nodes[#nodes+1] = s .. "}"
+  end
+  local animations = {}
+  for _, clip in ipairs(anim and anim.clips or {}) do
+    if #clip.times > 1 then
+      local samplers, channels = {}, {}
+      local ain = addAccessor(clip.times, 1, "SCALAR", nil, true)
+      for _, oi in ipairs(oids) do
+        local moves, scaled = false, false
+        for _, ps in ipairs(clip.poses) do
+          if ps[oi] then
+            moves = true
+            for k = 1, 3 do if math.abs(ps[oi].s[k] - 1) > 1e-6 then scaled = true end end
+          end
+        end
+        if moves then
+          local tr, ro, sc, last = {}, {}, {}, nil
+          for _, ps in ipairs(clip.poses) do
+            local p = ps[oi] or M.poseIdentity()
+            local at, q = place(oi, p), p.q
+            -- neighbouring rotations on the same side, so nothing spins the long way
+            if last and q[1]*last[1] + q[2]*last[2] + q[3]*last[3] + q[4]*last[4] < 0 then q = { -q[1], -q[2], -q[3], -q[4] } end
+            last = q
+            for k = 1, 3 do tr[#tr+1] = at[k]; sc[#sc+1] = p.s[k] end
+            ro[#ro+1] = q[2]; ro[#ro+1] = q[3]; ro[#ro+1] = q[4]; ro[#ro+1] = q[1]
+          end
+          for _, ch in ipairs({ { "translation", tr, 3, "VEC3" }, { "rotation", ro, 4, "VEC4" }, { "scale", sc, 3, "VEC3" } }) do
+            if ch[1] ~= "scale" or scaled then
+              samplers[#samplers+1] = string.format('{"input":%d,"output":%d,"interpolation":"%s"}', ain,
+                addAccessor(ch[2], ch[3], ch[4]), anim.step and "STEP" or "LINEAR")
+              channels[#channels+1] = string.format('{"sampler":%d,"target":{"node":%d,"path":"%s"}}', #samplers - 1, nodeOf[oi], ch[1])
+            end
+          end
+        end
+      end
+      if #channels > 0 then
+        animations[#animations+1] = '{"name":' .. jstr(clip.name) .. ',"samplers":[' .. table.concat(samplers, ",")
+          .. '],"channels":[' .. table.concat(channels, ",") .. "]}"
+      end
     end
   end
-  local nodeIdx = {}
-  for i = 0, #nodes - 1 do nodeIdx[#nodeIdx+1] = tostring(i) end
   local data = table.concat(bin)
-  local json = '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
-    .. '"scenes":[{"nodes":[' .. table.concat(nodeIdx, ",") .. ']}],'
-    .. '"nodes":[' .. table.concat(nodes, ",") .. '],'
-    .. '"meshes":[' .. table.concat(meshes, ",") .. '],'
+  -- empty lists are not allowed in glTF: leave them out
+  local function list(key, t) return #t > 0 and ('"' .. key .. '":[' .. table.concat(t, ",") .. '],') or "" end
+  return '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
+    .. '"scenes":[{' .. (#roots > 0 and '"nodes":[' .. table.concat(roots, ",") .. "]" or "") .. '}],'
+    .. list("nodes", nodes) .. list("meshes", meshes)
     .. '"materials":[{"name":"texture","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"alphaMode":"MASK","alphaCutoff":0.5,"doubleSided":false}],'
     .. '"textures":[{"sampler":0,"source":0}],'
     .. '"samplers":[{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}],'
-    .. '"images":[{"uri":"data:image/png;base64,' .. M.base64(pngBytes or "") .. '"}],'
-    .. animJson
-    .. '"accessors":[' .. table.concat(accessors, ",") .. '],'
-    .. '"bufferViews":[' .. table.concat(bufferViews, ",") .. '],'
-    .. '"buffers":[{"byteLength":' .. #data .. ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"}]}'
-  return json
+    .. list("animations", animations) .. list("accessors", accessors) .. list("bufferViews", bufferViews)
+    .. (#data > 0 and '"buffers":[{"byteLength":' .. #data .. ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"}],' or "")
+    .. '"images":[{"mimeType":"image/png","uri":"data:image/png;base64,' .. M.base64(pngBytes or "") .. '"}]}'
 end
 
 --[[
