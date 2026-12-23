@@ -117,6 +117,201 @@ function M.cleanup(mesh)
 end
 
 -------------------------------------------------------------------------------
+-- polygon helpers used by the modeling operations
+-------------------------------------------------------------------------------
+-- Newell vector of a list of vertex ids (length = 2 * area)
+local function newell(vs, ids)
+  local x, y, z = 0, 0, 0
+  local cnt = #ids
+  for k = 1, cnt do
+    local a, b = vs[ids[k]], vs[ids[k % cnt + 1]]
+    x = x + (a[2]-b[2]) * (a[3]+b[3])
+    y = y + (a[3]-b[3]) * (a[1]+b[1])
+    z = z + (a[1]-b[1]) * (a[2]+b[2])
+  end
+  return { x, y, z }
+end
+
+local function triCross(vs, a, b, c)
+  local A = vs[a]
+  return cross(sub(vs[b], A), sub(vs[c], A))
+end
+
+local function lerp2(u, v, t) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t } end
+
+-- painted corners stay on whole texels: removes the float noise of cuts
+local function cleanUV(u)
+  for k = 1, 2 do
+    local r = math.floor(u[k] + 0.5)
+    if math.abs(u[k] - r) < 1e-6 then u[k] = r end
+  end
+  return u
+end
+
+-- Faces are drawn and exported as triangle fans from their first corner. This
+-- finds a corner from which the fan is right for a concave polygon too.
+local function fanStart(vs, ids)
+  local n = #ids
+  local N = newell(vs, ids)
+  local eps = -1e-6 * (dot(N, N) + 1e-12)
+  for s = 1, n do
+    local ok = true
+    for k = 1, n - 2 do
+      local t = triCross(vs, ids[s], ids[(s + k - 1) % n + 1], ids[(s + k) % n + 1])
+      if dot(t, N) < eps then ok = false break end
+    end
+    if ok then return s end
+  end
+  return nil
+end
+
+local function rotated(list, s)
+  if s == 1 then return list end
+  local out, n = {}, #list
+  for k = 1, n do out[k] = list[(s + k - 2) % n + 1] end
+  return out
+end
+
+-- ear clipping: list of { i, j, k } positions in `ids`. Prefers well shaped
+-- triangles and never makes a flat one while something better is left.
+-- avoid(a, b): true when an edge between two vertices exists already.
+local function earClip(vs, ids, avoid)
+  local N = norm(newell(vs, ids))
+  local left, tris = {}, {}
+  for k = 1, #ids do left[k] = k end
+  while #left > 3 do
+    local n = #left
+    local best, bestQ
+    for k = 1, n do
+      local p, c, q = left[(k - 2) % n + 1], left[k], left[k % n + 1]
+      local P, C, Q = vs[ids[p]], vs[ids[c]], vs[ids[q]]
+      local e1, e2, e3 = sub(C, P), sub(Q, C), sub(P, Q)
+      local area = dot(cross(e1, e2), N)
+      local longest = math.max(dot(e1, e1), dot(e2, e2), dot(e3, e3), 1e-12)
+      local quality = area / longest
+      if quality > 1e-6 and (not bestQ or quality > bestQ + 1e-9) then
+        local clear = true
+        for _, o in ipairs(left) do
+          if o ~= p and o ~= c and o ~= q then
+            local O = vs[ids[o]]
+            if dot(cross(e1, sub(O, P)), N) >= -1e-9 and dot(cross(e2, sub(O, C)), N) >= -1e-9
+              and dot(cross(e3, sub(O, Q)), N) >= -1e-9 and ids[o] ~= ids[p] and ids[o] ~= ids[c] and ids[o] ~= ids[q] then
+              clear = false break
+            end
+          end
+        end
+        -- the rest must not be left flat (three corners on one line)
+        if clear and n == 4 then
+          local r = {}
+          for _, o in ipairs(left) do if o ~= c then r[#r+1] = ids[o] end end
+          local a2 = dot(newell(vs, r), N)
+          if a2 <= 1e-6 * longest then clear = false end
+        end
+        if clear and avoid and avoid(ids[p], ids[q]) then quality = quality * 1e-5 end
+        if clear and (not bestQ or quality > bestQ) then best, bestQ = k, quality end
+      end
+    end
+    best = best or 2
+    local n2 = #left
+    tris[#tris+1] = { left[(best - 2) % n2 + 1], left[best], left[best % n2 + 1] }
+    table.remove(left, best)
+  end
+  tris[#tris+1] = { left[1], left[2], left[3] }
+  return tris
+end
+
+-- adds a polygon as one face (its first corner chosen so it draws right), or
+-- as triangles when no single fan can draw it. Returns the new face indices.
+local function addPoly(mesh, ids, uv, o)
+  local s = #ids == 3 and 1 or fanStart(mesh.verts, ids)
+  if s then
+    mesh.faces[#mesh.faces+1] = { v = rotated(ids, s), uv = uv and rotated(uv, s), o = o }
+    return { #mesh.faces }
+  end
+  local out = {}
+  for _, t in ipairs(earClip(mesh.verts, ids)) do
+    local g = { v = { ids[t[1]], ids[t[2]], ids[t[3]] }, o = o }
+    if uv then g.uv = { { uv[t[1]][1], uv[t[1]][2] }, { uv[t[2]][1], uv[t[2]][2] }, { uv[t[3]][1], uv[t[3]][2] } } end
+    mesh.faces[#mesh.faces+1] = g
+    out[#out+1] = #mesh.faces
+  end
+  return out
+end
+
+-- a polygon that runs through the same vertex twice falls apart into loops;
+-- returns a list of { v, uv } with three or more corners each
+local function splitRepeats(ids, uv)
+  local out = {}
+  local st, su, at = {}, {}, {}
+  for k = 1, #ids do
+    local vi = ids[k]
+    if at[vi] then
+      local lv, lu = {}, uv and {} or nil
+      for i = at[vi], #st do
+        lv[#lv+1] = st[i]
+        if lu then lu[#lu+1] = su[i] end
+      end
+      if #lv >= 3 then out[#out+1] = { v = lv, uv = lu } end
+      for i = #st, at[vi] + 1, -1 do at[st[i]] = nil; st[i] = nil; su[i] = nil end
+    else
+      st[#st+1] = vi
+      if uv then su[#st] = uv[k] end
+      at[vi] = #st
+    end
+  end
+  if #st >= 3 then
+    local lu
+    if uv then lu = {}; for i = 1, #st do lu[i] = su[i] end end
+    out[#out+1] = { v = st, uv = lu }
+  end
+  return out
+end
+
+-- Repairs the faces listed in `touched` after vertices were joined: splits
+-- polygons that pinch, drops the ones without area, and removes faces that
+-- ended up on top of each other (back to back: both; twice the same: one).
+function M.tidyFaces(mesh, touched)
+  local faces, mark = {}, {}
+  for fi, f in ipairs(mesh.faces) do
+    if not touched[fi] then faces[#faces+1] = f
+    else
+      for _, p in ipairs(splitRepeats(f.v, f.uv)) do
+        local g = { v = p.v, uv = p.uv, o = f.o }
+        faces[#faces+1] = g
+        mark[g] = true
+      end
+    end
+  end
+  local groups = {}
+  for _, f in ipairs(faces) do
+    local ids = {}
+    for k, vi in ipairs(f.v) do ids[k] = vi end
+    table.sort(ids)
+    local key = table.concat(ids, ",")
+    groups[key] = groups[key] or {}
+    table.insert(groups[key], f)
+  end
+  local drop = {}
+  local function follows(f, a, b)
+    for k, vi in ipairs(f.v) do if vi == a then return f.v[k % #f.v + 1] == b end end
+  end
+  for _, g in pairs(groups) do
+    for i = 1, #g do
+      for j = i + 1, #g do
+        local A, B = g[i], g[j]
+        if not drop[A] and not drop[B] and (mark[A] or mark[B]) then
+          if follows(B, A.v[2], A.v[1]) and not follows(B, A.v[1], A.v[2]) then drop[A] = true; drop[B] = true
+          else drop[mark[B] and B or A] = true end
+        end
+      end
+    end
+  end
+  local keep = {}
+  for _, f in ipairs(faces) do if not drop[f] then keep[#keep+1] = f end end
+  mesh.faces = keep
+end
+
+-------------------------------------------------------------------------------
 -- primitives (centered on origin, sitting on the floor y=0)
 -------------------------------------------------------------------------------
 local function addFace(mesh, base, idx)
@@ -406,194 +601,378 @@ function M.addLathe(mesh, profile, segments, wk, hk)
 end
 
 -------------------------------------------------------------------------------
--- bevel: cuts selected edges off with a flat strip `width` wide.
--- edgeSet = { [ekey] = true }. Returns the set of new faces (or nil).
+-- bevel: cuts selected edges off with a strip `width` wide (measured from the
+-- edge, on both faces). segs > 1 rounds it. edgeSet = { [ekey] = true }.
+-- Returns the set of new faces and the width that was possible (or nil).
+--
+-- Around each vertex the faces are walked in order (a "fan"). Every corner
+-- gets one or two new points: on the unselected edges they slide along the
+-- edge, between two selected edges they sit inside the face. The strips and
+-- the corner patch are then built from those points.
 -------------------------------------------------------------------------------
-function M.bevel(mesh, edgeSet, width, faceFilter)
-  local edgeFaces = {}
-  for fi, f in ipairs(mesh.faces) do
+function M.bevel(mesh, edgeSet, width, faceFilter, segs)
+  segs = math.max(1, math.floor(segs or 1))
+  local backup = M.copy(mesh)
+  local verts, faces = mesh.verts, mesh.faces
+  local ef = {}
+  for fi, f in ipairs(faces) do
     if not faceFilter or faceFilter(f, fi) then
       local n = #f.v
       for k = 1, n do
         local key = M.ekey(f.v[k], f.v[k % n + 1])
-        edgeFaces[key] = edgeFaces[key] or {}
-        table.insert(edgeFaces[key], fi)
+        ef[key] = ef[key] or {}
+        table.insert(ef[key], { fi = fi, k = k })
       end
     end
   end
-  local sel = {}
-  local any = false
+  -- the face corner on the other side of an edge, only where exactly two
+  -- faces meet with matching winding
+  local function partner(key, fi)
+    local e = ef[key]
+    if not e or #e ~= 2 or e[1].fi == e[2].fi then return nil end
+    if faces[e[1].fi].v[e[1].k] == faces[e[2].fi].v[e[2].k] then return nil end
+    return e[1].fi == fi and e[2] or e[1]
+  end
+  local sel, touched, order = {}, {}, {}
   for key in pairs(edgeSet) do
-    if edgeFaces[key] and #edgeFaces[key] == 2 then sel[key] = true; any = true end
-  end
-  if not any then return nil end
-  local selAt = {}
-  for key in pairs(sel) do
-    local a, b = M.edgeVerts(key)
-    selAt[a] = (selAt[a] or 0) + 1
-    selAt[b] = (selAt[b] or 0) + 1
-  end
-  -- keep the strip narrower than half of every edge it slides along
-  local w = width
-  for key in pairs(edgeFaces) do
-    local a, b = M.edgeVerts(key)
-    if selAt[a] or selAt[b] then
-      local l = len(sub(mesh.verts[a], mesh.verts[b]))
-      if not sel[key] then w = math.min(w, l * 0.49) end
+    if ef[key] and partner(key, ef[key][1].fi) then
+      sel[key] = true
+      order[#order+1] = key
+      local a, b = M.edgeVerts(key)
+      touched[a] = true; touched[b] = true
     end
   end
-  for fi, f in ipairs(mesh.faces) do
-    if (not faceFilter or faceFilter(f, fi)) then
-      local n = #f.v
-      for k = 1, n do
-        local a = f.v[k]
-        if selAt[a] then
-          for _, nb in ipairs({ f.v[(k - 2) % n + 1], f.v[k % n + 1] }) do
-            local l = len(sub(mesh.verts[a], mesh.verts[nb]))
-            if sel[M.ekey(a, nb)] then
-              -- a selected edge that shares the face with another: room for both
-            else
-              w = math.min(w, l * 0.49)
+  if #order == 0 then return nil end
+  table.sort(order)
+  local cornersAt, vlist = {}, {}
+  for fi, f in ipairs(faces) do
+    if not faceFilter or faceFilter(f, fi) then
+      for k, vi in ipairs(f.v) do
+        if touched[vi] then
+          if not cornersAt[vi] then cornersAt[vi] = {}; vlist[#vlist+1] = vi end
+          table.insert(cornersAt[vi], { fi = fi, k = k })
+        end
+      end
+    end
+  end
+
+  -- cor[fi][k] = { point towards the previous corner, point towards the next };
+  -- a point is { a = vertex, d = move per unit of width, edge = neighbour or nil }
+  local cor, fans = {}, {}
+  for _, A in ipairs(vlist) do
+    local pA = verts[A]
+    local seen, still = {}, { a = A, d = { 0, 0, 0 } }
+    for _, c0 in ipairs(cornersAt[A]) do
+      if not seen[c0.fi] then
+        -- step to the neighbour corner across the edge to the previous / next vertex
+        local function step(c, back)
+          local v = faces[c.fi].v
+          local n = #v
+          local other = back and v[c.k % n + 1] or v[(c.k - 2) % n + 1]
+          local e = partner(M.ekey(A, other), c.fi)
+          if not e then return nil end
+          local w = faces[e.fi].v
+          if w[e.k] == A then return e end
+          return { fi = e.fi, k = e.k % #w + 1 }
+        end
+        local first, closed = c0, false
+        for _ = 1, #cornersAt[A] do
+          local p = step(first, true)
+          if not p then break end
+          if p.fi == c0.fi then closed = true; first = c0 break end
+          first = p
+        end
+        local fan, c = {}, first
+        while c and not seen[c.fi] do
+          seen[c.fi] = true
+          fan[#fan+1] = c
+          c = step(c, false)
+        end
+        local nsel, m = 0, #fan
+        for _, q in ipairs(fan) do
+          local v = faces[q.fi].v
+          local n = #v
+          q.p, q.n = v[(q.k - 2) % n + 1], v[q.k % n + 1]
+          q.sp, q.sn = sel[M.ekey(A, q.p)], sel[M.ekey(A, q.n)]
+          q.dp, q.dn = norm(sub(verts[q.p], pA)), norm(sub(verts[q.n], pA))
+          q.cos = dot(q.dp, q.dn)
+          if q.sn then nsel = nsel + 1 end
+        end
+        if nsel > 0 then
+          -- how far each unselected edge's point slides per unit of width
+          local slide = {}
+          for _, q in ipairs(fan) do
+            if (q.sp or q.sn) and not (q.sp and q.sn) and q.cos > -0.94 then
+              local e = q.sp and q.n or q.p
+              local s = 1 / math.max(0.5, math.sqrt(math.max(0, 1 - q.cos * q.cos)))
+              slide[e] = math.min(slide[e] or math.huge, s)
             end
           end
+          local pts = {}
+          local function onEdge(e, dir)
+            if not pts[e] then
+              local s = slide[e] or (nsel >= 2 and 1 or 0)
+              pts[e] = s > 0 and { a = A, d = scale(dir, s), edge = e } or still
+            end
+            return pts[e]
+          end
+          local seq = {}
+          for _, q in ipairs(fan) do
+            local a, b
+            local N = M.faceNormal(mesh, faces[q.fi])
+            if q.sp and q.sn then
+              local i1, i2 = norm(cross(N, q.dn)), norm(cross(q.dp, N))
+              a = { a = A, d = scale(add(i1, i2), 1 / math.max(0.35, 1 + dot(i1, i2))) }
+              b = a
+            elseif q.sp or q.sn then
+              local on = q.sp and onEdge(q.n, q.dn) or onEdge(q.p, q.dp)
+              a, b = on, on
+              if q.cos <= -0.94 then
+                -- the edge runs straight on: step into the face instead
+                local inner = { a = A, d = q.sn and norm(cross(N, q.dn)) or norm(cross(q.dp, N)) }
+                if q.sp then a = inner else b = inner end
+              end
+            else
+              a, b = onEdge(q.p, q.dp), onEdge(q.n, q.dn)
+            end
+            cor[q.fi] = cor[q.fi] or {}
+            cor[q.fi][q.k] = { a, b, q = q }
+            seq[#seq+1] = b
+            if a ~= b then seq[#seq+1] = a end
+          end
+          fans[#fans+1] = { a = A, seq = seq, nsel = nsel, o = faces[fan[1].fi].o }
+          for _, q in ipairs(fan) do q.fan = fans[#fans] end
         end
       end
     end
   end
-  if w <= 1e-4 then return nil end
-  -- new vertices, shared by position around each original vertex
-  local byPos = {}
-  local function vertAt(a, p)
-    local key = a .. ":" .. math.floor(p[1] * 1000 + 0.5) .. "," .. math.floor(p[2] * 1000 + 0.5) .. "," .. math.floor(p[3] * 1000 + 0.5)
-    local vi = byPos[key]
-    if not vi then
-      mesh.verts[#mesh.verts+1] = p
-      vi = #mesh.verts
-      byPos[key] = vi
+
+  -- the widest strip that leaves something of every edge it shortens
+  local zero = { 0, 0, 0 }
+  local w = width
+  local flist = {}
+  for fi in pairs(cor) do flist[#flist+1] = fi end
+  table.sort(flist)
+  for _, fi in ipairs(flist) do
+    local v, cs = faces[fi].v, cor[fi]
+    local n = #v
+    for k = 1, n do
+      local j = k % n + 1
+      local d = sub(verts[v[j]], verts[v[k]])
+      local l = len(d)
+      if l > 1e-9 and (cs[k] or cs[j]) then
+        local rate = dot(sub(cs[k] and cs[k][2].d or zero, cs[j] and cs[j][1].d or zero), d) / l
+        if rate > 1e-9 then w = math.min(w, 0.98 * l / rate) end
+      end
     end
-    return vi
   end
-  local newAt = {}     -- newAt[fi][a] = list of new vertex ids replacing a in face fi
-  local nf = #mesh.faces
-  for fi = 1, nf do
-    local f = mesh.faces[fi]
-    if not faceFilter or faceFilter(f, fi) then
+  if w < width and w > 0.5 then w = math.floor(w * 2 + 1e-6) / 2 end
+  if w <= 1e-3 then return nil end
+
+  local function id(p)
+    if not p.id then
+      if len(p.d) < 1e-9 then p.id = p.a
+      else
+        verts[#verts+1] = add(verts[p.a], scale(p.d, w))
+        p.id = #verts
+      end
+    end
+    return p.id
+  end
+  -- new corners of the faces; painted pixels stay where they are
+  local oldUV = {}
+  for _, fi in ipairs(flist) do
+    local f, cs = faces[fi], cor[fi]
+    local n = #f.v
+    local frame = f.uv and M.faceFrame(mesh, f)
+    local nv, nuv = {}, f.uv and {} or nil
+    for k = 1, n do
+      local c = cs[k]
+      if not c then
+        nv[#nv+1] = f.v[k]
+        if nuv then nuv[#nuv+1] = f.uv[k] end
+      else
+        for i = 1, (c[1] == c[2]) and 1 or 2 do
+          local p = c[i]
+          nv[#nv+1] = id(p)
+          if nuv then
+            local u, q = f.uv[k], c.q
+            local s = 1 - q.cos * q.cos
+            if p.id == p.a then nuv[#nuv+1] = { u[1], u[2] }
+            elseif s > 0.02 or p.edge then
+              -- p.d = x * dp + y * dn
+              local x, y = 0, 0
+              if p.edge == q.p then x = dot(p.d, q.dp)
+              elseif p.edge == q.n then y = dot(p.d, q.dn)
+              else
+                local a, b = dot(p.d, q.dp), dot(p.d, q.dn)
+                x, y = (a - b * q.cos) / s, (b - a * q.cos) / s
+              end
+              local up, un = f.uv[(k - 2) % n + 1], f.uv[k % n + 1]
+              x = x * w / len(sub(verts[q.p], verts[p.a]))
+              y = y * w / len(sub(verts[q.n], verts[p.a]))
+              nuv[#nuv+1] = cleanUV { u[1] + (up[1] - u[1]) * x + (un[1] - u[1]) * y,
+                                      u[2] + (up[2] - u[2]) * x + (un[2] - u[2]) * y }
+            elseif frame then
+              local a, b = M.frameToUV(frame, verts[p.id])
+              nuv[#nuv+1] = cleanUV { a, b }
+            else nuv[#nuv+1] = { u[1], u[2] } end
+          end
+        end
+      end
+    end
+    oldUV[fi] = frame
+    f.v, f.uv = nv, nuv
+  end
+
+  -- rounded: the points between two strip corners, shared by everything there
+  local arcs = {}
+  local function arcKey(x, y) return x < y and x .. ":" .. y or y .. ":" .. x end
+  local function arc(x, y)   -- the points between x and y, in that order
+    local r = arcs[arcKey(x, y)]
+    if not r or x < y then return r or {} end
+    local t = {}
+    for i = #r, 1, -1 do t[#t+1] = r[i] end
+    return t
+  end
+  local function makeArc(x, y, A, along, mitre)
+    if segs < 2 or x == y or arcs[arcKey(x, y)] then return end
+    if x > y then x, y = y, x end
+    local P, Q, O = verts[x], verts[y], verts[A]
+    if not mitre then
+      -- the tip of the profile: straight above the middle, on the old edge
+      O = add(O, scale(along, dot(sub(scale(add(P, Q), 0.5), O), along)))
+    end
+    local r = {}
+    for i = 1, segs - 1 do
+      local t = i / segs * math.pi / 2
+      verts[#verts+1] = add(O, add(scale(sub(P, O), 1 - math.sin(t)), scale(sub(Q, O), 1 - math.cos(t))))
+      r[i] = #verts
+    end
+    arcs[arcKey(x, y)] = r
+  end
+
+  local added = {}
+  local function face(ids, o)
+    for _, p in ipairs(splitRepeats(ids)) do
+      for _, fi in ipairs(addPoly(mesh, p.v, nil, o)) do added[fi] = true end
+    end
+  end
+  local function patchSize(fan)
+    if not fan.count then
+      local s, c = {}, 0
+      for _, p in ipairs(fan.seq) do if not s[id(p)] then s[id(p)] = true; c = c + 1 end end
+      fan.count = c
+    end
+    return fan.count
+  end
+  -- a strip that ends in the middle of a straight line needs no patch: its end
+  -- runs through the old vertex
+  for _, fan in ipairs(fans) do
+    if fan.nsel == 1 and patchSize(fan) == 3 then
+      local ids = {}
+      for _, p in ipairs(fan.seq) do if ids[#ids] ~= id(p) and ids[1] ~= id(p) then ids[#ids+1] = id(p) end end
+      fan.flat = #ids == 3 and len(newell(verts, ids)) < 0.02 * w * w
+    end
+  end
+  -- the strips
+  for _, key in ipairs(order) do
+    local F, G = ef[key][1], ef[key][2]
+    local cF, cG = cor[F.fi], cor[G.fi]
+    -- F runs a -> b along the edge, G runs b -> a
+    local cfa, cga = cF[F.k], cG[G.k]
+    local a = cfa[1].a
+    local b = cga[1].a
+    local cfb, cgb
+    for _, c in pairs(cF) do if c[1].a == b then cfb = c end end
+    for _, c in pairs(cG) do if c[1].a == a then cgb = c end end
+    local aF, bF, bG, aG = id(cfa[2]), id(cfb[1]), id(cga[2]), id(cgb[1])
+    local along = norm(sub(verts[b], verts[a]))
+    local fa, fb = cfa.q.fan, cga.q.fan
+    if not fa.flat then makeArc(aF, aG, a, along, fa.nsel == 2 and patchSize(fa) == 2) end
+    if not fb.flat then makeArc(bF, bG, b, along, fb.nsel == 2 and patchSize(fb) == 2) end
+    local RA, RB = { aF }, { bF }
+    local ma, mb = arc(aF, aG), arc(bF, bG)
+    for i = 1, segs - 1 do RA[i + 1] = fa.flat and a or ma[i] or aF; RB[i + 1] = fb.flat and b or mb[i] or bF end
+    RA[segs + 1], RB[segs + 1] = aG, bG
+    if segs == 1 and (fa.flat or fb.flat) then
+      local ids = { bF, aF }
+      if fa.flat then ids[#ids+1] = a end
+      ids[#ids+1] = aG; ids[#ids+1] = bG
+      if fb.flat then ids[#ids+1] = b end
+      face(ids, faces[F.fi].o)
+    else
+      for i = 1, segs do face({ RB[i], RA[i], RA[i + 1], RB[i + 1] }, faces[F.fi].o) end
+    end
+  end
+  local function withArcs(ids)
+    local out = {}
+    for k, x in ipairs(ids) do
+      out[#out+1] = x
+      for _, m in ipairs(arc(x, ids[k % #ids + 1])) do out[#out+1] = m end
+    end
+    return out
+  end
+  -- faces at the end of a rounded strip follow its outline
+  if segs > 1 then
+    for _, fi in ipairs(flist) do
+      local f = faces[fi]
       local n = #f.v
       local nv, nuv = {}, f.uv and {} or nil
-      local changed = false
       for k = 1, n do
-        local a = f.v[k]
-        local pk, nk = (k - 2) % n + 1, k % n + 1
-        if selAt[a] then
-          changed = true
-          local p, q = f.v[pk], f.v[nk]
-          local A = mesh.verts[a]
-          local dp = norm(sub(mesh.verts[p], A))
-          local dn = norm(sub(mesh.verts[q], A))
-          local lp = len(sub(mesh.verts[p], A))
-          local ln = len(sub(mesh.verts[q], A))
-          local sp, sn = sel[M.ekey(p, a)], sel[M.ekey(a, q)]
-          local list = {}
-          local uvA = f.uv and f.uv[k]
-          local function uvAlong(tp, tn)
-            if not uvA then return nil end
-            local up, un = f.uv[pk], f.uv[nk]
-            return { uvA[1] + (up[1] - uvA[1]) * tp + (un[1] - uvA[1]) * tn,
-                     uvA[2] + (up[2] - uvA[2]) * tp + (un[2] - uvA[2]) * tn }
+        nv[#nv+1] = f.v[k]
+        if nuv then nuv[#nuv+1] = f.uv[k] end
+        for _, m in ipairs(arc(f.v[k], f.v[k % n + 1])) do
+          nv[#nv+1] = m
+          if nuv then
+            local x, y = f.uv[k][1], f.uv[k][2]
+            if oldUV[fi] then x, y = M.frameToUV(oldUV[fi], verts[m]) end
+            nuv[#nuv+1] = cleanUV { x, y }
           end
-          if sp and sn then
-            list[1] = { add(A, add(scale(dp, w), scale(dn, w))), uvAlong(w / lp, w / ln) }
-          elseif sn then
-            list[1] = { add(A, scale(dp, w)), uvAlong(w / lp, 0) }
-          elseif sp then
-            list[1] = { add(A, scale(dn, w)), uvAlong(0, w / ln) }
-          else
-            list[1] = { add(A, scale(dp, w)), uvAlong(w / lp, 0) }
-            list[2] = { add(A, scale(dn, w)), uvAlong(0, w / ln) }
-          end
-          newAt[fi] = newAt[fi] or {}
-          newAt[fi][a] = {}
-          for _, e in ipairs(list) do
-            local vi = vertAt(a, e[1])
-            table.insert(newAt[fi][a], vi)
-            nv[#nv+1] = vi
-            if nuv then nuv[#nuv+1] = e[2] end
-          end
+        end
+      end
+      if #nv > n then
+        local s = fanStart(verts, nv) or 1
+        f.v, f.uv = rotated(nv, s), nuv and rotated(nuv, s)
+      end
+    end
+  end
+  -- the patches where strips meet or end
+  for _, fan in ipairs(fans) do
+    local ids = {}
+    for _, p in ipairs(fan.seq) do if ids[#ids] ~= id(p) then ids[#ids+1] = id(p) end end
+    while #ids > 1 and ids[1] == ids[#ids] do table.remove(ids) end
+    if patchSize(fan) >= 3 and not fan.flat then
+      if segs > 1 and fan.nsel >= 3 and #ids == patchSize(fan) then
+        -- a rounded corner: a cap around a point pulled towards the old corner
+        local mid = { 0, 0, 0 }
+        for _, x in ipairs(ids) do mid = add(mid, verts[x]) end
+        mid = scale(mid, 1 / #ids)
+        verts[#verts+1] = add(mid, scale(sub(verts[fan.a], mid), 0.366))
+        local c = #verts
+        local ring = withArcs(ids)
+        local n = #ring
+        if segs == 2 and n == #ids * 2 then
+          for k = 1, n, 2 do face({ ring[(k - 2) % n + 1], ring[k], ring[k + 1], c }, fan.o) end
         else
-          nv[#nv+1] = a
-          if nuv then nuv[#nuv+1] = f.uv[k] end
+          for k = 1, n do face({ ring[k], ring[k % n + 1], c }, fan.o) end
         end
+      else
+        face(withArcs(ids), fan.o)
       end
-      if changed then f.v, f.uv = nv, nuv end
     end
   end
-  local added = {}
-  local o = nil
-  -- the strips
-  for key in pairs(sel) do
-    local F, G = edgeFaces[key][1], edgeFaces[key][2]
-    local a, b = M.edgeVerts(key)
-    -- orient: in the original F the edge ran a -> b or b -> a
-    local f = mesh.faces[F]
-    local aF, bF = newAt[F][a][1], newAt[F][b][1]
-    local aG, bG = newAt[G][a][1], newAt[G][b][1]
-    -- in F the new verts keep the old order; find which way the edge ran
-    local runsAB = false
-    for k = 1, #f.v do
-      if f.v[k] == aF and f.v[k % #f.v + 1] == bF then runsAB = true end
-    end
-    local quad = runsAB and { bF, aF, aG, bG } or { aF, bF, bG, aG }
-    local clean = {}
-    for _, vi in ipairs(quad) do if clean[#clean] ~= vi and clean[1] ~= vi then clean[#clean+1] = vi end end
-    if #clean >= 3 then
-      mesh.faces[#mesh.faces+1] = { v = clean, o = f.o }
-      added[#mesh.faces] = true
-    end
-  end
-  -- corners where several bevelled edges meet
-  local around = {}
-  for fi, byA in pairs(newAt) do
-    for a, list in pairs(byA) do
-      around[a] = around[a] or {}
-      table.insert(around[a], fi)
-    end
-  end
-  for a, fis in pairs(around) do
-    if (selAt[a] or 0) >= 2 then
-      -- walk the faces around `a` (and the strips) through shared edges:
-      -- collect the edges among the new vertices of a that have only one face
-      local verts = {}
-      for _, fi in ipairs(fis) do for _, vi in ipairs(newAt[fi][a]) do verts[vi] = true end end
-      local count = 0
-      for _ in pairs(verts) do count = count + 1 end
-      if count >= 3 then
-        local half = {}   -- directed edges used by faces, among `verts`
-        for fi, f in ipairs(mesh.faces) do
-          local n = #f.v
-          for k = 1, n do
-            local x, y = f.v[k], f.v[k % n + 1]
-            if verts[x] and verts[y] then half[x .. ">" .. y] = { x, y } end
-          end
-        end
-        -- the hole's boundary runs opposite to the faces' edges
-        local nextOf = {}
-        for _, e in pairs(half) do
-          if not half[e[2] .. ">" .. e[1]] then nextOf[e[2]] = e[1] end
-        end
-        local start = next(nextOf)
-        if start then
-          local poly, cur, guard = {}, start, 0
-          repeat
-            poly[#poly+1] = cur
-            cur = nextOf[cur]
-            guard = guard + 1
-          until not cur or cur == start or guard > 64
-          if cur == start and #poly >= 3 then
-            mesh.faces[#mesh.faces+1] = { v = poly, o = mesh.faces[fis[1]].o }
-            added[#mesh.faces] = true
-          end
-        end
-      end
+  -- tangled input can leave flat or pinched faces: then rather no bevel at all
+  local check = {}
+  for fi in pairs(added) do check[fi] = true end
+  for _, fi in ipairs(flist) do check[fi] = true end
+  for fi in pairs(check) do
+    local ids, seen = faces[fi].v, {}
+    local bad = #ids < 3 or len(newell(verts, ids)) < 1e-7
+    for _, vi in ipairs(ids) do bad = bad or seen[vi]; seen[vi] = true end
+    if bad then
+      mesh.verts, mesh.faces = backup.verts, backup.faces
+      return nil
     end
   end
   M.cleanup(mesh)
@@ -700,33 +1079,55 @@ end
 -- modeling operations. They all mutate `mesh` and return the new selection.
 -------------------------------------------------------------------------------
 
--- Extrude selected faces as one region. Returns new face selection + extrude direction.
+-- Extrude selected faces as one region. Returns new face selection + extrude
+-- direction (nil when the faces point in opposite directions).
 function M.extrude(mesh, sel)
   local faces = {}
   for fi in pairs(sel.faces) do if mesh.faces[fi] then faces[#faces+1] = fi end end
   if #faces == 0 then return nil end
   table.sort(faces)
 
-  -- count undirected edges inside the region
-  local count = {}
-  local function key(a, b) if a < b then return a .. "_" .. b else return b .. "_" .. a end end
+  -- undirected edges inside the region -> { face, corner } uses
+  local uses = {}
   for _, fi in ipairs(faces) do
     local f = mesh.faces[fi]
     for k = 1, #f.v do
-      local kk = key(f.v[k], f.v[k % #f.v + 1])
-      count[kk] = (count[kk] or 0) + 1
+      local kk = M.ekey(f.v[k], f.v[k % #f.v + 1])
+      uses[kk] = uses[kk] or {}
+      table.insert(uses[kk], { fi, k })
     end
   end
 
-  -- duplicate region vertices
-  local dup = {}
+  -- duplicate region vertices. Where two parts of the region touch in a single
+  -- vertex each part gets its own copy, so the walls stay apart.
+  local parent = {}
+  local function find(x)
+    while parent[x] and parent[x] ~= x do x = parent[x] end
+    return x
+  end
+  for _, u in pairs(uses) do
+    for i = 2, #u do
+      for e = 0, 1 do
+        local f, g = mesh.faces[u[1][1]].v, mesh.faces[u[i][1]].v
+        local k1 = (u[1][2] - 1 + e) % #f + 1
+        local vi, k2 = f[k1], nil
+        for k, x in ipairs(g) do if x == vi then k2 = k end end
+        local a, b = find(u[1][1] * 4096 + k1), find(u[i][1] * 4096 + k2)
+        if a ~= b then parent[b] = a end
+      end
+    end
+  end
+  local dup, cap = {}, {}
   for _, fi in ipairs(faces) do
-    for _, vi in ipairs(mesh.faces[fi].v) do
-      if not dup[vi] then
+    cap[fi] = {}
+    for k, vi in ipairs(mesh.faces[fi].v) do
+      local r = find(fi * 4096 + k)
+      if not dup[r] then
         local v = mesh.verts[vi]
         mesh.verts[#mesh.verts+1] = { v[1], v[2], v[3] }
-        dup[vi] = #mesh.verts
+        dup[r] = #mesh.verts
       end
+      cap[fi][k] = dup[r]
     end
   end
 
@@ -736,21 +1137,20 @@ function M.extrude(mesh, sel)
     local f = mesh.faces[fi]
     dir = add(dir, M.faceNormal(mesh, f))
     for k = 1, #f.v do
-      local a, b = f.v[k], f.v[k % #f.v + 1]
-      if count[key(a, b)] == 1 then
-        mesh.faces[#mesh.faces+1] = { v = { a, b, dup[b], dup[a] }, o = f.o }
+      local j = k % #f.v + 1
+      if #uses[M.ekey(f.v[k], f.v[j])] == 1 then
+        mesh.faces[#mesh.faces+1] = { v = { f.v[k], f.v[j], cap[fi][j], cap[fi][k] }, o = f.o }
       end
     end
   end
   -- move the cap onto the new vertices (UVs stay: the painting moves with the cap)
-  for _, fi in ipairs(faces) do
-    local f = mesh.faces[fi]
-    for k, vi in ipairs(f.v) do f.v[k] = dup[vi] end
-  end
+  for _, fi in ipairs(faces) do mesh.faces[fi].v = cap[fi] end
 
   local nsel = {}
   for _, fi in ipairs(faces) do nsel[fi] = true end
-  return nsel, norm(dir)
+  -- vertices inside the region have no wall and are not used any more
+  M.cleanup(mesh)
+  return nsel, len(dir) > 1e-3 and norm(dir) or nil
 end
 
 -- Duplicate selected faces (new independent vertices). Returns new face selection.
@@ -802,20 +1202,31 @@ function M.delete(mesh, sel)
   M.cleanup(mesh)
 end
 
--- splits the given faces (set of face indices) into triangles (fan);
--- UVs are kept, so the texture does not move
+-- splits the given faces (set of face indices) into triangles (also concave
+-- ones); UVs are kept, so the texture does not move
 function M.triangulate(mesh, faceSet)
   local out = {}
   local add = {}
-  for fi in pairs(faceSet) do
+  local list = {}
+  for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
+  table.sort(list)
+  local exists = {}
+  for _, key in ipairs(M.edgeList(mesh)) do exists[key] = true end
+  local function avoid(a, b) return exists[M.ekey(a, b)] end
+  for _, fi in ipairs(list) do
     local f = mesh.faces[fi]
-    if f and #f.v > 3 then
+    out[fi] = true
+    if #f.v > 3 then
       local v, uv = f.v, f.uv
-      for k = 2, #v - 1 do
-        local nf = { v = { v[1], v[k], v[k + 1] }, o = f.o }
-        if uv then nf.uv = { { uv[1][1], uv[1][2] }, { uv[k][1], uv[k][2] }, { uv[k+1][1], uv[k+1][2] } } end
+      for i, t in ipairs(earClip(mesh.verts, v, avoid)) do
+        for k = 1, 3 do exists[M.ekey(v[t[k]], v[t[k % 3 + 1]])] = true end
+        local nf = { v = { v[t[1]], v[t[2]], v[t[3]] }, o = f.o }
+        if uv then
+          nf.uv = {}
+          for k = 1, 3 do nf.uv[k] = { uv[t[k]][1], uv[t[k]][2] } end
+        end
         for key, val in pairs(f) do if nf[key] == nil and key ~= "v" and key ~= "uv" then nf[key] = val end end
-        if k == 2 then mesh.faces[fi] = nf; out[fi] = true else add[#add+1] = nf end
+        if i == 1 then mesh.faces[fi] = nf else add[#add+1] = nf end
       end
     end
   end
@@ -837,66 +1248,130 @@ function M.flip(mesh, sel)
   end
 end
 
--- Merge selected vertices at their center.
+-- Merge selected vertices at their center (or each group of a list of sets).
 function M.merge(mesh, set)
   local ids = {}
-  for vi in pairs(set) do ids[#ids+1] = vi end
+  for vi in pairs(set) do if mesh.verts[vi] then ids[#ids+1] = vi end end
   if #ids < 2 then return false end
   table.sort(ids)
   local target = ids[1]
   mesh.verts[target] = M.center(mesh, set)
-  local keep = {}
-  for _, f in ipairs(mesh.faces) do
-    local nv, nuv = {}, f.uv and {} or nil
-    for k, vi in ipairs(f.v) do
-      local t = set[vi] and target or vi
-      if nv[#nv] ~= t then
-        nv[#nv+1] = t
-        if nuv then nuv[#nuv+1] = f.uv[k] end
+  local touched = {}
+  for fi, f in ipairs(mesh.faces) do
+    local hitF = false
+    for _, vi in ipairs(f.v) do if set[vi] then hitF = true break end end
+    if hitF then
+      touched[fi] = true
+      local nv, nuv = {}, f.uv and {} or nil
+      for k, vi in ipairs(f.v) do
+        local t = set[vi] and target or vi
+        if nv[#nv] ~= t then
+          nv[#nv+1] = t
+          if nuv then nuv[#nuv+1] = f.uv[k] end
+        end
       end
-    end
-    if #nv > 1 and nv[1] == nv[#nv] then
-      table.remove(nv)
-      if nuv then table.remove(nuv) end
-    end
-    if #nv >= 3 then
+      if #nv > 1 and nv[1] == nv[#nv] then
+        table.remove(nv)
+        if nuv then table.remove(nuv) end
+      end
       f.v, f.uv = nv, nuv
-      keep[#keep+1] = f
     end
   end
-  mesh.faces = keep
+  M.tidyFaces(mesh, touched)
   M.cleanup(mesh)
   return true
 end
 
--- Make a face from selected vertices (sorted around their center, facing `viewDir`).
+-- Make a face from selected vertices. Open edges between them give the order
+-- (also around a corner); otherwise they are sorted around their center. The
+-- new face continues the winding of its neighbours, or faces `viewDir`.
 function M.makeFace(mesh, set, viewDir, oi)
   local ids = {}
   for vi in pairs(set) do ids[#ids+1] = vi end
   if #ids < 3 then return nil end
-  local c = M.center(mesh, set)
-  -- plane normal: largest cross product among spokes
-  local n = { 0, 0, 0 }
-  for i = 1, #ids do
-    local a = sub(mesh.verts[ids[i]], c)
-    local b = sub(mesh.verts[ids[i % #ids + 1]], c)
-    local cr = cross(a, b)
-    if dot(cr, n) < 0 then cr = scale(cr, -1) end
-    n = add(n, cr)
+  table.sort(ids)
+  -- half edges between the selected vertices
+  local half, uses, deg = {}, {}, {}
+  for _, f in ipairs(mesh.faces) do
+    local n, inside = #f.v, 0
+    for k = 1, n do
+      local a, b = f.v[k], f.v[k % n + 1]
+      if set[a] then inside = inside + 1 end
+      if set[a] and set[b] then
+        half[a * EK + b] = true
+        uses[M.ekey(a, b)] = (uses[M.ekey(a, b)] or 0) + 1
+      end
+    end
+    if inside == #ids and n == #ids then return nil, "There is a face already" end
   end
-  n = norm(n)
-  if len(n) < 0.5 then return nil end
-  local u = norm(sub(mesh.verts[ids[1]], c))
-  local v = cross(n, u)
-  table.sort(ids, function(a, b)
-    local pa, pb = sub(mesh.verts[a], c), sub(mesh.verts[b], c)
-    return math.atan(dot(pa, v), dot(pa, u)) < math.atan(dot(pb, v), dot(pb, u))
-  end)
-  mesh.faces[#mesh.faces+1] = { v = ids, o = oi or 1 }
-  -- make it face the camera
-  if viewDir and dot(M.faceNormal(mesh, mesh.faces[#mesh.faces]), viewDir) > 0 then
-    M.flip(mesh, { faces = { [#mesh.faces] = true } })
+  local link = {}
+  for key, c in pairs(uses) do
+    if c == 1 then
+      local a, b = M.edgeVerts(key)
+      link[a] = link[a] or {}; table.insert(link[a], b)
+      link[b] = link[b] or {}; table.insert(link[b], a)
+    end
   end
+  local loop
+  do
+    local ok = true
+    for _, vi in ipairs(ids) do if not link[vi] or #link[vi] ~= 2 then ok = false end end
+    if ok then
+      loop = { ids[1] }
+      local prev, cur = ids[1], link[ids[1]][1]
+      while cur ~= ids[1] and #loop <= #ids do
+        loop[#loop+1] = cur
+        local nx = link[cur][1] == prev and link[cur][2] or link[cur][1]
+        prev, cur = cur, nx
+      end
+      if #loop ~= #ids then loop = nil end
+    end
+  end
+  if loop then ids = loop
+  else
+    local c = M.center(mesh, set)
+    -- plane normal: largest cross product among spokes
+    local n = { 0, 0, 0 }
+    for i = 1, #ids do
+      for j = i + 1, #ids do
+        local cr = cross(sub(mesh.verts[ids[i]], c), sub(mesh.verts[ids[j]], c))
+        if dot(cr, cr) > dot(n, n) + 1e-9 then n = cr end
+      end
+    end
+    n = norm(n)
+    if len(n) < 0.5 then return nil, "Those vertices are on one line" end
+    local u
+    for _, vi in ipairs(ids) do
+      local d = sub(mesh.verts[vi], c)
+      if not u or len(d) > len(u) then u = d end
+    end
+    u = norm(u)
+    local v = cross(n, u)
+    local ang = {}
+    for _, vi in ipairs(ids) do
+      local p = sub(mesh.verts[vi], c)
+      ang[vi] = math.atan(dot(p, v), dot(p, u))
+    end
+    table.sort(ids, function(a, b)
+      if ang[a] ~= ang[b] then return ang[a] < ang[b] end
+      return a < b
+    end)
+  end
+  if len(newell(mesh.verts, ids)) < 1e-6 then return nil, "Those vertices are on one line" end
+  -- which way round: against the faces next to it, or towards the camera
+  local vote = 0
+  for k = 1, #ids do
+    local a, b = ids[k], ids[k % #ids + 1]
+    if half[a * EK + b] then vote = vote - 1 end
+    if half[b * EK + a] then vote = vote + 1 end
+  end
+  if vote == 0 and viewDir and dot(newell(mesh.verts, ids), viewDir) > 0 then vote = -1 end
+  if vote < 0 then
+    local r = {}
+    for k = #ids, 1, -1 do r[#r+1] = ids[k] end
+    ids = r
+  end
+  addPoly(mesh, ids, nil, oi or 1)
   return #mesh.faces
 end
 
@@ -1859,19 +2334,38 @@ local function shareFace(edgeFaces, k1, k2)
   return false
 end
 
--- edge loop through 4-valence vertices (Alt+click in Blender)
+-- edge loop (Alt+click in Blender): straight on through vertices with four
+-- edges, along open borders, and around the rim of a cap (a face with 5+ sides)
 function M.edgeLoop(mesh, start, faceFilter)
   local edgeFaces, vertEdges = M.topology(mesh, faceFilter)
   local res = { [start] = true }
+  if not edgeFaces[start] then return res end
   local a, b = M.edgeVerts(start)
+  local border = #edgeFaces[start] == 1
+  local cap
+  for _, fi in ipairs(edgeFaces[start]) do
+    if #mesh.faces[fi].v > 4 then cap = cap or fi end
+  end
   for _, from in ipairs({ { start, b }, { start, a } }) do
     local cur, v = from[1], from[2]
     for _ = 1, 10000 do
       local es = vertEdges[v]
-      if not es or #es ~= 4 then break end
+      if not es then break end
       local nextE
-      for _, e in ipairs(es) do
-        if e ~= cur and not shareFace(edgeFaces, e, cur) then nextE = e break end
+      if border then
+        for _, e in ipairs(es) do
+          if e ~= cur and #edgeFaces[e] == 1 then nextE = nextE == nil and e or false end
+        end
+      elseif cap and #es == 3 then
+        for _, e in ipairs(es) do
+          if e ~= cur then
+            for _, fi in ipairs(edgeFaces[e]) do if fi == cap then nextE = e end end
+          end
+        end
+      elseif #es == 4 then
+        for _, e in ipairs(es) do
+          if e ~= cur and not shareFace(edgeFaces, e, cur) then nextE = e break end
+        end
       end
       if not nextE or res[nextE] then break end
       res[nextE] = true
@@ -2034,7 +2528,6 @@ function M.loopCut(mesh, start, faceFilter, cuts, slide)
     end
     return r   -- from a to b: { vid, fraction from a }
   end
-  local function lerp2(u, v, t) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t } end
   local newEdges = {}
   local nf = #mesh.faces
   for fi = 1, nf do
@@ -2054,8 +2547,8 @@ function M.loopCut(mesh, start, faceFilter, cuts, slide)
         for k = 1, cuts do
           A[#A+1] = la[k][1]; B[#B+1] = lb[k][1]
           if uv then
-            UA[#UA+1] = lerp2(uv[1], uv[2], la[k][2])
-            UB[#UB+1] = lerp2(uv[4], uv[3], lb[k][2])
+            UA[#UA+1] = cleanUV(lerp2(uv[1], uv[2], la[k][2]))
+            UB[#UB+1] = cleanUV(lerp2(uv[4], uv[3], lb[k][2]))
           end
         end
         A[#A+1] = v[2]; B[#B+1] = v[3]
@@ -2070,9 +2563,10 @@ function M.loopCut(mesh, start, faceFilter, cuts, slide)
     end
   end
   -- faces that touch a cut edge without being split get the new vertices too
-  for fi = 1, nf do
+  -- (also cut ones, where the ring crosses itself)
+  for fi = 1, #mesh.faces do
     local f = mesh.faces[fi]
-    if not ringFaces[fi] then
+    do
       local nv, nuv = {}, f.uv and {} or nil
       local n = #f.v
       local changed = false
@@ -2084,7 +2578,7 @@ function M.loopCut(mesh, start, faceFilter, cuts, slide)
           changed = true
           for _, x in ipairs(along(a, b)) do
             nv[#nv+1] = x[1]
-            if nuv then nuv[#nuv+1] = lerp2(f.uv[k], f.uv[k % n + 1], x[2]) end
+            if nuv then nuv[#nuv+1] = cleanUV(lerp2(f.uv[k], f.uv[k % n + 1], x[2])) end
           end
         end
       end
@@ -2200,9 +2694,10 @@ function M.subdivide(mesh, faceSet)
   return out
 end
 
--- Inset each selected face: an inner copy plus a ring of side faces.
--- Returns the inner faces and, per inner vertex, {outer vertex, face center}
--- so the panel can change the inset amount interactively.
+-- Inset each selected face: an inner copy plus a ring of side faces. The ring
+-- and the inner face share the old face's spot on the texture, so painted
+-- pixels stay where they are. Returns the inner faces and a rig for
+-- M.insetWidth, which moves the inner corners.
 function M.inset(mesh, faceSet)
   local list = {}
   for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
@@ -2210,23 +2705,83 @@ function M.inset(mesh, faceSet)
   local inner, rig = {}, {}
   for _, fi in ipairs(list) do
     local f = mesh.faces[fi]
-    local c = M.faceCenter(mesh, f)
     local n = #f.v
-    local iv = {}
+    local N = M.faceNormal(mesh, f)
+    local frame = f.uv and M.faceFrame(mesh, f)
+    local r = { fi = fi, outer = f.v, v = {}, d = {}, uv = f.uv, du = f.uv and {}, ring = {}, max = math.huge }
     for k = 1, n do
-      local p = mesh.verts[f.v[k]]
-      mesh.verts[#mesh.verts+1] = { p[1], p[2], p[3] }
-      iv[k] = #mesh.verts
-      rig[iv[k]] = { outer = f.v[k], center = c }
+      local P = mesh.verts[f.v[k]]
+      local kp, kn = (k - 2) % n + 1, k % n + 1
+      local ep, en = sub(mesh.verts[f.v[kp]], P), sub(mesh.verts[f.v[kn]], P)
+      local lp, ln = len(ep), len(en)
+      local dp, dn = norm(ep), norm(en)
+      local i1, i2 = norm(cross(N, dn)), norm(cross(dp, N))
+      local D = scale(add(i1, i2), 1 / math.max(0.35, 1 + dot(i1, i2)))
+      r.d[k] = D
+      if f.uv then
+        local c = dot(dp, dn)
+        local s = 1 - c * c
+        local u = f.uv[k]
+        if s > 0.02 then
+          local a, b = dot(D, dp), dot(D, dn)
+          local x, y = (a - b * c) / s / lp, (b - a * c) / s / ln
+          local up, un = f.uv[kp], f.uv[kn]
+          r.du[k] = { (up[1] - u[1]) * x + (un[1] - u[1]) * y, (up[2] - u[2]) * x + (un[2] - u[2]) * y }
+        elseif frame then
+          local a, b = M.frameToUV(frame, add(P, D))
+          local a0, b0 = M.frameToUV(frame, P)
+          r.du[k] = { a - a0, b - b0 }
+        else r.du[k] = { 0, 0 } end
+      end
+      mesh.verts[#mesh.verts+1] = { P[1], P[2], P[3] }
+      r.v[k] = #mesh.verts
+    end
+    -- the widest inset that leaves a tenth of every side
+    for k = 1, n do
+      local j = k % n + 1
+      local d = sub(mesh.verts[f.v[j]], mesh.verts[f.v[k]])
+      local l = len(d)
+      if l > 1e-9 then
+        local rate = dot(sub(r.d[k], r.d[j]), d) / l
+        if rate > 1e-9 then r.max = math.min(r.max, 0.9 * l / rate) end
+      end
     end
     for k = 1, n do
       local j = k % n + 1
-      mesh.faces[#mesh.faces+1] = { v = { f.v[k], f.v[j], iv[j], iv[k] }, o = f.o }
+      local g = { v = { r.outer[k], r.outer[j], r.v[j], r.v[k] }, o = f.o }
+      mesh.faces[#mesh.faces+1] = g
+      r.ring[k] = #mesh.faces
     end
-    f.v = iv           -- the inner face keeps its UVs (and its painting)
+    f.v = r.v
     inner[fi] = true
+    rig[#rig+1] = r
   end
+  M.insetWidth(mesh, rig, 0)
   return inner, rig
+end
+
+-- sets the width of the ring in units; returns the width that was possible
+function M.insetWidth(mesh, rig, w)
+  local used = 0
+  for _, r in ipairs(rig) do
+    local ww = math.min(math.max(0, w), r.max)
+    used = math.max(used, ww)
+    local n = #r.v
+    local iu = r.uv and {}
+    for k = 1, n do
+      mesh.verts[r.v[k]] = add(mesh.verts[r.outer[k]], scale(r.d[k], ww))
+      if iu then iu[k] = cleanUV { r.uv[k][1] + r.du[k][1] * ww, r.uv[k][2] + r.du[k][2] * ww } end
+    end
+    if iu then
+      mesh.faces[r.fi].uv = iu
+      for k = 1, n do
+        local j = k % n + 1
+        local a, b, c, d = r.uv[k], r.uv[j], iu[j], iu[k]
+        mesh.faces[r.ring[k]].uv = { { a[1], a[2] }, { b[1], b[2] }, { c[1], c[2] }, { d[1], d[2] } }
+      end
+    end
+  end
+  return used
 end
 
 -- vertex -> its mirror across x = 0 (only for vertices that have one)
@@ -2249,46 +2804,146 @@ function M.mirrorMap(mesh, vset, axis)
 end
 
 -- Symmetrize object oi: everything on the -X side is replaced by a mirror of
--- the +X side. Mirrored faces share the UVs (paint one side, both change).
+-- the +X side. Faces that cross the middle are cut there, unless they are
+-- symmetric already. Mirrored faces share the UVs (paint one side, both change).
+-- Returns the number of mirrored faces (nil: nothing on the +X side).
 function M.symmetrize(mesh, oi, axis)
   axis = axis or 1
   local eps = 1e-4
-  local keep, mirrorSrc = {}, {}
-  for fi, f in ipairs(mesh.faces) do
+  local verts = mesh.verts
+  local vset, plus = {}, false
+  for _, f in ipairs(mesh.faces) do
     if f.o == oi then
-      local c = M.faceCenter(mesh, f)
-      if c[axis] < -eps then
-        -- dropped
-      else
-        keep[#keep+1] = f
-        if c[axis] > eps then mirrorSrc[#mirrorSrc+1] = f end
+      for _, vi in ipairs(f.v) do
+        vset[vi] = true
+        if verts[vi][axis] > 0.01 then plus = true end
       end
-    else
-      keep[#keep+1] = f
     end
+  end
+  if not plus then return nil end
+  for vi in pairs(vset) do
+    local p = verts[vi]
+    if math.abs(p[axis]) < 0.01 then p[axis] = 0 end
+  end
+  local twin = M.mirrorMap(mesh, vset, axis)
+  -- several vertices in one place: no telling which one is the twin
+  local claimed = {}
+  for vi, t in pairs(twin) do claimed[t] = (claimed[t] or 0) + 1 end
+  local keep, src, whole = {}, {}, {}
+  local cuts = {}      -- edge -> new vertex in the middle
+  local plusEdge = {}  -- edges of the + side that lie in the middle plane
+  local flat = {}
+  for _, f in ipairs(mesh.faces) do
+    if f.o ~= oi then keep[#keep+1] = f
+    else
+      local pos, neg = false, false
+      for _, vi in ipairs(f.v) do
+        local x = verts[vi][axis]
+        if x > eps then pos = true elseif x < -eps then neg = true end
+      end
+      if pos and neg then
+        local has, sym = {}, true
+        for _, vi in ipairs(f.v) do has[vi] = true end
+        for _, vi in ipairs(f.v) do
+          local x = verts[vi][axis]
+          if math.abs(x) > eps and not (twin[vi] and has[twin[vi]] and claimed[twin[vi]] == 1 and claimed[vi] == 1) then sym = false break end
+        end
+        for k = 1, sym and #f.v or 0 do
+          -- edges mirror onto edges, and one across the middle onto itself
+          local a, b = f.v[k], f.v[k % #f.v + 1]
+          local xa, xb = verts[a][axis], verts[b][axis]
+          if xa * xb < 0 and math.abs(xa) > eps and math.abs(xb) > eps and twin[a] ~= b then sym = false break end
+          local ta, tb = math.abs(xa) > eps and twin[a] or a, math.abs(xb) > eps and twin[b] or b
+          local ok = false
+          for j = 1, #f.v do if f.v[j] == tb and f.v[j % #f.v + 1] == ta then ok = true break end end
+          if not ok then sym = false break end
+        end
+        if sym then keep[#keep+1] = f; whole[#whole+1] = f
+        else
+          -- keep the + part of the face
+          local n = #f.v
+          local nv, nuv = {}, f.uv and {} or nil
+          for k = 1, n do
+            local a, b = f.v[k], f.v[k % n + 1]
+            local xa, xb = verts[a][axis], verts[b][axis]
+            if xa >= -eps then
+              nv[#nv+1] = a
+              if nuv then nuv[#nuv+1] = f.uv[k] end
+            end
+            if (xa > eps and xb < -eps) or (xa < -eps and xb > eps) then
+              local key = M.ekey(a, b)
+              local lo, hi = M.edgeVerts(key)
+              if not cuts[key] then
+                local P, Q = verts[lo], verts[hi]
+                local t = P[axis] / (P[axis] - Q[axis])
+                local p = add(P, scale(sub(Q, P), t))
+                p[axis] = 0
+                verts[#verts+1] = p
+                cuts[key] = #verts
+              end
+              nv[#nv+1] = cuts[key]
+              if nuv then nuv[#nuv+1] = cleanUV(lerp2(f.uv[k], f.uv[k % n + 1], xa / (xa - xb))) end
+            end
+          end
+          for _, p in ipairs(splitRepeats(nv, nuv)) do
+            if len(newell(verts, p.v)) > 1e-6 then
+              local s = fanStart(verts, p.v) or 1
+              local g = { v = rotated(p.v, s), uv = p.uv and rotated(p.uv, s), o = oi }
+              keep[#keep+1] = g; src[#src+1] = g
+            end
+          end
+        end
+      elseif pos then
+        keep[#keep+1] = f; src[#src+1] = f
+        for k, vi in ipairs(f.v) do plusEdge[M.ekey(vi, f.v[k % #f.v + 1])] = true end
+      elseif not neg then
+        flat[#flat+1] = f   -- lies in the middle plane
+      end
+    end
+  end
+  -- a wall in the middle would end up inside the model
+  for _, f in ipairs(flat) do
+    local inner = false
+    for k, vi in ipairs(f.v) do if plusEdge[M.ekey(vi, f.v[k % #f.v + 1])] then inner = true end end
+    if not inner then keep[#keep+1] = f end
+  end
+  -- faces kept in one piece still border on cut ones
+  for _, f in ipairs(whole) do
+    local n = #f.v
+    local nv, nuv = {}, f.uv and {} or nil
+    for k = 1, n do
+      local a, b = f.v[k], f.v[k % n + 1]
+      nv[#nv+1] = a
+      if nuv then nuv[#nuv+1] = f.uv[k] end
+      local c = cuts[M.ekey(a, b)]
+      if c then
+        nv[#nv+1] = c
+        if nuv then
+          local xa, xb = verts[a][axis], verts[b][axis]
+          nuv[#nuv+1] = cleanUV(lerp2(f.uv[k], f.uv[k % n + 1], xa / (xa - xb)))
+        end
+      end
+    end
+    f.v, f.uv = nv, nuv
   end
   mesh.faces = keep
-  -- snap near-center vertices onto the plane
-  for _, f in ipairs(mirrorSrc) do
-    for _, vi in ipairs(f.v) do
-      local p = mesh.verts[vi]
-      if math.abs(p[axis]) < 0.01 then p[axis] = 0 end
-    end
-  end
+  -- the kept faces reach over to the -X side: use their vertices there
   local mv = {}
+  for _, f in ipairs(whole) do
+    for _, vi in ipairs(f.v) do if verts[vi][axis] > eps then mv[vi] = twin[vi] end end
+  end
   local function mirrored(vi)
-    local p = mesh.verts[vi]
+    local p = verts[vi]
     if math.abs(p[axis]) < eps then return vi end
     if not mv[vi] then
       local q = { p[1], p[2], p[3] }
       q[axis] = -q[axis]
-      mesh.verts[#mesh.verts+1] = q
-      mv[vi] = #mesh.verts
+      verts[#verts+1] = q
+      mv[vi] = #verts
     end
     return mv[vi]
   end
-  local added = 0
-  for _, f in ipairs(mirrorSrc) do
+  for _, f in ipairs(src) do
     local g = { v = {}, o = f.o }
     local n = #f.v
     for k = n, 1, -1 do g.v[#g.v+1] = mirrored(f.v[k]) end
@@ -2296,11 +2951,872 @@ function M.symmetrize(mesh, oi, axis)
       g.uv = {}
       for k = n, 1, -1 do g.uv[#g.uv+1] = { f.uv[k][1], f.uv[k][2] } end
     end
+    -- the same first corner: a concave face still draws right
+    g.v = rotated(g.v, n)
+    if g.uv then g.uv = rotated(g.uv, n) end
     mesh.faces[#mesh.faces+1] = g
-    added = added + 1
+  end
+  M.cleanup(mesh)
+  return #src
+end
+
+-------------------------------------------------------------------------------
+-- more modeling operations (v0.8): bridge, dissolve, connect, solidify,
+-- array, edge slide, grow / shrink selection
+-------------------------------------------------------------------------------
+-- faces that share an edge with faces of `set` (or a vertex, by = "vert")
+function M.growSelection(mesh, sel, filter)
+  local vs = M.selectedVerts(mesh, sel)
+  local out = { verts = {}, edges = {}, faces = {} }
+  for vi in pairs(vs) do out.verts[vi] = true end
+  for fi, f in ipairs(mesh.faces) do
+    if not filter or filter(f) then
+      local n = #f.v
+      for k = 1, n do
+        local a, b = f.v[k], f.v[k % n + 1]
+        if vs[a] then out.faces[fi] = true end
+        if vs[a] or vs[b] then
+          out.verts[a] = true; out.verts[b] = true
+          out.edges[M.ekey(a, b)] = true
+        end
+      end
+    end
+  end
+  return out
+end
+
+-- drops everything that touches something unselected (or an open border)
+function M.shrinkSelection(mesh, sel, filter)
+  local out = { verts = {}, edges = {}, faces = {} }
+  local bad, use = {}, {}
+  for fi, f in ipairs(mesh.faces) do
+    if not filter or filter(f) then
+      local n = #f.v
+      for k = 1, n do
+        local a, b = f.v[k], f.v[k % n + 1]
+        local key = M.ekey(a, b)
+        use[key] = (use[key] or 0) + 1
+        if sel.mode == "vert" then
+          if not sel.verts[a] then bad[b] = true end
+          if not sel.verts[b] then bad[a] = true end
+        elseif sel.mode == "edge" then
+          if not sel.edges[key] then bad[a] = true; bad[b] = true end
+        elseif not sel.faces[fi] then bad[a] = true end
+      end
+    end
+  end
+  for key, c in pairs(use) do
+    if c == 1 then local a, b = M.edgeVerts(key); bad[a] = true; bad[b] = true end
+  end
+  for vi in pairs(sel.verts) do if not bad[vi] then out.verts[vi] = true end end
+  for key in pairs(sel.edges) do
+    local a, b = M.edgeVerts(key)
+    if not bad[a] and not bad[b] then out.edges[key] = true end
+  end
+  for fi in pairs(sel.faces) do
+    local ok = mesh.faces[fi] ~= nil
+    if ok then for _, vi in ipairs(mesh.faces[fi].v) do if bad[vi] then ok = false break end end end
+    if ok then out.faces[fi] = true end
+  end
+  return out
+end
+
+-- directed edges (list of {a, b}) joined into chains; every chain is
+-- { v = {...}, closed = bool }. nil when they branch or clash.
+local function chainsOf(dirs)
+  local nxt, prev, order = {}, {}, {}
+  for _, e in ipairs(dirs) do
+    if nxt[e[1]] or prev[e[2]] then return nil end
+    nxt[e[1]] = e[2]; prev[e[2]] = e[1]
+    order[#order+1] = e[1]
+  end
+  table.sort(order)
+  local seen, chains = {}, {}
+  for pass = 1, 2 do
+    for _, s in ipairs(order) do
+      if not seen[s] and (pass == 2 or not prev[s]) then
+        local c = { v = {}, closed = false }
+        local cur = s
+        while cur and not seen[cur] do
+          seen[cur] = true
+          c.v[#c.v+1] = cur
+          cur = nxt[cur]
+        end
+        c.closed = cur == s
+        chains[#chains+1] = c
+      end
+    end
+  end
+  return chains
+end
+
+-- Bridge: joins two open edge loops (or two open edge chains) with faces, or
+-- two separate patches of faces, which become the ends of a tunnel / tube.
+-- opts = { segs, twist }. Returns the new faces, or nil and the reason.
+function M.bridge(mesh, sel, filter, opts)
+  opts = opts or {}
+  local segs = math.max(1, math.floor(opts.segs or 1))
+  local dirs, o = {}, nil
+  local remove
+  local half = {}
+  for fi, f in ipairs(mesh.faces) do
+    if not filter or filter(f) then
+      local n = #f.v
+      for k = 1, n do
+        local a, b = f.v[k], f.v[k % n + 1]
+        local key = a * EK + b
+        half[key] = half[key] or {}
+        table.insert(half[key], fi)
+      end
+    end
+  end
+  local function fromFaces(set)
+    local hs = {}
+    for fi in pairs(set) do
+      local f = mesh.faces[fi]
+      for k = 1, #f.v do hs[f.v[k] * EK + f.v[k % #f.v + 1]] = true end
+    end
+    local list = {}
+    for key in pairs(hs) do list[#list+1] = key end
+    table.sort(list)
+    for _, key in ipairs(list) do
+      local a, b = key // EK, key % EK
+      if not hs[b * EK + a] then dirs[#dirs+1] = { a, b } end
+    end
+    remove = set
+  end
+  if sel.mode == "face" then
+    local set = {}
+    for fi in pairs(sel.faces) do if mesh.faces[fi] then set[fi] = true; o = mesh.faces[fi].o end end
+    if not next(set) then return nil, "Select two faces (or two open edge loops) to bridge" end
+    fromFaces(set)
+  else
+    local open, solid = {}, false
+    local list = {}
+    for key in pairs(sel.edges) do list[#list+1] = key end
+    table.sort(list)
+    for _, key in ipairs(list) do
+      local a, b = M.edgeVerts(key)
+      local h1, h2 = half[a * EK + b], half[b * EK + a]
+      if h1 and h2 then solid = true
+      elseif h1 and #h1 == 1 then open[#open+1] = { b, a }; o = mesh.faces[h1[1]].o
+      elseif h2 and #h2 == 1 then open[#open+1] = { a, b }; o = mesh.faces[h2[1]].o end
+    end
+    if solid then
+      -- loops around faces of a closed shape: those faces make way
+      local set, covered = {}, {}
+      for fi, f in ipairs(mesh.faces) do
+        if not filter or filter(f) then
+          local all = true
+          for k = 1, #f.v do if not sel.edges[M.ekey(f.v[k], f.v[k % #f.v + 1])] then all = false break end end
+          if all then
+            set[fi] = true; o = f.o
+            for k = 1, #f.v do covered[M.ekey(f.v[k], f.v[k % #f.v + 1])] = true end
+          end
+        end
+      end
+      for _, key in ipairs(list) do if not covered[key] then return nil, "Bridge needs open edges, or the outlines of two faces" end end
+      local c = 0
+      for _ in pairs(set) do c = c + 1 end
+      if c ~= 2 then return nil, "Bridge needs open edges, or the outlines of two faces" end
+      fromFaces(set)
+    else dirs = open end
+  end
+  local chains = chainsOf(dirs)
+  if not chains then return nil, "The two parts touch each other or branch" end
+  if #chains ~= 2 then return nil, "Select exactly two loops to bridge (found " .. #chains .. ")" end
+  local A, B = chains[1], chains[2]
+  if A.closed ~= B.closed then return nil, "One loop is closed, the other is not" end
+  -- the second loop runs the other way in the new faces
+  local bv = {}
+  for k = #B.v, 1, -1 do bv[#bv+1] = B.v[k] end
+  local av = A.v
+  local na, nb = #av, #bv
+  local verts = mesh.verts
+  local off = 0
+  if A.closed then
+    -- start where the two loops are closest to each other
+    local best = math.huge
+    for s = 0, nb - 1 do
+      local d = 0
+      for i = 0, math.max(na, nb) - 1 do
+        local p = verts[av[(na >= nb and i or i * na // nb) % na + 1]]
+        local q = verts[bv[((nb > na and i or i * nb // na) + s) % nb + 1]]
+        local e = sub(p, q)
+        d = d + dot(e, e)
+      end
+      if d < best - 1e-6 then best, off = d, s end
+    end
+    off = off + math.floor(opts.twist or 0)
+  end
+  local ea, eb = A.closed and na or na - 1, A.closed and nb or nb - 1
+  local function a(i) return av[i % na + 1] end
+  local function b(j) return bv[(j + off) % nb + 1] end
+  local nv0 = #verts
+  -- rows of vertices between the two loops (same number of corners only)
+  local rows = {}
+  if ea == eb then
+    rows[0], rows[segs] = {}, {}
+    for i = 0, na - 1 do rows[0][i] = a(i); rows[segs][i] = b(i) end
+    for r = 1, segs - 1 do
+      rows[r] = {}
+      for i = 0, na - 1 do
+        local p, q = verts[a(i)], verts[b(i)]
+        verts[#verts+1] = add(p, scale(sub(q, p), r / segs))
+        rows[r][i] = #verts
+      end
+    end
+  end
+  local oldFaces = mesh.faces
+  if remove then
+    local keep = {}
+    for fi, f in ipairs(mesh.faces) do if not remove[fi] then keep[#keep+1] = f end end
+    mesh.faces = keep
+  else
+    mesh.faces = {}
+    for fi, f in ipairs(oldFaces) do mesh.faces[fi] = f end
+  end
+  local added = {}
+  local function face(ids)
+    for _, fi in ipairs(addPoly(mesh, ids, nil, o or 1)) do added[fi] = true end
+  end
+  if ea == eb then
+    for i = 0, ea - 1 do
+      local j = (i + 1) % na
+      for r = 0, segs - 1 do face({ rows[r][i], rows[r][j], rows[r + 1][j], rows[r + 1][i] }) end
+    end
+  else
+    local i, j = 0, 0
+    while i < ea or j < eb do
+      local ti, tj = (i + 1) * eb, (j + 1) * ea
+      if ti == tj then face({ a(i), a(i + 1), b(j + 1), b(j) }); i, j = i + 1, j + 1
+      elseif ti < tj then face({ a(i), a(i + 1), b(j) }); i = i + 1
+      else face({ a(i), b(j + 1), b(j) }); j = j + 1 end
+    end
+  end
+  -- loops that sit on each other's faces leave no room for new ones
+  local dirUse, clash = {}, false
+  for fi, f in ipairs(mesh.faces) do
+    if not filter or filter(f) then
+      for k = 1, #f.v do
+        local key = f.v[k] * EK + f.v[k % #f.v + 1]
+        if dirUse[key] and (added[fi] or added[dirUse[key]]) then clash = true end
+        dirUse[key] = fi
+      end
+      if added[fi] and len(newell(verts, f.v)) < 1e-6 then clash = true end
+    end
+  end
+  if clash then
+    mesh.faces = oldFaces
+    for vi = #verts, nv0 + 1, -1 do verts[vi] = nil end
+    return nil, "Those loops are joined by faces already (for a tunnel, inset the faces first)"
   end
   M.cleanup(mesh)
   return added
+end
+
+-- signed area of a UV polygon
+local function uvArea(uv)
+  local a = 0
+  for k = 1, #uv do
+    local p, q = uv[k], uv[k % #uv + 1]
+    a = a + p[1] * q[2] - q[1] * p[2]
+  end
+  return a / 2
+end
+
+-- joins all faces of a group (list of face indices) into one polygon.
+-- Returns ids, uv (nil when the pieces do not continue each other on the
+-- texture), or nothing when the outline is not one simple loop.
+local function groupOutline(mesh, group)
+  local hs, uvAt, sameUV = {}, {}, true
+  local area = 0
+  local total = { 0, 0, 0 }
+  for _, fi in ipairs(group) do
+    local f = mesh.faces[fi]
+    local n = #f.v
+    total = add(total, newell(mesh.verts, f.v))
+    if not f.uv then sameUV = false else area = area + uvArea(f.uv) end
+    for k = 1, n do
+      local a, b = f.v[k], f.v[k % n + 1]
+      if hs[a * EK + b] then return nil end
+      hs[a * EK + b] = true
+      if f.uv then
+        local u = uvAt[a]
+        if not u then uvAt[a] = f.uv[k]
+        elseif math.abs(u[1] - f.uv[k][1]) > 1e-3 or math.abs(u[2] - f.uv[k][2]) > 1e-3 then sameUV = false end
+      end
+    end
+  end
+  local dirs = {}
+  for key in pairs(hs) do
+    local a, b = key // EK, key % EK
+    if not hs[b * EK + a] then dirs[#dirs+1] = { a, b } end
+  end
+  table.sort(dirs, function(p, q) if p[1] ~= q[1] then return p[1] < q[1] end return p[2] < q[2] end)
+  local chains = chainsOf(dirs)
+  if not chains or #chains ~= 1 or not chains[1].closed or #chains[1].v < 3 then return nil end
+  local ids = chains[1].v
+  -- folded onto itself: no sensible polygon
+  if dot(newell(mesh.verts, ids), total) <= 1e-9 then return nil end
+  local uv
+  if sameUV then
+    uv = {}
+    for k, vi in ipairs(ids) do uv[k] = { uvAt[vi][1], uvAt[vi][2] } end
+    if math.abs(uvArea(uv) - area) > 1e-3 * math.max(1, math.abs(area)) then uv = nil end
+  end
+  return ids, uv
+end
+
+-- Dissolve edges: the faces on both sides become one; vertices that are left
+-- in the middle of a straight edge go too. Returns how many edges went.
+-- `corners` (optional set of vertices): these are removed as well.
+function M.dissolve(mesh, edgeSet, filter, corners)
+  local backup = M.copy(mesh)
+  local edgeFaces = M.topology(mesh, filter)
+  local parent = {}
+  local function find(x)
+    while parent[x] and parent[x] ~= x do x = parent[x] end
+    return x
+  end
+  local ends, list = {}, {}
+  for key in pairs(edgeSet) do list[#list+1] = key end
+  table.sort(list)
+  for _, key in ipairs(list) do
+    local fs = edgeFaces[key]
+    if fs and #fs == 2 and fs[1] ~= fs[2] then
+      local a, b = find(fs[1]), find(fs[2])
+      if a ~= b then parent[b] = a end
+      parent[a] = parent[a] or a
+      local x, y = M.edgeVerts(key)
+      ends[x] = true; ends[y] = true
+    end
+  end
+  local groups, roots = {}, {}
+  for fi = 1, #mesh.faces do
+    if parent[fi] then
+      local r = find(fi)
+      if not groups[r] then groups[r] = {}; roots[#roots+1] = r end
+      table.insert(groups[r], fi)
+    end
+  end
+  local gone, new, done = {}, {}, 0
+  for _, r in ipairs(roots) do
+    local ids, uv = groupOutline(mesh, groups[r])
+    if ids and fanStart(mesh.verts, ids) then
+      for _, fi in ipairs(groups[r]) do gone[fi] = true end
+      new[#new+1] = { ids = ids, uv = uv, o = mesh.faces[r].o }
+      done = done + 1
+    end
+  end
+  local before = 0
+  for _ in pairs(edgeFaces) do before = before + 1 end
+  -- vertices with two edges left: on a straight line (or asked for)
+  local keep = {}
+  for fi, f in ipairs(mesh.faces) do if not gone[fi] then keep[#keep+1] = f end end
+  local polys = {}
+  for _, f in ipairs(keep) do if not filter or filter(f) then polys[#polys+1] = { ids = f.v, uv = f.uv, f = f } end end
+  for _, g in ipairs(new) do polys[#polys+1] = g end
+  local nb, exists = {}, {}
+  for _, p in ipairs(polys) do
+    local n = #p.ids
+    for k = 1, n do
+      local vi = p.ids[k]
+      exists[M.ekey(vi, p.ids[k % n + 1])] = true
+      if ends[vi] or (corners and corners[vi]) then
+        nb[vi] = nb[vi] or { n = 0, list = {}, polys = {} }
+        local t = nb[vi]
+        for _, x in ipairs({ p.ids[(k - 2) % n + 1], p.ids[k % n + 1] }) do
+          if not t[x] then t[x] = true; t.n = t.n + 1; t.list[#t.list+1] = x end
+        end
+        t.polys[#t.polys+1] = p
+      end
+    end
+  end
+  local cand = {}
+  for vi in pairs(nb) do cand[#cand+1] = vi end
+  table.sort(cand)
+  local removed = 0
+  for _, vi in ipairs(cand) do
+    local t = nb[vi]
+    if t.n == 2 then
+      local d1 = norm(sub(mesh.verts[t.list[1]], mesh.verts[vi]))
+      local d2 = norm(sub(mesh.verts[t.list[2]], mesh.verts[vi]))
+      local straight = dot(d1, d2) < -0.9999
+      local ok = straight or (corners and corners[vi]) or (ends[vi] and not corners)
+      for _, p in ipairs(t.polys) do
+        if #p.ids <= 3 then ok = false
+        elseif ok then
+          local rest = {}
+          for _, x in ipairs(p.ids) do if x ~= vi then rest[#rest+1] = x end end
+          if dot(newell(mesh.verts, rest), newell(mesh.verts, p.ids)) <= 1e-9 then ok = false end
+        end
+      end
+      -- the two neighbours must not be joined already
+      if ok and exists[M.ekey(t.list[1], t.list[2])] then ok = false end
+      if ok then
+        exists[M.ekey(t.list[1], t.list[2])] = true
+        for _, p in ipairs(t.polys) do
+          for k, x in ipairs(p.ids) do
+            if x == vi then
+              table.remove(p.ids, k)
+              if p.uv then table.remove(p.uv, k) end
+              break
+            end
+          end
+        end
+        -- the neighbours now see each other
+        for i = 1, 2 do
+          local q, other = nb[t.list[i]], t.list[3 - i]
+          if q then
+            q[vi] = nil
+            q[other] = true
+            for j, x in ipairs(q.list) do if x == vi then q.list[j] = other end end
+          end
+        end
+        removed = removed + 1
+      end
+    end
+  end
+  if done == 0 and removed == 0 then return 0 end
+  -- two faces on the same corners would be left: rather leave it all alone
+  local sets = {}
+  for _, p in ipairs(polys) do
+    local ids = {}
+    for k, vi in ipairs(p.ids) do ids[k] = vi end
+    table.sort(ids)
+    local key = table.concat(ids, ",")
+    if sets[key] then mesh.faces = backup.faces; return 0 end
+    sets[key] = true
+  end
+  mesh.faces = {}
+  for _, f in ipairs(keep) do
+    if (not filter or filter(f)) and #f.v > 3 then
+      local s = fanStart(mesh.verts, f.v)
+      if s and s ~= 1 then f.v, f.uv = rotated(f.v, s), f.uv and rotated(f.uv, s) end
+    end
+    mesh.faces[#mesh.faces+1] = f
+  end
+  local out = {}
+  for _, g in ipairs(new) do
+    local s = fanStart(mesh.verts, g.ids) or 1
+    mesh.faces[#mesh.faces+1] = { v = rotated(g.ids, s), uv = g.uv and rotated(g.uv, s), o = g.o }
+    out[#mesh.faces] = true
+  end
+  M.cleanup(mesh)
+  return done + removed, out
+end
+
+-- Dissolve vertices: the faces around each become one face
+function M.dissolveVerts(mesh, set, filter)
+  local edges = {}
+  for _, key in ipairs(M.edgeList(mesh, filter)) do
+    local a, b = M.edgeVerts(key)
+    if set[a] or set[b] then edges[key] = true end
+  end
+  -- a vertex with two edges only leaves the outline; the others take their edges along
+  local edgeFaces, vertEdges = M.topology(mesh, filter)
+  for vi in pairs(set) do
+    if vertEdges[vi] and #vertEdges[vi] == 2 then
+      for _, key in ipairs(vertEdges[vi]) do
+        local a, b = M.edgeVerts(key)
+        local other = a == vi and b or a
+        if not (set[other] and vertEdges[other] and #vertEdges[other] > 2) then edges[key] = nil end
+      end
+    end
+  end
+  return M.dissolve(mesh, edges, filter, set)
+end
+
+-- cuts face fi from corner i to corner j; the new face goes to the end.
+-- Returns nil when the cut would not lie inside the face.
+local function splitFace(mesh, fi, i, j)
+  local f = mesh.faces[fi]
+  local n = #f.v
+  if i > j then i, j = j, i end
+  if j - i < 2 or (i == 1 and j == n) then return nil end
+  local P, Q = { v = {}, uv = f.uv and {}, o = f.o }, { v = {}, uv = f.uv and {}, o = f.o }
+  for k = i, j do P.v[#P.v+1] = f.v[k]; if P.uv then P.uv[#P.uv+1] = { f.uv[k][1], f.uv[k][2] } end end
+  for k = j, i + n do
+    local m = (k - 1) % n + 1
+    Q.v[#Q.v+1] = f.v[m]; if Q.uv then Q.uv[#Q.uv+1] = { f.uv[m][1], f.uv[m][2] } end
+  end
+  local N = newell(mesh.verts, f.v)
+  local small = 1e-6 * dot(N, N)
+  for _, g in ipairs({ P, Q }) do
+    if dot(newell(mesh.verts, g.v), N) <= small then return nil end
+    local s = fanStart(mesh.verts, g.v)
+    if not s then return nil end
+    g.v, g.uv = rotated(g.v, s), g.uv and rotated(g.uv, s)
+  end
+  mesh.faces[fi] = P
+  mesh.faces[#mesh.faces+1] = Q
+  return #mesh.faces
+end
+
+local function indexOf(list, x) for k, v in ipairs(list) do if v == x then return k end end end
+
+-- Connect vertices (J): a new edge between selected vertices of the same
+-- face. Two vertices further apart are joined by a straight cut across the
+-- faces between them. UVs are cut too: painted pixels stay.
+-- Returns the set of new edges, or nil and the reason.
+function M.connect(mesh, set, filter)
+  local ids = {}
+  for vi in pairs(set) do if mesh.verts[vi] then ids[#ids+1] = vi end end
+  table.sort(ids)
+  if #ids < 2 then return nil, "Select two or more vertices to connect" end
+  local new, exists = {}, {}
+  for _, key in ipairs(M.edgeList(mesh, filter)) do exists[key] = true end
+  local nf = #mesh.faces
+  local stack = {}
+  for fi = 1, nf do if not filter or filter(mesh.faces[fi]) then stack[#stack+1] = fi end end
+  while #stack > 0 do
+    local fi = table.remove(stack)
+    local f = mesh.faces[fi]
+    local at = {}
+    for k, vi in ipairs(f.v) do if set[vi] then at[#at+1] = k end end
+    if #at >= 2 then
+      for i = 1, #at do
+        local p, q = at[i], at[i % #at + 1]
+        local a, b = f.v[p], f.v[q]
+        if not exists[M.ekey(a, b)] then
+          local gi = splitFace(mesh, fi, p, q)
+          if gi then
+            new[M.ekey(a, b)] = true; exists[M.ekey(a, b)] = true
+            stack[#stack+1] = fi; stack[#stack+1] = gi
+            break
+          end
+        end
+      end
+    end
+  end
+  if next(new) then return new end
+  if #ids > 2 then return nil, "No face has two of those vertices with room for an edge" end
+
+  -- a cut across several faces, along the plane through both vertices
+  local a, b = ids[1], ids[2]
+  local pa, pb = mesh.verts[a], mesh.verts[b]
+  local nsum = { 0, 0, 0 }
+  for _, f in ipairs(mesh.faces) do
+    if not filter or filter(f) then
+      for _, vi in ipairs(f.v) do if vi == a or vi == b then nsum = add(nsum, M.faceNormal(mesh, f)) end end
+    end
+  end
+  if exists[M.ekey(a, b)] then return nil, "Those vertices are connected already" end
+  local pn = cross(sub(pb, pa), nsum)
+  if len(pn) < 1e-6 then return nil, "No clear way between those vertices" end
+  pn = norm(pn)
+  local function side(p) return dot(sub(p, pa), pn) end
+  local work = M.copy(mesh)
+  local cur, seenF = a, {}
+  local dir = norm(sub(pb, pa))
+  for _ = 1, 400 do
+    local best
+    for fi, f in ipairs(work.faces) do
+      if (not filter or filter(f)) and not seenF[fi] then
+        local at = indexOf(f.v, cur)
+        if at then
+          local n = #f.v
+          local goal = indexOf(f.v, b)
+          if goal then best = { fi = fi, at = at, to = goal, score = math.huge } break end
+          for k = 1, n do
+            local j = k % n + 1
+            local p, q = work.verts[f.v[k]], work.verts[f.v[j]]
+            local d1, d2 = side(p), side(q)
+            local c
+            if math.abs(d1) < 1e-4 then
+              if k ~= at then c = { fi = fi, at = at, to = k, p = p } end
+            elseif math.abs(d2) >= 1e-4 and d1 * d2 < 0 and k ~= at and j ~= at then
+              local t = d1 / (d1 - d2)
+              c = { fi = fi, at = at, edge = { f.v[k], f.v[j] }, t = t, p = add(p, scale(sub(q, p), t)) }
+            end
+            if c then
+              local step = sub(c.p, work.verts[cur])
+              c.score = dot(norm(step), dir)
+              -- the first step heads for the target, later ones just go on
+              if (cur ~= a or c.score > 1e-3) and (not best or c.score > best.score + 1e-9) then best = c end
+            end
+          end
+        end
+      end
+    end
+    if not best then return nil, "No clear way between those vertices" end
+    local target = best.to and work.faces[best.fi].v[best.to]
+    if best.edge then
+      work.verts[#work.verts+1] = { best.p[1], best.p[2], best.p[3] }
+      target = #work.verts
+      for _, f in ipairs(work.faces) do
+        local n = #f.v
+        for k = 1, n do
+          local x, y = f.v[k], f.v[k % n + 1]
+          local t = (x == best.edge[1] and y == best.edge[2]) and best.t
+            or (x == best.edge[2] and y == best.edge[1]) and 1 - best.t
+          if t then
+            table.insert(f.v, k + 1, target)
+            if f.uv then table.insert(f.uv, k + 1, cleanUV(lerp2(f.uv[k], f.uv[k % n + 1], t))) end
+            break
+          end
+        end
+      end
+    end
+    local f = work.faces[best.fi]
+    local i, j = indexOf(f.v, cur), indexOf(f.v, target)
+    local n = #f.v
+    seenF[best.fi] = true
+    if math.abs(i - j) ~= 1 and math.abs(i - j) ~= n - 1 then
+      local gi = not exists[M.ekey(cur, target)] and splitFace(work, best.fi, i, j)
+      if not gi then return nil, "No clear way between those vertices" end
+      seenF[gi] = true
+    end
+    new[M.ekey(cur, target)] = true
+    cur = target
+    if cur == b then
+      mesh.verts, mesh.faces = work.verts, work.faces
+      return new
+    end
+  end
+  return nil, "No clear way between those vertices"
+end
+
+-- Solidify: gives open surfaces a thickness. Works on every connected piece
+-- that contains one of the faces and has open edges; the outside stays where
+-- it is (with its painting), the inside is new. Returns the new faces.
+function M.solidify(mesh, faceSet, t, filter)
+  local edgeFaces = M.topology(mesh, filter)
+  local list = {}
+  for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
+  table.sort(list)
+  local seen, added, why = {}, {}, "Those faces are closed already: Solidify is for open surfaces"
+  for _, root in ipairs(list) do
+    if not seen[root] and (not filter or filter(mesh.faces[root])) then
+      local piece, stack = {}, { root }
+      seen[root] = true
+      local open, bad = {}, false
+      while #stack > 0 do
+        local fi = table.remove(stack)
+        piece[#piece+1] = fi
+        local f = mesh.faces[fi]
+        for k = 1, #f.v do
+          local a, b = f.v[k], f.v[k % #f.v + 1]
+          local fs = edgeFaces[M.ekey(a, b)]
+          if #fs == 1 then open[#open+1] = { a, b }
+          elseif #fs > 2 then bad = true
+          else
+            local gi = fs[1] == fi and fs[2] or fs[1]
+            local g = mesh.faces[gi]
+            local i = indexOf(g.v, a)
+            if g.v[i % #g.v + 1] == b then bad = true end
+            if not seen[gi] then seen[gi] = true; stack[#stack+1] = gi end
+          end
+        end
+      end
+      if bad then why = "Some faces there are flipped or overlap: fix the normals first (N)"
+      elseif #open > 0 then
+        table.sort(piece)
+        -- every vertex moves so that all its faces end up t further in
+        local normals = {}
+        for _, fi in ipairs(piece) do
+          local N = M.faceNormal(mesh, mesh.faces[fi])
+          for _, vi in ipairs(mesh.faces[fi].v) do
+            local l = normals[vi] or {}
+            normals[vi] = l
+            local known = false
+            for _, m in ipairs(l) do if dot(m, N) > 0.999 then known = true end end
+            if not known and len(N) > 0.5 then l[#l+1] = N end
+          end
+        end
+        local inner = {}
+        for vi, l in pairs(normals) do inner[#inner+1] = vi end
+        table.sort(inner)
+        local dup = {}
+        for _, vi in ipairs(inner) do
+          local s = { 0, 0, 0 }
+          for _, m in ipairs(normals[vi]) do s = add(s, m) end
+          s = norm(s)
+          local d = 0
+          for _, m in ipairs(normals[vi]) do d = d + dot(s, m) / #normals[vi] end
+          local q = add(mesh.verts[vi], scale(s, -t / math.max(0.35, d)))
+          for k = 1, 3 do
+            local r = math.floor(q[k] * 2 + 0.5) / 2
+            if math.abs(q[k] - r) < 1e-6 then q[k] = r end
+          end
+          mesh.verts[#mesh.verts+1] = q
+          dup[vi] = #mesh.verts
+        end
+        for _, fi in ipairs(piece) do
+          local f = mesh.faces[fi]
+          local g = { v = {}, o = f.o }
+          -- same first corner, other way round
+          g.v[1] = dup[f.v[1]]
+          for k = #f.v, 2, -1 do g.v[#g.v+1] = dup[f.v[k]] end
+          mesh.faces[#mesh.faces+1] = g
+          added[#mesh.faces] = true
+        end
+        local o = mesh.faces[piece[1]].o
+        for _, e in ipairs(open) do
+          mesh.faces[#mesh.faces+1] = { v = { e[2], e[1], dup[e[1]], dup[e[2]] }, o = o }
+          added[#mesh.faces] = true
+        end
+      end
+    end
+  end
+  if not next(added) then return nil, why end
+  return added
+end
+
+-- Array: count - 1 more copies of the faces, each moved by `off` from the one
+-- before. The copies share the texture spots (paint one, all change).
+-- Returns the set of new faces.
+function M.array(mesh, faceSet, count, off)
+  local list = {}
+  for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
+  table.sort(list)
+  local added = {}
+  for i = 1, count - 1 do
+    local dup = {}
+    for _, fi in ipairs(list) do
+      local f = mesh.faces[fi]
+      local g = { v = {}, o = f.o }
+      for k, vi in ipairs(f.v) do
+        if not dup[vi] then
+          local v = mesh.verts[vi]
+          mesh.verts[#mesh.verts+1] = { v[1] + off[1] * i, v[2] + off[2] * i, v[3] + off[3] * i }
+          dup[vi] = #mesh.verts
+        end
+        g.v[k] = dup[vi]
+      end
+      if f.uv then
+        g.uv = {}
+        for k, uv in ipairs(f.uv) do g.uv[k] = { uv[1], uv[2] } end
+      end
+      mesh.faces[#mesh.faces+1] = g
+      added[#mesh.faces] = true
+    end
+  end
+  return added
+end
+
+-- Edge slide (G G): selected edges move along the edges that lead away from
+-- them on either side. Returns a rig for M.slideTo, or nil and the reason.
+-- rig.items[vertex] = { p, [1] = left target, [2] = right target }, where a
+-- target is { p = position, uvs = { { from = uv, d = shift }, ... } }.
+function M.slideRig(mesh, edgeSet, filter)
+  local edgeFaces, vertEdges = M.topology(mesh, filter)
+  local at, list = {}, {}
+  for key in pairs(edgeSet) do if edgeFaces[key] then list[#list+1] = key end end
+  table.sort(list)
+  if #list == 0 then return nil, "Select edges to slide" end
+  for _, key in ipairs(list) do
+    local a, b = M.edgeVerts(key)
+    for _, vi in ipairs({ a, b }) do
+      at[vi] = at[vi] or {}
+      table.insert(at[vi], key)
+      if #at[vi] > 2 then return nil, "Edge Slide needs a simple chain of edges, not a crossing" end
+    end
+  end
+  local dirOf = {}
+  for _, s in ipairs(list) do
+    if not dirOf[s] then
+      local a, b = M.edgeVerts(s)
+      dirOf[s] = { a, b }
+      local queue = { s }
+      while #queue > 0 do
+        local e = table.remove(queue)
+        local d = dirOf[e]
+        for side = 1, 2 do
+          for _, g in ipairs(at[d[side]]) do
+            if not dirOf[g] then
+              local x, y = M.edgeVerts(g)
+              local other = x == d[side] and y or x
+              dirOf[g] = side == 2 and { d[2], other } or { other, d[1] }
+              queue[#queue+1] = g
+            end
+          end
+        end
+      end
+    end
+  end
+  local items = {}
+  local function offer(vi, side, f, kn)
+    local x = f.v[kn]
+    if edgeSet[M.ekey(vi, x)] then return end
+    local it = items[vi]
+    if it[side] then return end
+    local t = { p = { mesh.verts[x][1], mesh.verts[x][2], mesh.verts[x][3] }, uvs = {} }
+    -- the faces along that edge say which way the painting moves
+    for _, gi in ipairs(edgeFaces[M.ekey(vi, x)]) do
+      local g = mesh.faces[gi]
+      if g.uv then
+        local a, b = g.uv[indexOf(g.v, vi)], g.uv[indexOf(g.v, x)]
+        t.uvs[#t.uvs+1] = { from = { a[1], a[2] }, d = { b[1] - a[1], b[2] - a[2] } }
+      end
+    end
+    it[side] = t
+  end
+  for vi in pairs(at) do local p = mesh.verts[vi]; items[vi] = { p = { p[1], p[2], p[3] } } end
+  for _, key in ipairs(list) do
+    local a, b = dirOf[key][1], dirOf[key][2]
+    for _, fi in ipairs(edgeFaces[key]) do
+      local f = mesh.faces[fi]
+      local n = #f.v
+      for k = 1, n do
+        local j = k % n + 1
+        if f.v[k] == a and f.v[j] == b then
+          offer(a, 1, f, (k - 2) % n + 1); offer(b, 1, f, j % n + 1)
+        elseif f.v[k] == b and f.v[j] == a then
+          offer(b, 2, f, (k - 2) % n + 1); offer(a, 2, f, j % n + 1)
+        end
+      end
+    end
+  end
+  local rig = { items = items, uvs = {}, can = { false, false } }
+  for _, it in pairs(items) do
+    for s = 1, 2 do if it[s] then rig.can[s] = true end end
+  end
+  if not rig.can[1] and not rig.can[2] then return nil, "Those edges have nothing to slide along" end
+  -- texture corners that move along: all that sit on the reference corner
+  for fi, f in ipairs(mesh.faces) do
+    if f.uv then
+      for k, vi in ipairs(f.v) do
+        if items[vi] then rig.uvs[#rig.uvs+1] = { fi = fi, k = k, vi = vi, uv = { f.uv[k][1], f.uv[k][2] } } end
+      end
+    end
+  end
+  return rig
+end
+
+-- t from -1 (all the way right) to 1 (left); px (optional): the same distance
+-- in units for every vertex instead of the same fraction
+function M.slideTo(mesh, rig, t, px)
+  local side = t >= 0 and 1 or 2
+  local frac = {}
+  for vi, it in pairs(rig.items) do
+    local g = it[side]
+    local u = 0
+    if g then
+      u = math.abs(t)
+      if px then
+        local l = len(sub(g.p, it.p))
+        u = l > 1e-9 and math.min(1, px / l) or 0
+      end
+      u = math.min(u, 0.98)
+      mesh.verts[vi] = add(it.p, scale(sub(g.p, it.p), u))
+    else
+      mesh.verts[vi] = { it.p[1], it.p[2], it.p[3] }
+    end
+    frac[vi] = u
+  end
+  for _, c in ipairs(rig.uvs) do
+    local g = rig.items[c.vi][side]
+    local uv = { c.uv[1], c.uv[2] }
+    for _, r in ipairs(g and g.uvs or {}) do
+      if math.abs(r.from[1] - uv[1]) < 1e-3 and math.abs(r.from[2] - uv[2]) < 1e-3 then
+        uv = cleanUV { uv[1] + r.d[1] * frac[c.vi], uv[2] + r.d[2] * frac[c.vi] }
+        break
+      end
+    end
+    mesh.faces[c.fi].uv[c.k] = uv
+  end
 end
 
 -- texel <-> 3D mapping of a face (affine, from its first non-degenerate
