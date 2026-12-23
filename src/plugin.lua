@@ -9,6 +9,7 @@
 local Panel
 local plugin_
 local loadedBuild
+local reopenTimer
 
 -- build signature from file sizes: app.fs needs no file-access prompt
 -- (io.open would make Aseprite ask for permission)
@@ -45,9 +46,13 @@ end
 checkUpdate = function()
   local b = readBuild()
   if not b or b == loadedBuild then return false end
-  local wasOpen = Panel and Panel.isOpen and Panel.isOpen()
-  if wasOpen then pcall(Panel.close) end
-  if loadModules() and wasOpen then pcall(Panel.open) end
+  -- the old panel stays as it is when the new files do not load
+  local old = Panel
+  if not loadModules() then return false end
+  if old and old.isOpen and old.isOpen() then
+    pcall(old.close)
+    pcall(Panel.open)
+  end
   return true
 end
 
@@ -77,6 +82,7 @@ function init(plugin)
         if app.sprite and Panel and not Panel.isOpen() then pcall(Panel.open) end
       end
     end }
+    reopenTimer = t
     t:start()
   end
 
@@ -106,6 +112,7 @@ function init(plugin)
 end
 
 function exit(plugin)
+  if reopenTimer then pcall(function() reopenTimer:stop() end) end
   -- remember whether the panel was open, to bring it back next time
   pcall(function() plugin.preferences.reopen = (Panel and Panel.isOpen and Panel.isOpen()) and true or false end)
   if Panel then pcall(Panel.close) end
