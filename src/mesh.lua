@@ -1170,14 +1170,49 @@ end
 function M.projectFace(mesh, f)
   local n = M.faceNormal(mesh, f)
   local ua, va
-  if math.abs(n[2]) > 0.7071 then
-    ua = { 1, 0, 0 }
-    va = n[2] > 0 and { 0, 0, 1 } or { 0, 0, -1 }
+  local steep = math.abs(n[2])
+  -- how much of the outline runs along the pixel grid with this u axis
+  local function aligned(u, v)
+    local sum, c = 0, #f.v
+    for k = 1, c do
+      local e = sub(mesh.verts[f.v[k % c + 1]], mesh.verts[f.v[k]])
+      local l = len(e)
+      if l > 1e-6 and math.min(math.abs(dot(e, u)), math.abs(dot(e, v))) < 2e-3 * l then sum = sum + l end
+    end
+    return sum
+  end
+  -- walls and slopes: "up" on the texture is up the face
+  local function slope()
+    local u = norm(cross({ 0, 1, 0 }, n))
+    return u, scale(norm(cross(n, u)), -1)
+  end
+  if steep > 0.95 then
+    -- floors and ceilings: like seen from above (world X to the right)
+    ua = norm(sub({ 1, 0, 0 }, scale(n, n[1])))
+    va = scale(cross(n, ua), -1)
+    if aligned(ua, va) < 1e-3 then
+      local su, sv
+      if steep < 0.9999 then su, sv = slope() end
+      if su and aligned(su, sv) > 0 then ua, va = su, sv
+      elseif steep >= 0.9999 then
+        -- turned in the plane: line up with the longest edge
+        local best, bl = nil, 1e-3
+        for k = 1, #f.v do
+          local e = sub(mesh.verts[f.v[k % #f.v + 1]], mesh.verts[f.v[k]])
+          if len(e) > bl + 1e-3 then best, bl = e, len(e) end
+        end
+        if best then
+          local a, b = dot(best, ua), dot(best, va)
+          -- by the smallest turn
+          while math.abs(b) > math.abs(a) + 1e-6 or a < 0 do a, b = b, -a end
+          local l = math.sqrt(a * a + b * b)
+          a, b = a / l, b / l
+          ua, va = add(scale(ua, a), scale(va, b)), add(scale(ua, -b), scale(va, a))
+        end
+      end
+    end
   else
-    ua = norm(cross({ 0, 1, 0 }, n))
-    va = { 0, -1, 0 }
-    -- tilted walls: keep v perpendicular to u inside the face plane
-    va = norm(cross(n, ua)); va = scale(va, -1)
+    ua, va = slope()
   end
   local pts = {}
   local minu, minv, maxu, maxv = math.huge, math.huge, -math.huge, -math.huge
@@ -1198,11 +1233,12 @@ function M.projectFace(mesh, f)
   if area > 0 then
     for _, p in ipairs(pts) do p[1] = -p[1] end
     minu, maxu = -maxu, -minu
+    ua = scale(ua, -1)
   end
   for _, p in ipairs(pts) do p[1] = p[1] - minu; p[2] = p[2] - minv end
   local w = math.max(1, math.ceil(maxu - minu - 1e-4))
   local h = math.max(1, math.ceil(maxv - minv - 1e-4))
-  return pts, w, h
+  return pts, w, h, ua, va
 end
 
 -- integer bounds of the UVs a face already has
@@ -1294,337 +1330,1063 @@ function M.cover(pts)
   return runs
 end
 
+-- (remembered per face; the result is shared: do not change it)
+local coverCache = setmetatable({}, { __mode = "k" })
 function M.faceCover(f)
-  if not f.uv then return {} end
-  return M.cover(f.uv)
-end
-
--- occupancy bitmap: rows of booleans
-local function newGrid(w, h)
-  return { w = w, h = h, cells = {} }
-end
-local function gridMarkRect(g, r, gap)
-  local cells, gw = g.cells, g.w
-  for yy = math.max(0, r.y - gap), math.min(g.h - 1, r.y + r.h - 1 + gap) do
-    local row = yy * gw
-    for xx = math.max(0, r.x - gap), math.min(gw - 1, r.x + r.w - 1 + gap) do
-      cells[row + xx] = true
+  local uv = f.uv
+  if not uv then return {} end
+  local c = coverCache[uv]
+  local n = #uv
+  if c and #c.key == 2 * n then
+    local key, same = c.key, true
+    for k = 1, n do
+      if key[2 * k - 1] ~= uv[k][1] or key[2 * k] ~= uv[k][2] then same = false break end
     end
+    if same then return c.runs end
   end
-end
--- can the shape (list of rects, relative) sit at (x, y)?
-local function gridFits(g, rects, x, y)
-  local cells, gw = g.cells, g.w
-  for _, r in ipairs(rects) do
-    local rx, ry = x + r.x, y + r.y
-    if rx < 0 or ry < 0 or rx + r.w > gw or ry + r.h > g.h then return false end
-    for yy = ry, ry + r.h - 1 do
-      local row = yy * gw
-      for xx = rx, rx + r.w - 1 do
-        if cells[row + xx] then return false end
-      end
-    end
-  end
-  return true
-end
--- bottom-left placement: the lowest row first, then the leftmost spot
-local function gridFind(g, rects, bw, bh)
-  local cells, gw = g.cells, g.w
-  local r1 = rects[1]
-  for y = 0, g.h - bh do
-    local x = 0
-    while x <= gw - bw do
-      -- fast reject on the first rect's top-left cell
-      if cells[(y + r1.y) * gw + x + r1.x] then
-        x = x + 1
-      elseif gridFits(g, rects, x, y) then
-        return x, y
-      else
-        x = x + 1
-      end
-    end
-  end
-  return nil
+  c = { key = {}, runs = M.cover(uv) }
+  for k = 1, n do c.key[2 * k - 1], c.key[2 * k] = uv[k][1], uv[k][2] end
+  coverCache[uv] = c
+  return c.runs
 end
 
 -- the 2D transform that puts edge (a2 -> b2) of a new face onto (a1 -> b1);
 -- only quarter turns (keeps pixels on the grid). nil if impossible.
-local function edgeXform(a1, b1, a2, b2)
+-- Returns the function and the turn (0..3); `free` also allows slanted edges.
+local QUARTER = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } }
+local function edgeXform(a1, b1, a2, b2, free)
   local d1x, d1y = b1[1] - a1[1], b1[2] - a1[2]
   local d2x, d2y = b2[1] - a2[1], b2[2] - a2[2]
-  if abs(abs(d1x) + abs(d1y) - (abs(d2x) + abs(d2y))) > 1e-3 then return nil end
-  if not ((abs(d1x) < 1e-4 or abs(d1y) < 1e-4) and (abs(d2x) < 1e-4 or abs(d2y) < 1e-4)) then return nil end
+  if not free and not ((abs(d1x) < 1e-4 or abs(d1y) < 1e-4) and (abs(d2x) < 1e-4 or abs(d2y) < 1e-4)) then return nil end
   -- rotations by 0/90/180/270: (x,y) -> (c*x - s*y, s*x + c*y)
-  for _, cs in ipairs({ { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } }) do
-    local c, sn = cs[1], cs[2]
+  for q = 1, 4 do
+    local c, sn = QUARTER[q][1], QUARTER[q][2]
     local rx, ry = c * d2x - sn * d2y, sn * d2x + c * d2y
     if abs(rx - d1x) < 1e-3 and abs(ry - d1y) < 1e-3 then
       local ax, ay = c * a2[1] - sn * a2[2], sn * a2[1] + c * a2[2]
       local tx, ty = a1[1] - ax, a1[2] - ay
-      return function(p) return { c * p[1] - sn * p[2] + tx, sn * p[1] + c * p[2] + ty } end
+      return function(p) return { c * p[1] - sn * p[2] + tx, sn * p[1] + c * p[2] + ty } end, q - 1
     end
   end
   return nil
 end
 
-local function rectsOverlap(a, b)
-  return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+-- A face laid flat on whole pixels: corners are rounded so that every edge
+-- along the pixel grid is as long as its 3D length rounded (faces sharing an
+-- edge then agree on it, and equal faces come out equal).
+-- Returns pts (min corner at 0,0; never mirrored), w, h.
+function M.snapFace(mesh, f)
+  local raw = M.projectFace(mesh, f)
+  local n = #raw
+  -- points in the middle of a straight edge (left by cuts next door) are not
+  -- rounded: they stay in proportion between the corners
+  if n > 3 then
+    local corner, count = {}, 0
+    for k = 1, n do
+      local a, b, c = raw[(k - 2) % n + 1], raw[k], raw[k % n + 1]
+      local ux, uy, wx, wy = b[1] - a[1], b[2] - a[2], c[1] - b[1], c[2] - b[2]
+      local cr = ux * wy - uy * wx
+      corner[k] = abs(cr) > 1e-3 * math.sqrt((ux * ux + uy * uy) * (wx * wx + wy * wy)) or ux * wx + uy * wy < 0
+      if corner[k] then count = count + 1 end
+    end
+    if count < n and count >= 3 then
+      local g, at = { v = {} }, {}
+      for k = 1, n do if corner[k] then g.v[#g.v+1] = f.v[k]; at[#at+1] = k end end
+      -- (the reduced polygon has the same plane, so the same axes)
+      local pts, w, h = M.snapFace(mesh, g)
+      local out = {}
+      for i, k in ipairs(at) do
+        local k2 = at[i % #at + 1]
+        out[k] = pts[i]
+        local P, Q = pts[i], pts[i % #at + 1]
+        local dx, dy = raw[k2][1] - raw[k][1], raw[k2][2] - raw[k][2]
+        local ll = dx * dx + dy * dy
+        local j = k % n + 1
+        while j ~= k2 do
+          local t = ((raw[j][1] - raw[k][1]) * dx + (raw[j][2] - raw[k][2]) * dy) / ll
+          out[j] = { P[1] + (Q[1] - P[1]) * t, P[2] + (Q[2] - P[2]) * t }
+          j = j % n + 1
+        end
+      end
+      return out, w, h
+    end
+  end
+  local out = {}
+  for k = 1, n do out[k] = {} end
+  for ax = 1, 2 do
+    local other = 3 - ax
+    -- corners at the same height (or column) move together
+    local level, vals = {}, {}
+    for k = 1, n do
+      local v = raw[k][ax]
+      for i, q in ipairs(vals) do if abs(q - v) < 2e-3 then level[k] = i break end end
+      if not level[k] then vals[#vals+1] = v; level[k] = #vals end
+    end
+    local edges = {}
+    for k = 1, n do
+      local j = k % n + 1
+      local d = raw[j][ax] - raw[k][ax]
+      if abs(raw[j][other] - raw[k][other]) < 2e-3 and abs(d) > 2e-3 then
+        edges[#edges+1] = d > 0 and { level[k], level[j], d, k } or { level[j], level[k], -d, k }
+      end
+    end
+    table.sort(edges, function(a, b) if abs(a[3] - b[3]) > 1e-3 then return a[3] > b[3] end return a[4] < b[4] end)
+    local pos = {}
+    for _, e in ipairs(edges) do
+      local L = math.max(1, floor(e[3] + 0.5 - 1e-4))
+      local a, b = e[1], e[2]
+      if not pos[a] and not pos[b] then
+        pos[a] = floor((vals[a] + vals[b]) / 2 - L / 2 + 0.5 - 1e-3)
+        pos[b] = pos[a] + L
+      elseif pos[a] and not pos[b] then pos[b] = pos[a] + L
+      elseif pos[b] and not pos[a] then pos[a] = pos[b] - L end
+    end
+    local lo, hi, hiV = math.huge, -math.huge, -math.huge
+    for i, v in ipairs(vals) do
+      pos[i] = pos[i] or floor(v + 0.5 - 1e-3)
+      lo, hi, hiV = math.min(lo, pos[i]), math.max(hi, pos[i]), math.max(hiV, v)
+    end
+    if hi == lo then
+      -- thinner than a pixel: gets one anyway, so it can be painted
+      for i, v in ipairs(vals) do if v >= hiV - 1e-9 and #vals > 1 then pos[i] = hi + 1 end end
+    end
+    for k = 1, n do out[k][ax] = pos[level[k]] - lo end
+  end
+  local ok = signedArea(out) <= -0.5 + 1e-9
+  if ok then
+    -- a convex face must stay convex
+    local convex = true
+    for pass = 1, 2 do
+      local p = pass == 1 and raw or out
+      for k = 1, n do
+        local a, b, c = p[k], p[k % n + 1], p[(k + 1) % n + 1]
+        local cr = (b[1] - a[1]) * (c[2] - b[2]) - (b[2] - a[2]) * (c[1] - b[1])
+        if cr > 1e-6 then if pass == 1 then convex = false elseif convex then ok = false end end
+      end
+    end
+  end
+  if not ok then out = raw end
+  local w, h = 1, 1
+  for _, p in ipairs(out) do w = math.max(w, math.ceil(p[1] - 1e-4)); h = math.max(h, math.ceil(p[2] - 1e-4)) end
+  return out, w, h
+end
+
+-- do the UVs still show the face at 1 pixel per unit? (edge and diagonal
+-- lengths, give or take the rounding to whole pixels)
+-- pos: other positions for some vertices ({ [vi] = {x, y, z} })
+function M.uvFits(mesh, f, pos)
+  local n = #f.v
+  pos = pos or {}
+  if not f.uv or #f.uv ~= n then return false end
+  for i = 1, n - 1 do
+    for j = i + 1, n do
+      local a, b = f.v[i], f.v[j]
+      local p, q = pos[a] or mesh.verts[a], pos[b] or mesh.verts[b]
+      local l3 = len(sub(p, q))
+      local du, dv = f.uv[j][1] - f.uv[i][1], f.uv[j][2] - f.uv[i][2]
+      local e = abs(math.sqrt(du * du + dv * dv) - l3)
+      local tol = 1.45
+      if abs(du) < 1e-3 or abs(dv) < 1e-3 then
+        tol = isInt(l3) and 0.02 or 0.98
+        if l3 < 1 then tol = 1.02 end
+      end
+      if e > tol then return false end
+    end
+  end
+  return true
+end
+
+-- rows of pixels as few runs as possible (sorted, no overlaps)
+local function mergeRuns(runs)
+  table.sort(runs, function(a, b) if a.y ~= b.y then return a.y < b.y end return a.x < b.x end)
+  local out, cur = {}, nil
+  for _, r in ipairs(runs) do
+    if cur and cur.y == r.y and r.x <= cur.x + cur.w then
+      cur.w = math.max(cur.w, r.x + r.w - cur.x)
+    else
+      cur = { x = r.x, y = r.y, w = r.w, h = 1 }
+      out[#out+1] = cur
+    end
+  end
+  return out
+end
+
+-- pixel cells of a list of polygons: conservative cover, or (core) only the
+-- pixels whose center is inside
+local function addCells(cells, pts, core)
+  for _, r in ipairs(M.cover(pts)) do
+    if core then
+      local n, cy = #pts, r.y + 0.5
+      for x = r.x, r.x + r.w - 1 do
+        local cx, neg, pos = x + 0.5, false, false
+        for k = 1, n do
+          local p, q = pts[k], pts[k % n + 1]
+          local c = (q[1] - p[1]) * (cy - p[2]) - (q[2] - p[2]) * (cx - p[1])
+          if c > -1e-6 and c < 1e-6 then pos, neg = true, true
+          elseif c > 0 then pos = true else neg = true end
+        end
+        if not (pos and neg) then cells[r.y * 65536 + x] = true end
+      end
+    else
+      for x = r.x, r.x + r.w - 1 do cells[r.y * 65536 + x] = true end
+    end
+  end
+end
+
+-- finishes an island: corner at (0, 0), cover runs, size
+local function finishIsland(isl)
+  table.sort(isl.faces)
+  local runs = {}
+  local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+  for _, fi in ipairs(isl.faces) do
+    for _, r in ipairs(M.cover(isl.pts[fi])) do
+      runs[#runs+1] = r
+      x0, y0 = math.min(x0, r.x), math.min(y0, r.y)
+      x1, y1 = math.max(x1, r.x + r.w), math.max(y1, r.y + 1)
+    end
+  end
+  for _, r in ipairs(runs) do r.x, r.y = r.x - x0, r.y - y0 end
+  for fi, pts in pairs(isl.pts) do
+    local t = {}
+    for k, p in ipairs(pts) do t[k] = { p[1] - x0, p[2] - y0 } end
+    isl.pts[fi] = t
+  end
+  isl.rects = mergeRuns(runs)
+  isl.w, isl.h = x1 - x0, y1 - y0
+  isl.x0, isl.y0 = x0, y0
+  return isl
 end
 
 -- Unfolds the given faces (all of one object) into islands.
 -- Neighbours are joined in order of how flat their shared edge is (Kruskal):
 -- a cylinder's side becomes one strip, a sphere becomes gores, a cube a cross.
 -- Joins only quarter-turn (keeps pixels square) and never overlap.
+-- opt: separate = no joins, minDot = sharpest edge to join over,
+--      wallCap = also join upright walls side by side up to this width
 -- Returns a list of islands: { faces = {fi...}, pts = {fi -> pts}, rects = runs, w, h }
-local function buildIslands(mesh, fis, maxSize, separate, minDot)
-  minDot = minDot or -0.5
-  local proj, inSet, normal = {}, {}, {}
-  local edgeFaces = {}
+local function buildIslands(mesh, fis, maxSize, opt)
+  local minDot = opt.minDot or -0.5
+  local islOf = {}
+  local normal, wall = {}, {}
+  local edgeFaces, edgeList = {}, {}
   for _, fi in ipairs(fis) do
     local f = mesh.faces[fi]
-    local pts = M.projectFace(mesh, f)
-    -- one handedness for every face so nothing comes out mirrored
-    -- (faces wound counter-clockwise from outside have a negative area with
-    -- the image's y going down)
-    if signedArea(pts) > 0 then
-      for _, p in ipairs(pts) do p[1] = -p[1] end
-    end
-    proj[fi] = pts
-    inSet[fi] = true
-    normal[fi] = M.faceNormal(mesh, f)
+    local pts, w, h
+    if opt.given and opt.given[fi] then
+      pts = opt.given[fi]
+      local r = ptsRect(pts)
+      w, h = r.w, r.h
+    else pts, w, h = M.snapFace(mesh, f) end
+    local nrm = M.faceNormal(mesh, f)
+    normal[fi] = nrm
+    wall[fi] = abs(nrm[2]) < 0.3
+    islOf[fi] = { faces = { fi }, pts = { [fi] = pts }, up = w * h * (1.01 - abs(nrm[2])), flat = abs(nrm[2]) > 0.95 }
     local n = #f.v
     for k = 1, n do
-      local a, b = f.v[k], f.v[k % n + 1]
-      local key = a < b and (a .. ":" .. b) or (b .. ":" .. a)
-      edgeFaces[key] = edgeFaces[key] or {}
-      table.insert(edgeFaces[key], { fi = fi, k = k })
+      local key = M.ekey(f.v[k], f.v[k % n + 1])
+      local l = edgeFaces[key]
+      if not l then l = {}; edgeFaces[key] = l; edgeList[#edgeList+1] = l end
+      l[#l+1] = fi; l[#l+1] = k
     end
   end
-  -- every face starts as its own island
-  local islOf, islands = {}, {}
-  local function rounded(pts)
-    local out = {}
-    for k, p in ipairs(pts) do out[k] = { floor(p[1] + 0.5), floor(p[2] + 0.5) } end
-    -- a face too thin to survive rounding (or that would twist) keeps its
-    -- exact corners
-    if signedArea(out) > -0.5 then return pts end
-    local n = #out
-    for k = 1, n do
-      local a, b, c = out[k], out[k % n + 1], out[(k + 1) % n + 1]
-      local cr = (b[1] - a[1]) * (c[2] - b[2]) - (b[2] - a[2]) * (c[1] - b[1])
-      if cr > 1e-9 then return pts end
-    end
-    return out
-  end
-  for _, fi in ipairs(fis) do
-    local isl = { faces = { fi }, pts = { [fi] = proj[fi] } }
-    islands[fi] = isl
-    islOf[fi] = isl
-  end
-  local function cellsOf(isl, xf)
-    local cells = {}
-    local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
-    for _, fi in ipairs(isl.faces) do
-      local pts = isl.pts[fi]
-      if xf then local t = {}; for k, p in ipairs(pts) do t[k] = xf(p) end; pts = t end
-      for _, r in ipairs(M.cover(rounded(pts))) do
-        for x = r.x, r.x + r.w - 1 do cells[r.y * 65536 + x] = true end
-        x0, y0 = math.min(x0, r.x), math.min(y0, r.y)
-        x1, y1 = math.max(x1, r.x + r.w), math.max(y1, r.y + r.h)
+
+  -- a flat surface cut into several faces (loop cuts, subdivide, triangles)
+  -- is laid out as one: its outline is whole pixels, the cuts fall where they
+  -- are, so no row or column of pixels is lost between the parts
+  if not opt.separate then
+    local plane = {}
+    for _, l in ipairs(edgeList) do
+      if #l == 4 and l[1] ~= l[3] and dot(normal[l[1]], normal[l[3]]) > 0.99999 then
+        for q = 1, 3, 2 do
+          local t = plane[l[q]]
+          if not t then t = {}; plane[l[q]] = t end
+          t[#t+1] = l[4 - q]
+        end
       end
     end
-    return cells, x0, y0, x1, y1
-  end
-  if not separate then
-    local cand = {}
-    for _, list in pairs(edgeFaces) do
-      if #list == 2 and list[1].fi ~= list[2].fi then
-        local n1, n2 = normal[list[1].fi], normal[list[2].fi]
-        local d = n1[1] * n2[1] + n1[2] * n2[2] + n1[3] * n2[3]
-        cand[#cand+1] = { a = list[1], b = list[2], d = d }
-      end
-    end
-    table.sort(cand, function(p, q)
-      if math.abs(p.d - q.d) > 1e-6 then return p.d > q.d end
-      local pa, qa = math.min(p.a.fi, p.b.fi), math.min(q.a.fi, q.b.fi)
-      if pa ~= qa then return pa < qa end
-      return math.max(p.a.fi, p.b.fi) < math.max(q.a.fi, q.b.fi)
-    end)
-    for _, c in ipairs(cand) do
-      local A, B = islOf[c.a.fi], islOf[c.b.fi]
-      if A ~= B and c.d > minDot then
-        local fa, fb = mesh.faces[c.a.fi], mesh.faces[c.b.fi]
-        local na, nb = #fa.v, #fb.v
-        local ka, kb = c.a.k, c.b.k
-        local va, vb = fa.v[ka], fa.v[ka % na + 1]
-        local ap, bp = A.pts[c.a.fi], B.pts[c.b.fi]
-        local pa1, pb1 = ap[ka], ap[ka % na + 1]
-        local pa2, pb2
-        if fb.v[kb] == vb and fb.v[kb % nb + 1] == va then pa2, pb2 = bp[kb % nb + 1], bp[kb]
-        elseif fb.v[kb] == va and fb.v[kb % nb + 1] == vb then pa2, pb2 = bp[kb], bp[kb % nb + 1] end
-        local xf = pa2 and edgeXform(pa1, pb1, pa2, pb2)
-        if xf then
-          local ca, ax0, ay0, ax1, ay1 = A.cells, A.x0, A.y0, A.x1, A.y1
-          if not ca then ca, ax0, ay0, ax1, ay1 = cellsOf(A) end
-          local cb, bx0, by0, bx1, by1 = cellsOf(B, xf)
-          local ok = math.max(ax1, bx1) - math.min(ax0, bx0) <= maxSize
-            and math.max(ay1, by1) - math.min(ay0, by0) <= maxSize
-          if ok then
-            for key in pairs(cb) do if ca[key] then ok = false break end end
+    local done = {}
+    for _, root in ipairs(fis) do
+      if plane[root] and not done[root] and not opt.given then
+        local list, i = { root }, 1
+        done[root] = true
+        while list[i] do
+          for _, gi in ipairs(plane[list[i]] or {}) do
+            if not done[gi] then done[gi] = true; list[#list+1] = gi end
           end
-          if ok then
-            for _, fi in ipairs(B.faces) do
-              local t = {}
-              for k, p in ipairs(B.pts[fi]) do t[k] = xf(p) end
-              A.pts[fi] = t
-              A.faces[#A.faces+1] = fi
-              islOf[fi] = A
+          i = i + 1
+        end
+        -- the axes of the biggest part
+        local bestA, ua, va, sum = 0, nil, nil, 0
+        local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+        for _, fi in ipairs(list) do
+          local pts, _, _, u, v = M.projectFace(mesh, mesh.faces[fi])
+          local a = abs(signedArea(pts))
+          sum = sum + a
+          if a > bestA + 1e-6 then bestA, ua, va = a, u, v end
+        end
+        if ua then
+          local all = {}
+          for _, fi in ipairs(list) do
+            local pts = {}
+            for k, vi in ipairs(mesh.faces[fi].v) do
+              local p = mesh.verts[vi]
+              local x, y = dot(p, ua), dot(p, va)
+              pts[k] = { x, y }
+              x0, y0, x1, y1 = math.min(x0, x), math.min(y0, y), math.max(x1, x), math.max(y1, y)
             end
-            for key in pairs(cb) do ca[key] = true end
-            A.cells, A.x0, A.y0 = ca, math.min(ax0, bx0), math.min(ay0, by0)
-            A.x1, A.y1 = math.max(ax1, bx1), math.max(ay1, by1)
-          else
-            A.cells, A.x0, A.y0, A.x1, A.y1 = ca, ax0, ay0, ax1, ay1
+            all[fi] = pts
+          end
+          local w, h = x1 - x0, y1 - y0
+          -- (other flat shapes too, when their size is whole pixels anyway)
+          local whole = isInt(w) and isInt(h) and sum < w * h * 1.001
+          if w > 1e-3 and h > 1e-3 and (whole or abs(w * h - sum) < 0.004 * w * h)
+            and w <= maxSize and h <= maxSize then
+            local W = math.max(1, floor(w + 0.5 - 1e-3))
+            local H = math.max(1, floor(h + 0.5 - 1e-3))
+            local isl = { faces = list, pts = all, up = W * H * (1.01 - abs(normal[root][2])), flat = islOf[root].flat }
+            for _, pts in pairs(all) do
+              for _, p in ipairs(pts) do
+                p[1], p[2] = (p[1] - x0) * W / w, (p[2] - y0) * H / h
+                -- (float noise on the grid lines)
+                for ax = 1, 2 do if isInt(p[ax]) then p[ax] = floor(p[ax] + 0.5) end end
+              end
+            end
+            for _, fi in ipairs(list) do islOf[fi] = isl end
           end
         end
       end
     end
   end
-  -- collect, round to whole pixels and move every island to (0, 0)
+
+  local function join(c, wallsOnly)
+    local A, B = islOf[c.fa], islOf[c.fb]
+    if A == B then return end
+    local fa, fb, ka, kb = c.fa, c.fb, c.ka, c.kb
+    -- the more upright part keeps its orientation
+    if B.up > A.up + 1e-6 then A, B, fa, fb, ka, kb = B, A, fb, fa, kb, ka end
+    local va, vb = mesh.faces[fa].v, mesh.faces[fb].v
+    local ap, bp = A.pts[fa], B.pts[fb]
+    local a2, b2 = kb, kb % #vb + 1
+    if vb[a2] == va[ka] then a2, b2 = kb, kb % #vb + 1 else a2, b2 = b2, a2 end
+    -- slanted edges only match between coplanar faces (a split quad)
+    local flat = c.d > 0.9999
+    local xf, turn = edgeXform(ap[ka], ap[ka % #va + 1], bp[a2], bp[b2], flat)
+    if not xf or (wallsOnly and turn ~= 0) then return end
+    local p, q = ap[ka], ap[ka % #va + 1]
+    local core = abs(p[1] - q[1]) > 1e-3 and abs(p[2] - q[2]) > 1e-3
+    local moved = {}
+    local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+    local function grow(pts)
+      for _, u in ipairs(pts) do
+        x0, y0 = math.min(x0, u[1]), math.min(y0, u[2])
+        x1, y1 = math.max(x1, u[1]), math.max(y1, u[2])
+      end
+    end
+    for _, fi in ipairs(B.faces) do
+      local t = {}
+      for k, u in ipairs(B.pts[fi]) do t[k] = xf(u) end
+      moved[fi] = t
+      grow(t)
+    end
+    for _, fi in ipairs(A.faces) do grow(A.pts[fi]) end
+    if x1 - x0 > maxSize or y1 - y0 > maxSize then return end
+    if wallsOnly and x1 - x0 > opt.wallCap then return end
+    local slot = core and "core" or "cells"
+    if not A[slot] then
+      A[slot] = {}
+      for _, fi in ipairs(A.faces) do addCells(A[slot], A.pts[fi], core) end
+    end
+    local cb = {}
+    for _, fi in ipairs(B.faces) do addCells(cb, moved[fi], core) end
+    local ca = A[slot]
+    for key in pairs(cb) do if ca[key] then return end end
+    for _, fi in ipairs(B.faces) do
+      A.pts[fi] = moved[fi]
+      A.faces[#A.faces+1] = fi
+      islOf[fi] = A
+    end
+    for key in pairs(cb) do ca[key] = true end
+    A[core and "cells" or "core"] = nil
+    A.up = A.up + (turn == 0 and B.up or 0)
+    A.flat = A.flat and B.flat
+  end
+
+  if not opt.separate then
+    local cand = {}
+    for _, l in ipairs(edgeList) do
+      if #l == 4 and l[1] ~= l[3] then
+        local n1, n2 = normal[l[1]], normal[l[3]]
+        cand[#cand+1] = { fa = l[1], ka = l[2], fb = l[3], kb = l[4], d = dot(n1, n2),
+          lo = math.min(l[1], l[3]), hi = math.max(l[1], l[3]) }
+      end
+    end
+    table.sort(cand, function(p, q)
+      if abs(p.d - q.d) > 1e-6 then return p.d > q.d end
+      if p.lo ~= q.lo then return p.lo < q.lo end
+      return p.hi < q.hi
+    end)
+    for _, c in ipairs(cand) do if c.d > minDot then join(c) end end
+    -- the walls around a box: front, sides and back in one upright band
+    if opt.wallCap then
+      for _, c in ipairs(cand) do
+        if c.d <= minDot and c.d > -0.5 and wall[c.fa] and wall[c.fb] then
+          opt.banded = true
+          join(c, true)
+        end
+      end
+    end
+  end
   local out, seen = {}, {}
   for _, fi in ipairs(fis) do
     local isl = islOf[fi]
     if not seen[isl] then
       seen[isl] = true
-      table.sort(isl.faces)
-      for _, f2 in ipairs(isl.faces) do isl.pts[f2] = rounded(isl.pts[f2]) end
-      local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
-      local runs = {}
-      for _, f2 in ipairs(isl.faces) do
-        for _, r in ipairs(M.cover(isl.pts[f2])) do
-          runs[#runs+1] = r
-          x0, y0 = math.min(x0, r.x), math.min(y0, r.y)
-          x1, y1 = math.max(x1, r.x + r.w), math.max(y1, r.y + r.h)
-        end
-      end
-      for _, r in ipairs(runs) do r.x, r.y = r.x - x0, r.y - y0 end
-      for _, pts in pairs(isl.pts) do
-        for _, p in ipairs(pts) do p[1], p[2] = p[1] - x0, p[2] - y0 end
-      end
-      isl.rects = runs
-      isl.w, isl.h = x1 - x0, y1 - y0
-      isl.cells = nil
-      out[#out+1] = isl
+      isl.cells, isl.core = nil, nil
+      out[#out+1] = finishIsland(isl)
     end
   end
   return out
 end
 
--- islands that already sit on the texture (faces linked by shared UV edges)
+-- islands that already sit on the texture: faces linked by shared UV edges or
+-- lying on the same pixels (split, mirrored and stacked faces)
 local function existingIslands(mesh, fis)
-  local function ek(f, k)
-    local n = #f.v
-    local a, b = f.v[k], f.v[k % n + 1]
-    local ua, ub = f.uv[k], f.uv[k % n + 1]
-    if a > b then a, b, ua, ub = b, a, ub, ua end
-    return string.format("%d:%d:%.2f,%.2f:%.2f,%.2f", a, b, ua[1], ua[2], ub[1], ub[2])
+  local parent = {}
+  local function find(x)
+    while parent[x] ~= x do parent[x] = parent[parent[x]]; x = parent[x] end
+    return x
   end
-  local byEdge, inSet = {}, {}
+  local byEdge, byCell = {}, {}
+  for _, fi in ipairs(fis) do parent[fi] = fi end
   for _, fi in ipairs(fis) do
-    inSet[fi] = true
     local f = mesh.faces[fi]
-    for k = 1, #f.v do
-      local key = ek(f, k)
-      byEdge[key] = byEdge[key] or {}
-      table.insert(byEdge[key], fi)
-    end
-  end
-  local done, islands = {}, {}
-  for _, root in ipairs(fis) do
-    if not done[root] then
-      done[root] = true
-      local list, stack = { root }, { root }
-      while #stack > 0 do
-        local cur = table.remove(stack)
-        local f = mesh.faces[cur]
-        for k = 1, #f.v do
-          for _, gi in ipairs(byEdge[ek(f, k)]) do
-            if not done[gi] then done[gi] = true; list[#list+1] = gi; stack[#stack+1] = gi end
-          end
+    local n = #f.v
+    for k = 1, n do
+      local j = k % n + 1
+      local key = M.ekey(f.v[k], f.v[j])
+      local ua, ub = f.uv[k], f.uv[j]
+      if f.v[k] > f.v[j] then ua, ub = ub, ua end
+      local l = byEdge[key]
+      if not l then l = {}; byEdge[key] = l end
+      for _, e in ipairs(l) do
+        if abs(e[2][1] - ua[1]) < 0.01 and abs(e[2][2] - ua[2]) < 0.01
+          and abs(e[3][1] - ub[1]) < 0.01 and abs(e[3][2] - ub[2]) < 0.01 then
+          parent[find(fi)] = find(e[1])
         end
       end
-      local isl = { faces = list, pts = {}, rects = {} }
-      local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
-      for _, fi in ipairs(list) do
-        local r = M.uvRect(mesh.faces[fi])
-        x0, y0 = math.min(x0, r.x), math.min(y0, r.y)
-        x1, y1 = math.max(x1, r.x + r.w), math.max(y1, r.y + r.h)
+      l[#l+1] = { fi, ua, ub }
+    end
+    for _, r in ipairs(M.cover(f.uv)) do
+      for x = r.x, r.x + r.w - 1 do
+        local c = r.y * 65536 + x
+        if byCell[c] then parent[find(fi)] = find(byCell[c]) else byCell[c] = fi end
       end
-      for _, fi in ipairs(list) do
-        local pts = {}
-        for k, uv in ipairs(mesh.faces[fi].uv) do pts[k] = { uv[1] - x0, uv[2] - y0 } end
-        isl.pts[fi] = pts
-        for _, r in ipairs(M.cover(pts)) do isl.rects[#isl.rects+1] = r end
-      end
-      isl.w, isl.h = x1 - x0, y1 - y0
-      islands[#islands+1] = isl
     end
   end
+  local islands, of = {}, {}
+  for _, fi in ipairs(fis) do
+    local root = find(fi)
+    local isl = of[root]
+    if not isl then isl = { faces = {}, pts = {}, kept = true }; of[root] = isl; islands[#islands+1] = isl end
+    isl.faces[#isl.faces+1] = fi
+    isl.pts[fi] = mesh.faces[fi].uv
+  end
+  for _, isl in ipairs(islands) do finishIsland(isl) end
   return islands
 end
 
--- packs islands into one block (for one object): returns rects (relative),
--- width, height, and sets isl.ox / isl.oy
-local function packBlock(islands, gap, maxW)
-  table.sort(islands, function(a, b)
+-------------------------------------------------------------------------------
+-- packing: an occupancy grid that knows how much room is left in every row
+-------------------------------------------------------------------------------
+-- rows[y][x] = free pixels from x to the right (0 or less = taken, and -v
+-- more taken ones follow); a missing row is empty
+local function newGrid(w, h, base)
+  return { w = w, h = h, rows = {}, base = base and base.rows or {} }
+end
+local emptyRows = {}
+local function gridRow(g, y)
+  local row = g.rows[y]
+  if row then return row end
+  row = {}
+  local b = g.base[y]
+  if not b then
+    b = emptyRows[g.w]
+    if not b then
+      b = {}
+      for x = 0, g.w - 1 do b[x] = g.w - x end
+      emptyRows[g.w] = b
+    end
+  end
+  table.move(b, 0, g.w - 1, 0, row)
+  g.rows[y] = row
+  return row
+end
+local function gridMark(g, y, x0, x1)
+  if y < 0 or y >= g.h then return end
+  if x0 < 0 then x0 = 0 end
+  if x1 >= g.w then x1 = g.w - 1 end
+  if x1 < x0 then return end
+  local row = gridRow(g, y)
+  local v = x1 + 1 < g.w and row[x1 + 1] or 1
+  v = v < 0 and v or (v == 0 and 0 or 1)
+  -- taken cells count down to the right: 0 = last one of the block
+  local c = (v <= 0) and v - 1 or 0
+  for x = x1, x0, -1 do row[x] = c; c = c - 1 end
+  local x = x0 - 1
+  while x >= 0 and row[x] <= 0 do row[x] = c; c = c - 1; x = x - 1 end
+  c = 1
+  while x >= 0 and row[x] > 0 do row[x] = c; c = c + 1; x = x - 1 end
+end
+local function gridMarkRuns(g, runs, x, y)
+  for _, r in ipairs(runs) do gridMark(g, y + r.y, x + r.x, x + r.x + r.w - 1) end
+end
+-- runs with `gap` pixels of padding all around (runs are sorted and merged)
+local function padded(runs, gap)
+  if gap <= 0 then return runs end
+  local byRow, lo, hi = {}, math.huge, -math.huge
+  for _, r in ipairs(runs) do
+    for y = r.y - gap, r.y + gap do
+      local l = byRow[y]
+      if not l then l = {}; byRow[y] = l; lo = math.min(lo, y); hi = math.max(hi, y) end
+      l[#l+1] = r
+    end
+  end
+  local out = {}
+  for y = lo, hi do
+    local l = byRow[y]
+    if l then
+      table.sort(l, function(a, b) return a.x < b.x end)
+      local x0, x1 = l[1].x - gap, l[1].x + l[1].w + gap
+      for i = 2, #l do
+        local a, b = l[i].x - gap, l[i].x + l[i].w + gap
+        if a <= x1 then x1 = math.max(x1, b)
+        else out[#out+1] = { x = x0, y = y, w = x1 - x0, h = 1 }; x0, x1 = a, b end
+      end
+      out[#out+1] = { x = x0, y = y, w = x1 - x0, h = 1 }
+    end
+  end
+  return out
+end
+-- the lowest row, then the leftmost spot where the shape fits
+local function gridFind(g, runs, bw, bh, yFrom, yMax)
+  local rows, base, gw = g.rows, g.base, g.w
+  local n = #runs
+  local last = math.min(g.h - bh, yMax or math.huge)
+  local hot = 1        -- the run that failed last is the likeliest to fail again
+  for y = yFrom or 0, last do
+    local x, lim = 0, gw - bw
+    while x <= lim do
+      local k, tries, skip = hot, 0, nil
+      while tries < n do
+        local r = runs[k]
+        local row = rows[y + r.y] or base[y + r.y]
+        if row then
+          local v = row[x + r.x]
+          if v < r.w then
+            skip = v > 0 and v or 1 - v
+            hot = k
+            break
+          end
+        end
+        k = k % n + 1
+        tries = tries + 1
+      end
+      if not skip then return x, y end
+      x = x + skip
+    end
+  end
+  return nil
+end
+local function gridFitsAt(g, runs, x, y)
+  for _, r in ipairs(runs) do
+    local rx, ry = x + r.x, y + r.y
+    if rx < 0 or ry < 0 or rx + r.w > g.w or ry >= g.h then return false end
+    local row = g.rows[ry] or g.base[ry]
+    if row and row[rx] < r.w then return false end
+  end
+  return true
+end
+
+-- an island turned by q quarters clockwise: { pts, rects, w, h }
+local function turned(isl, q)
+  if q == 0 then return isl end
+  isl.turns = isl.turns or {}
+  local t = isl.turns[q]
+  if t then return t end
+  t = { faces = isl.faces, pts = {}, w = isl.w, h = isl.h }
+  if q % 2 == 1 then t.w, t.h = isl.h, isl.w end
+  local runs = {}
+  for _, fi in ipairs(isl.faces) do
+    local pts = {}
+    for k, p in ipairs(isl.pts[fi]) do
+      -- (y points down)
+      if q == 1 then pts[k] = { isl.h - p[2], p[1] }
+      elseif q == 2 then pts[k] = { isl.w - p[1], isl.h - p[2] }
+      else pts[k] = { p[2], isl.w - p[1] } end
+    end
+    t.pts[fi] = pts
+    for _, r in ipairs(M.cover(pts)) do runs[#runs+1] = r end
+  end
+  -- (corners off the pixel grid may cover other pixels when turned)
+  local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+  for _, r in ipairs(runs) do
+    x0, y0, x1, y1 = math.min(x0, r.x), math.min(y0, r.y), math.max(x1, r.x + r.w), math.max(y1, r.y + 1)
+  end
+  if x0 ~= 0 or y0 ~= 0 then
+    for _, r in ipairs(runs) do r.x, r.y = r.x - x0, r.y - y0 end
+    for _, pts in pairs(t.pts) do for _, p in ipairs(pts) do p[1], p[2] = p[1] - x0, p[2] - y0 end end
+  end
+  t.w, t.h = x1 - x0, y1 - y0
+  t.rects = mergeRuns(runs)
+  isl.turns[q] = t
+  return t
+end
+
+-- how far right of A (at the same height) B must start to stay `gap` apart
+local function pitch(A, B, gap)
+  local right, left = {}, {}
+  for _, r in ipairs(A.rects) do right[r.y] = math.max(right[r.y] or -1, r.x + r.w) end
+  for _, r in ipairs(B.rects) do left[r.y] = math.min(left[r.y] or math.huge, r.x) end
+  local d = 1
+  for y, e in pairs(right) do
+    for yy = y - gap, y + gap do
+      if left[yy] then d = math.max(d, e + gap - left[yy]) end
+    end
+  end
+  return d
+end
+
+local function signature(isl)
+  if isl.sig then return isl.sig end
+  local t = { #isl.faces, isl.w, isl.h }
+  for _, r in ipairs(isl.rects) do t[#t+1] = r.x; t[#t+1] = r.w end
+  isl.sig = table.concat(t, ",")
+  return isl.sig
+end
+
+-- Pieces of a floor or ceiling have no "up" of their own: a ring of them
+-- (torus, lathe, bevel) is turned to one orientation, the wide side down.
+local function standing(isl)
+  if isl.stand then return isl.stand end
+  local best, bestV = isl, -math.huge
+  local full = true
+  for _, r in ipairs(isl.rects) do if r.w ~= isl.w then full = false break end end
+  if isl.flat and not full then
+    for q = 0, 3 do
+      local t = turned(isl, q)
+      local v = t.w >= t.h and 1e6 or 0
+      for _, r in ipairs(t.rects) do v = v + (r.y - (t.h - 1) / 2) * r.w end
+      if v > bestV + 1e-6 then best, bestV = t, v end
+    end
+  end
+  isl.stand = best
+  return best
+end
+
+-- Equal islands of one object (gores of a sphere, sides of a cone, torus
+-- pieces, a box's other sides) are laid out as neat rows that travel as one
+-- piece. width = wanted row width, flip = every second one may stand on its
+-- head when that nests better.
+-- A piece: { parts = { {isl, x, y}, ... }, rects, w, h, o, n = faces }
+local function rowsOf(list, o, gap, width, flip)
+  local isl, n = list[1], #list
+  local a = isl
+  local b = flip and turned(isl, 2) or isl
+  local ab, ba = pitch(a, b, gap), pitch(b, a, gap)
+  local aa = flip and pitch(a, a, gap) or ab
+  if flip and ab + ba >= 1.7 * aa then b, ab, ba, flip = a, aa, aa, false end
+  local step = (ab + ba) / 2
+  local cols = math.max(1, math.min(n, floor((width - isl.w) / step + 1e-6) + 1))
+  -- full rows look better than one long and one short
+  if n % cols ~= 0 then
+    for c = cols - 1, math.max(1, math.ceil(cols * 0.6)), -1 do if n % c == 0 then cols = c break end end
+  end
+  local piece = { parts = {}, rects = {}, w = 0, h = 0, o = o, n = 0, first = isl.faces[1] }
+  local y, col, x, rowH = 0, 0, 0, math.max(a.h, b.h)
+  for i, it in ipairs(list) do
+    if col == cols then col = 0; x = 0; y = y + rowH + gap end
+    local v = (flip and col % 2 == 1) and turned(it, 2) or it
+    piece.parts[i] = { v, x, y }
+    for _, r in ipairs(v.rects) do piece.rects[#piece.rects+1] = { x = r.x + x, y = r.y + y, w = r.w, h = 1 } end
+    piece.w = math.max(piece.w, x + v.w); piece.h = math.max(piece.h, y + v.h)
+    piece.n = piece.n + #it.faces
+    x = x + (col % 2 == 0 and ab or ba)
+    col = col + 1
+  end
+  piece.rects = mergeRuns(piece.rects)
+  return piece
+end
+
+local function single(isl, o)
+  return { parts = { { isl, 0, 0 } }, rects = isl.rects, w = isl.w, h = isl.h, o = o, n = #isl.faces, first = isl.faces[1] }
+end
+
+-- a whole piece turned a quarter (only when it packs better)
+local function turnPiece(p)
+  if p.turn ~= nil then return p.turn end
+  local t = { parts = {}, rects = {}, w = p.h, h = p.w, o = p.o, n = p.n, first = p.first }
+  for i, e in ipairs(p.parts) do
+    local v = turned(e[1], 1)
+    t.parts[i] = { v, p.h - e[3] - e[1].h, e[2] }
+    for _, r in ipairs(v.rects) do
+      t.rects[#t.rects+1] = { x = r.x + t.parts[i][2], y = r.y + e[2], w = r.w, h = 1 }
+    end
+  end
+  t.rects = mergeRuns(t.rects)
+  p.turn = t
+  return t
+end
+
+local ORDERS = {
+  -- high pieces first
+  height = function(a, b)
     if a.h ~= b.h then return a.h > b.h end
     if a.w ~= b.w then return a.w > b.w end
-    return a.faces[1] < b.faces[1]
-  end)
-  local area, widest = 0, 0
-  for _, isl in ipairs(islands) do
-    for _, r in ipairs(isl.rects) do area = area + (r.w + gap) * (r.h + gap) end
-    widest = math.max(widest, isl.w)
-  end
-  -- try a few block widths, keep the most compact (closest to square, least area)
-  local best
-  local base = math.max(widest, math.ceil(math.sqrt(area)))
-  for _, mul in ipairs({ 1.0, 1.15, 1.35, 1.6, 2.0 }) do
-    local bw = math.min(maxW, math.max(widest, math.ceil(base * mul)))
-    local g = newGrid(bw, 4096)
-    local maxY, maxX = 0, 0
-    local spots = {}
-    local okAll = true
-    for i, isl in ipairs(islands) do
-      local x, y = gridFind(g, isl.rects, isl.w, isl.h)
-      if not x then okAll = false break end
-      spots[i] = { x, y }
-      for _, r in ipairs(isl.rects) do gridMarkRect(g, { x = r.x + x, y = r.y + y, w = r.w, h = r.h }, gap) end
-      maxY = math.max(maxY, y + isl.h)
-      maxX = math.max(maxX, x + isl.w)
+    return a.first < b.first
+  end,
+  area = function(a, b)
+    if a.area ~= b.area then return a.area > b.area end
+    return a.first < b.first
+  end,
+  side = function(a, b)
+    local ma, mb = math.max(a.w, a.h), math.max(b.w, b.h)
+    if ma ~= mb then return ma > mb end
+    if a.area ~= b.area then return a.area > b.area end
+    return a.first < b.first
+  end,
+  -- object by object, the biggest first
+  object = function(a, b)
+    if a.o ~= b.o then
+      if a.oArea ~= b.oArea then return a.oArea > b.oArea end
+      return a.o < b.o
     end
-    if okAll then
-      local score = maxX * maxY + math.abs(maxX - maxY) * 2
-      if not best or score < best.score then best = { score = score, spots = spots, w = maxX, h = maxY } end
+    if a.h ~= b.h then return a.h > b.h end
+    if a.w ~= b.w then return a.w > b.w end
+    return a.first < b.first
+  end,
+}
+
+-- Ways to lay the pieces out, the tidiest first. pen: how much more texture a
+-- tidier layout may cost before a messier one wins.
+--   rows = equal pieces stay together in rows, wide = row / band width as a
+--   part of the ideal texture side (nil: as wide as the texture),
+--   flip = rows may nest upside down, turn = pieces may lie on their side,
+--   cut = islands are no longer than this part of the texture side
+local VARIANTS = {
+  { rows = true, order = "object", pen = 0 },
+  { rows = true, wide = 1.3, order = "object", pen = 0 },
+  { rows = true, wide = 1.3, order = "height", pen = 0.02 },
+  { rows = true, wide = 0.7, order = "object", pen = 0.02 },
+  { rows = true, flip = true, order = "object", pen = 0.05 },
+  { rows = true, wide = 1.05, flip = true, order = "height", pen = 0.06 },
+  { rows = true, wide = 0.7, flip = true, order = "area", pen = 0.06 },
+  { rows = true, wide = 0.7, flip = true, turn = true, order = "area", pen = 0.1 },
+  { rows = true, wide = 1.05, flip = true, turn = true, order = "side", pen = 0.1 },
+  { wide = 0.7, order = "height", pen = 0.12 },
+  { wide = 0.7, turn = true, order = "side", pen = 0.17 },
+  { wide = 0.7, turn = true, order = "area", pen = 0.17 },
+  { wide = 1.05, turn = true, order = "height", pen = 0.17 },
+  { wide = 0.35, turn = true, order = "side", pen = 0.18 },
+  { wide = 0.35, turn = true, order = "area", pen = 0.18 },
+  { rows = true, wide = 1.05, flip = true, turn = true, cut = 1.1, order = "area", pen = 0.18 },
+  { wide = 0.7, turn = true, cut = 0.8, order = "side", pen = 0.22 },
+}
+
+local DENSE_FIRST = { 1, 2, 7, 11, 9, 12, 14, 3, 4, 5, 6, 8, 10, 13, 15, 16, 17 }
+
+-- Sorts the faces into those that stay and those that need a spot, and returns
+-- a job that can be packed into any texture size: job.pack(w, h, variant).
+local function newJob(mesh, inW, inH, gap, mode, opts)
+  local todo, keep, order = {}, {}, {}
+  local job = { nTodo = 0, area = 0, keepW = 0, keepH = 0 }
+  local redo = opts.redo or {}
+  for fi, f in ipairs(mesh.faces) do
+    local o = f.o or 1
+    if not todo[o] then todo[o] = {}; order[#order+1] = o end
+    local r = f.uv and #f.uv == #f.v and M.uvRect(f) or nil
+    local stay = false
+    if r and mode ~= "fresh" and mode ~= "all" then
+      stay = r.x >= 0 and r.y >= 0 and r.x + r.w <= inW and r.y + r.h <= inH and not redo[fi]
+      if stay and mode == "smart" and not M.isForeignUV(f) then stay = M.uvFits(mesh, f) end
+    end
+    if stay then keep[#keep+1] = fi
+    else table.insert(todo[o], fi); job.nTodo = job.nTodo + 1 end
+  end
+  table.sort(order)
+  local keepRuns = {}
+  for _, fi in ipairs(keep) do
+    for _, r in ipairs(M.faceCover(mesh.faces[fi])) do
+      keepRuns[#keepRuns+1] = r
+      job.keepW, job.keepH = math.max(job.keepW, r.x + r.w), math.max(job.keepH, r.y + 1)
     end
   end
-  local rects = {}
-  for i, isl in ipairs(islands) do
-    isl.ox, isl.oy = best.spots[i][1], best.spots[i][2]
-    for _, r in ipairs(isl.rects) do
-      rects[#rects+1] = { x = r.x + isl.ox, y = r.y + isl.oy, w = r.w, h = r.h }
+  for _, r in ipairs(keepRuns) do job.area = job.area + r.w end
+  if job.area > inW * inH then
+    -- (faces lying on the same pixels count once)
+    keepRuns, job.area = mergeRuns(keepRuns), 0
+    for _, r in ipairs(keepRuns) do job.area = job.area + r.w end
+  end
+
+  -- stacked faces: equal faces of an object share one spot
+  local twins = {}
+  local function stackFaces(fis)
+    local reps, out = {}, {}
+    for _, fi in ipairs(fis) do
+      local pts = M.snapFace(mesh, mesh.faces[fi])
+      local n, w = #pts, 0
+      for _, p in ipairs(pts) do w = math.max(w, p[1]) end
+      -- the corner list from its smallest corner on; a mirrored face runs the
+      -- other way round
+      local function sigOf(q, dir)
+        local best, at
+        for s = 1, n do
+          local t = {}
+          for i = 0, n - 1 do local p = q[(s - 1 + dir * i) % n + 1]; t[#t+1] = string.format("%.2f,%.2f", p[1], p[2]) end
+          local str = table.concat(t, ";")
+          if not best or str < best then best, at = str, s end
+        end
+        return best, at
+      end
+      local flipped = {}
+      for k, p in ipairs(pts) do flipped[k] = { w - p[1], p[2] } end
+      local s1, a1 = sigOf(pts, 1)
+      local s2, a2 = sigOf(flipped, -1)
+      local rep = reps[s1]
+      if rep then twins[#twins+1] = { fi = fi, rep = rep.fi, at = a1, repAt = rep.at, dir = 1, n = n }
+      elseif reps[s2] then
+        rep = reps[s2]
+        twins[#twins+1] = { fi = fi, rep = rep.fi, at = a2, repAt = rep.at, dir = -1, n = n }
+      else reps[s1] = { fi = fi, at = a1 }; out[#out+1] = fi end
+    end
+    return out
+  end
+
+  local style = opts.style or (opts.separate and "faces") or "strips"
+  local fixed, unfold = {}, {}
+  for _, o in ipairs(order) do
+    local fis = todo[o]
+    if #fis > 0 and mode == "all" then
+      local old, raw = {}, {}
+      for _, fi in ipairs(fis) do
+        local f = mesh.faces[fi]
+        if f.uv and #f.uv == #f.v then old[#old+1] = fi else raw[#raw+1] = fi end
+      end
+      fixed[o] = existingIslands(mesh, old)
+      fis = raw
+    end
+    if opts.stack and #fis > 0 then fis = stackFaces(fis) end
+    unfold[o] = fis
+  end
+  job.twins = twins
+
+  -- islands for a band width (cached: few widths differ in practice)
+  local cache = {}
+  local function islandsFor(o, cap, maxSize)
+    local list = cache[o]
+    if not list then list = {}; cache[o] = list end
+    for _, e in ipairs(list) do
+      if e.max == maxSize and (e.cap == cap or not e.banded or (e.widest and e.widest <= cap and e.cap >= cap)) then return e.islands end
+    end
+    local islands = {}
+    for _, isl in ipairs(fixed[o] or {}) do islands[#islands+1] = isl end
+    local widest = 0
+    local bo = { separate = style == "faces", minDot = style == "islands" and -0.5 or 0.45,
+      wallCap = style == "strips" and cap or nil, given = opts.given }
+    if #unfold[o] > 0 then
+      for _, isl in ipairs(buildIslands(mesh, unfold[o], maxSize, bo)) do
+        islands[#islands+1] = isl
+        widest = math.max(widest, isl.w)
+      end
+    end
+    list[#list+1] = { cap = cap, max = maxSize, islands = islands, widest = widest, banded = bo.banded }
+    return islands
+  end
+  for _, o in ipairs(order) do
+    for _, isl in ipairs(islandsFor(o, math.huge, 2048)) do
+      for _, r in ipairs(isl.rects) do job.area = job.area + r.w end
+      job.widest = math.max(job.widest or 0, math.min(isl.w, isl.h))
     end
   end
-  return rects, best.w, best.h
+
+  local bases, basePad = {}, nil
+  local function baseGrid(w, h)
+    local key = w * 8192 + h
+    if not bases[key] then
+      local g = newGrid(w, h)
+      -- whole rows at once, from the right (runs are sorted)
+      basePad = basePad or (gap > 0 and padded(keepRuns, gap) or mergeRuns(keepRuns))
+      local i = #basePad
+      while i > 0 do
+        local y = basePad[i].y
+        local row, x = {}, w - 1
+        local free = 1
+        while i > 0 and basePad[i].y == y do
+          local a = math.max(0, basePad[i].x)
+          local b = math.min(w - 1, basePad[i].x + basePad[i].w - 1)
+          while x > b do row[x] = free; free = free + 1; x = x - 1 end
+          local c = 0
+          while x >= a do row[x] = c; c = c - 1; x = x - 1 end
+          if b >= a then free = 1 end
+          i = i - 1
+        end
+        while x >= 0 do row[x] = free; free = free + 1; x = x - 1 end
+        if y >= 0 and y < h then g.rows[y] = row end
+      end
+      bases[key] = g
+    end
+    return bases[key]
+  end
+
+  -- lays everything out in a w x h texture; nil if it does not fit
+  -- limit: give up once a piece ends below this row
+  -- shake: random numbers that disturb the order a little (Pack Tight)
+  function job.pack(w, h, V, limit, maxSize, shake)
+    local canTurn = opts.rotate ~= false
+    local side = math.sqrt(job.area) * 1.05
+    local width = V.wide and math.max(4, floor(side * V.wide)) or w
+    width = math.min(width, math.ceil(side * 4), w)
+    if V.cut then maxSize = math.max(8, floor(side * V.cut)) end
+    local pieces = {}
+    for _, o in ipairs(order) do
+      local islands = islandsFor(o, width, maxSize or 2048)
+      local oArea, first = 0, #pieces + 1
+      local groups, seen = {}, {}
+      for _, isl in ipairs(islands) do
+        if V.rows and canTurn then isl = standing(isl) end
+        local key = V.rows and signature(isl) or isl
+        if not seen[key] then seen[key] = {}; groups[#groups+1] = seen[key] end
+        table.insert(seen[key], isl)
+      end
+      for _, list in ipairs(groups) do
+        -- (made once for every row width; most layouts share them)
+        local first1 = list[1]
+        local key = #list == 1 and 0 or #list * 8192 + width + (V.flip and canTurn and 0.5 or 0)
+        first1.pieces = first1.pieces or {}
+        local p = first1.pieces[key]
+        if not p then
+          if #list > 1 then p = rowsOf(list, o, gap, width, V.flip and canTurn)
+          else p = single(first1, o) end
+          first1.pieces[key] = p
+        end
+        p.area = p.w * p.h
+        oArea = oArea + p.area
+        pieces[#pieces+1] = p
+      end
+      for i = first, #pieces do pieces[i].oArea = oArea end
+    end
+    table.sort(pieces, ORDERS[V.order])
+    if shake then
+      for _ = 1, 1 + #pieces // 12 do
+        local a = shake(#pieces)
+        local b = math.max(1, math.min(#pieces, a + shake(9) - 5))
+        table.insert(pieces, b, table.remove(pieces, a))
+      end
+    end
+    local g = newGrid(w, h, baseGrid(w, h))
+    local out = { spots = {}, w = 0, h = 0, sumY = 0 }
+    local from = {}
+    for _, p in ipairs(pieces) do
+      local x, y, v = nil, nil, p
+      -- a refitted piece stays where it was if there is room
+      local home = opts.home and #p.parts == 1 and opts.home[p.first]
+      if home and gridFitsAt(g, p.rects, home[1], home[2]) then x, y = home[1], home[2] end
+      if not x then
+        local key = p.w * 8192 + p.h + #p.rects * 67108864
+        x, y = gridFind(g, p.rects, p.w, p.h, from[key], limit and limit - p.h)
+        if x and from[key] == nil and #p.rects == p.h then
+          -- full rectangles never find room above an equal one
+          local full = true
+          for _, r in ipairs(p.rects) do if r.w ~= p.w then full = false break end end
+          if full then from[key] = y end
+        end
+        if V.turn and canTurn and p.w ~= p.h then
+          local t = turnPiece(p)
+          local tx, ty = gridFind(g, t.rects, t.w, t.h, 0, x and y + p.h - t.h - 1 or limit and limit - t.h)
+          if tx then x, y, v = tx, ty, t end
+        end
+      end
+      if not x then return nil, p.n end
+      out.spots[#out.spots+1] = { v, x, y }
+      v.mark = v.mark or padded(v.rects, gap)
+      gridMarkRuns(g, v.mark, x, y)
+      out.w, out.h = math.max(out.w, x + v.w), math.max(out.h, y + v.h)
+      out.sumY = out.sumY + (y + v.h) * p.n
+    end
+    return out
+  end
+
+  -- writes a layout into the mesh; returns the info table
+  function job.apply(out, srcW, srcH)
+    local info = { placed = 0, failed = 0, placedFaces = {}, remap = {}, moves = {} }
+    local function put(fi, uv, quiet)
+      local f = mesh.faces[fi]
+      local old = f.uv and #f.uv == #f.v and f.uv or nil
+      local r = old and M.uvRect(f)
+      f.uv = uv
+      info.placed = info.placed + 1
+      if quiet then return end
+      if r and r.x >= 0 and r.y >= 0 and r.x + r.w <= srcW and r.y + r.h <= srcH then
+        for k, p in ipairs(uv) do
+          if abs(p[1] - old[k][1]) > 1e-4 or abs(p[2] - old[k][2]) > 1e-4 then
+            info.remap[#info.remap+1] = { fi = fi, old = old }
+            break
+          end
+        end
+      else
+        info.placedFaces[#info.placedFaces+1] = fi
+      end
+    end
+    for _, s in ipairs(out.spots) do
+      for _, e in ipairs(s[1].parts) do
+        local dx, dy = s[2] + e[2], s[3] + e[3]
+        for _, fi in ipairs(e[1].faces) do
+          local uv = {}
+          for k, p in ipairs(e[1].pts[fi]) do uv[k] = { p[1] + dx, p[2] + dy } end
+          put(fi, uv)
+        end
+      end
+    end
+    for _, t in ipairs(twins) do
+      local uv, src = {}, mesh.faces[t.rep].uv
+      for i = 0, t.n - 1 do
+        local p = src[(t.repAt - 1 + i) % t.n + 1]
+        uv[(t.at - 1 + t.dir * i) % t.n + 1] = { p[1], p[2] }
+      end
+      put(t.fi, uv, true)
+    end
+    return info
+  end
+  return job
+end
+
+-- tries the layouts until the time is up; score(out) = lower is better
+local function bestLayout(job, w, h, opts, score, best, deadline, maxSize)
+  for i = 1, #VARIANTS do
+    -- does not fit neatly: the dense layouts are the ones that may
+    local V = VARIANTS[opts.canGrow and not best and DENSE_FIRST[i] or i]
+    -- (the texture can grow: no point in trying everything to avoid it)
+    if (best or opts.canGrow) and os.clock() > deadline then break end
+    local out = job.pack(w, h, V, nil, maxSize)
+    if out then
+      out.score = score(out) * (1 + V.pen)
+      if not best or out.score < best.score - 1e-6 then best = out; out.texW, out.texH = w, h end
+    end
+  end
+  return best
 end
 
 --[[
   Unwrap.
-  mode "new":    only faces without UVs (or outside the texture) are unwrapped.
+  mode "new":    only faces without UVs (or outside the texture) are unwrapped,
+                 plus opts.redo = { [fi] = true } (opts.given = { [fi] = pts }
+                 their new shape, opts.home = { [fi] = {x, y} } where to stay).
   mode "smart":  also faces whose size changed.
   mode "all":    repack: islands that exist keep their shape but are packed
                  again tightly together with the new ones.
   mode "fresh":  everything is unfolded again from scratch.
+  opts: style, rotate (false = everything stays upright), stack (equal faces of
+        an object share a spot), srcW/srcH (size of the canvas now), budget (s),
+        canGrow (give up early: the caller takes a bigger texture instead)
   Nothing is changed when it does not fit. The caller carries painted pixels
   with info.remap = { {fi = , old = {old uv list}} } (an affine map per face).
   Returns: ok, info (info.placed, info.failed, info.placedFaces, info.remap)
@@ -1632,197 +2394,109 @@ end
 function M.unwrap(mesh, texW, texH, gap, mode, opts)
   gap = gap or 1
   opts = opts or {}
-  local grid = newGrid(texW, texH)
-  local todoByObj, keepByObj, objOrder = {}, {}, {}
-  local function bucket(t, o)
-    if not t[o] then
-      t[o] = {}
-      if not todoByObj[o] and not keepByObj[o] then end
-    end
-    return t[o]
+  local job = newJob(mesh, texW, texH, gap, mode, opts)
+  if job.nTodo == 0 then return true, { placed = 0, failed = 0, placedFaces = {}, remap = {}, moves = {} } end
+  local function score(out)
+    local w, h = math.max(out.w, job.keepW), math.max(out.h, job.keepH)
+    return w * h + 0.2 * math.max(w, h) ^ 2 + 0.05 * w * out.sumY / job.nTodo
   end
-  local seenObj = {}
-  for fi, f in ipairs(mesh.faces) do
-    local o = f.o or 1
-    if not seenObj[o] then seenObj[o] = true; objOrder[#objOrder+1] = o end
-    local r = M.uvRect(f)
-    local hasUV = r and f.uv and #f.uv == #f.v
-    local inside = hasUV and r.x >= 0 and r.y >= 0 and r.x + r.w <= texW and r.y + r.h <= texH
-    local foreign = hasUV and M.isForeignUV(f)
-    local keep
-    if mode == "fresh" then keep = false
-    elseif mode == "all" then keep = false
-    elseif mode == "smart" then
-      if inside and not foreign then
-        local _, w, h = M.projectFace(mesh, f)
-        keep = (r.w == w and r.h == h) or (r.w == h and r.h == w)
-      else
-        keep = inside and foreign
-      end
-    else
-      keep = inside
-    end
-    if keep then
-      table.insert(bucket(keepByObj, o), fi)
-    else
-      table.insert(bucket(todoByObj, o), fi)
-    end
+  local deadline = os.clock() + (opts.budget or 0.012)
+  local best
+  if job.area <= texW * texH then
+    best = bestLayout(job, texW, texH, opts, score, nil, deadline)
+    -- bands longer than the texture are cut
+    if not best and not opts.canGrow then best = bestLayout(job, texW, texH, opts, score, nil, deadline, math.max(texW, texH)) end
+    if not best and not opts.canGrow then best = bestLayout(job, texW, texH, opts, score, nil, deadline, math.min(texW, texH)) end
   end
-  table.sort(objOrder)
-  -- kept faces block their space
-  for _, o in ipairs(objOrder) do
-    for _, fi in ipairs(keepByObj[o] or {}) do
-      for _, r in ipairs(M.faceCover(mesh.faces[fi])) do gridMarkRect(grid, r, gap) end
-    end
+  if not best then
+    return false, { placed = 0, failed = job.nTodo, placedFaces = {}, remap = {}, moves = {}, job = job }
   end
-
-  local maxIsl = math.max(texW, texH)
-  -- styles: "strips" joins smooth surfaces only (cylinder sides, sphere gores),
-  -- "islands" also unfolds boxes (a cube becomes a cross), "faces" = no joins
-  local style = opts.style or (opts.separate and "faces") or "strips"
-  local sep = style == "faces"
-  local minDot = style == "islands" and -0.5 or 0.45
-  local blocks = {}
-  local nTodo = 0
-  for _, o in ipairs(objOrder) do
-    local fis = todoByObj[o]
-    if fis and #fis > 0 then
-      nTodo = nTodo + #fis
-      local islands = {}
-      if mode == "all" then
-        -- keep the shape of islands that are already pixel-aligned
-        local old, raw = {}, {}
-        for _, fi in ipairs(fis) do
-          local f = mesh.faces[fi]
-          if f.uv and #f.uv == #f.v and not M.isForeignUV(f) then old[#old+1] = fi else raw[#raw+1] = fi end
-        end
-        for _, isl in ipairs(existingIslands(mesh, old)) do islands[#islands+1] = isl end
-        for _, isl in ipairs(buildIslands(mesh, raw, maxIsl, sep, minDot)) do islands[#islands+1] = isl end
-      else
-        islands = buildIslands(mesh, fis, maxIsl, sep, minDot)
-      end
-      -- every island is placed on its own: small pieces fill the holes
-      -- between big ones
-      for _, isl in ipairs(islands) do
-        isl.ox, isl.oy = 0, 0
-        blocks[#blocks+1] = { o = o, isl = isl, w = isl.w, h = isl.h, n = #isl.faces }
-      end
-    end
-  end
-
-  -- a quarter-turned copy of an island (used when it fits better that way)
-  local allowRot = opts.rotate ~= false
-  local function rotated(isl)
-    if isl.rot ~= nil then return isl.rot end
-    if isl.w == isl.h and #isl.faces == 1 and #mesh.faces[isl.faces[1]].v == 4 then isl.rot = false; return false end
-    local r = { faces = isl.faces, pts = {}, rects = {}, w = isl.h, h = isl.w, ox = 0, oy = 0, rot = false }
-    for _, fi in ipairs(isl.faces) do
-      local t = {}
-      -- 90 degrees clockwise with y down: (x, y) -> (H - y, x)
-      for k, p in ipairs(isl.pts[fi]) do t[k] = { isl.h - p[2], p[1] } end
-      r.pts[fi] = t
-      for _, run in ipairs(M.cover(t)) do r.rects[#r.rects+1] = run end
-    end
-    isl.rot = r
-    return r
-  end
-
-  local orders = {
-    function(a, b) if a.h ~= b.h then return a.h > b.h end if a.w ~= b.w then return a.w > b.w end return a.isl.faces[1] < b.isl.faces[1] end,
-    function(a, b) local aa, bb = a.w * a.h, b.w * b.h if aa ~= bb then return aa > bb end return a.isl.faces[1] < b.isl.faces[1] end,
-    function(a, b) local ma, mb = math.max(a.w, a.h), math.max(b.w, b.h) if ma ~= mb then return ma > mb end
-      if a.w * a.h ~= b.w * b.h then return a.w * a.h > b.w * b.h end return a.isl.faces[1] < b.isl.faces[1] end,
-  }
-  -- with many pieces one ordering is enough (keeps it fast)
-  local nOrders = (#blocks <= 120 and (opts.thorough or mode ~= "new")) and #orders or 1
-  local baseCells = grid.cells
-  local best, failed
-  for oiN = 1, nOrders do
-    local list = {}
-    for k, b in ipairs(blocks) do list[k] = b end
-    table.sort(list, orders[oiN])
-    local cells = {}
-    for k, v in pairs(baseCells) do cells[k] = v end
-    local g = { w = grid.w, h = grid.h, cells = cells }
-    local placements, nFail = {}, 0
-    local maxX, maxY = 0, 0
-    for _, b in ipairs(list) do
-      -- lowest bottom edge wins, then the leftmost; upright first
-      local bestP
-      local variants = { b.isl }
-      if allowRot then local r = rotated(b.isl); if r then variants[2] = r end end
-      for _, v in ipairs(variants) do
-        local x, y = gridFind(g, v.rects, v.w, v.h)
-        if x and (not bestP or y + v.h < bestP.y + bestP.v.h or (y + v.h == bestP.y + bestP.v.h and x < bestP.x)) then
-          bestP = { x = x, y = y, v = v }
-        end
-      end
-      if not bestP then
-        nFail = nFail + b.n
-        break
-      end
-      placements[#placements+1] = { isl = bestP.v, x = bestP.x, y = bestP.y }
-      for _, r in ipairs(bestP.v.rects) do gridMarkRect(g, { x = r.x + bestP.x, y = r.y + bestP.y, w = r.w, h = r.h }, gap) end
-      maxX = math.max(maxX, bestP.x + bestP.v.w)
-      maxY = math.max(maxY, bestP.y + bestP.v.h)
-    end
-    if nFail == 0 then
-      local score = maxX * maxY
-      if not best or score < best.score then best = { score = score, placements = placements } end
-    else
-      failed = nFail
-    end
-  end
-  failed = best and 0 or math.max(1, failed or 1)
-  local placements = best and best.placements or {}
-  local info = { placed = 0, failed = failed, placedFaces = {}, remap = {}, moves = {} }
-  if failed > 0 then return false, info end
-  -- apply
-  for _, pl in ipairs(placements) do
-    for _, isl in ipairs({ pl.isl }) do
-      local dx, dy = pl.x, pl.y
-      for _, fi in ipairs(isl.faces) do
-        local f = mesh.faces[fi]
-        local old
-        if f.uv and #f.uv == #f.v then
-          old = {}
-          for k, uv in ipairs(f.uv) do old[k] = { uv[1], uv[2] } end
-        end
-        local oldR = old and M.uvRect(f)
-        -- (old pixels live on the canvas as it is now, which may be bigger
-        -- than the target when packing tight)
-        local srcW, srcH = opts.srcW or texW, opts.srcH or texH
-        local oldInside = oldR and oldR.x >= 0 and oldR.y >= 0 and oldR.x + oldR.w <= srcW and oldR.y + oldR.h <= srcH
-        f.uv = {}
-        for k, p in ipairs(isl.pts[fi]) do f.uv[k] = { p[1] + dx, p[2] + dy } end
-        if old and oldInside then
-          local same = true
-          for k, uv in ipairs(f.uv) do
-            if abs(uv[1] - old[k][1]) > 1e-4 or abs(uv[2] - old[k][2]) > 1e-4 then same = false break end
-          end
-          if not same then info.remap[#info.remap+1] = { fi = fi, old = old } end
-        else
-          info.placedFaces[#info.placedFaces+1] = fi
-        end
-        info.placed = info.placed + 1
-      end
-    end
-  end
-  return true, info
+  return true, job.apply(best, opts.srcW or texW, opts.srcH or texH)
 end
 
--- the smallest texture (multiples of 8, roughly square) that holds every
--- face; used by "Pack Tight"
-function M.tightSize(mesh, gap, mode)
-  local area = 0
-  for _, f in ipairs(mesh.faces) do
-    local r = f.uv and M.uvRect(f)
-    local w, h
-    if r and mode ~= "fresh" then w, h = r.w, r.h else local _; _, w, h = M.projectFace(mesh, f) end
-    area = area + (w + gap) * (h + gap)
+-- Like unwrap, but picks the texture size: at least minW x minH, in steps.
+-- Returns ok, info, w, h.
+function M.unwrapSized(mesh, minW, minH, step, gap, mode, opts)
+  gap = gap or 1
+  opts = opts or {}
+  local MAX = 2048
+  -- opts.job: the work a failed M.unwrap already did (same mesh and options)
+  local job = opts.job or newJob(mesh, opts.srcW or minW, opts.srcH or minH, gap, mode, opts)
+  minW, minH = math.max(minW, job.keepW), math.max(minH, job.keepH)
+  local function up(v, m) return m + math.max(0, math.ceil((v - m) / step)) * step end
+  local function cost(w, h) return w * h * math.sqrt(math.max(w, h) / math.min(w, h)) end
+  -- widths around the ideal side first, then further away
+  local side = math.sqrt(math.max(job.area * 1.12, minW * minH))
+  local widths, seen = {}, {}
+  local function add(w)
+    w = up(w, minW)
+    if w <= MAX and not seen[w] then seen[w] = true; widths[#widths+1] = w end
   end
-  local side = math.max(8, math.ceil(math.sqrt(area) / 8) * 8)
-  return side
+  add(minW); add(side)
+  for k = 1, 10 do add(side + k * step); add(math.max(minW, side - k * step)) end
+  add(side * 1.5); add(side * 2); add(job.widest or 0); add(MAX)
+  -- the most promising widths first, each with the first few layouts, then
+  -- the rest while there is time
+  local tries = {}
+  local function ideal(w) return cost(w, up(math.max(job.area * 1.35 / w, job.widest or 0, minH), minH)) end
+  local order = {}
+  for j, w in ipairs(widths) do order[j] = { w, ideal(w) } end
+  table.sort(order, function(a, b) if a[2] ~= b[2] then return a[2] < b[2] end return a[1] > b[1] end)
+  for i in ipairs(VARIANTS) do
+    for j in ipairs(order) do tries[#tries+1] = { i, j, (i - 1) * 2 + j } end
+  end
+  table.sort(tries, function(a, b) if a[3] ~= b[3] then return a[3] < b[3] end return a[1] < b[1] end)
+  local deadline = os.clock() + (opts.budget or 0.01)
+  local best
+  for _, t in ipairs(tries) do
+    if best and os.clock() > deadline then break end
+    local V, w = VARIANTS[t[1]], order[t[2]][1]
+    if not best or cost(w, up(math.max(minH, math.ceil(job.area / w)), minH)) * (1 + V.pen) < best.score then
+      -- no use going lower than the best texture so far allows
+      local limit = best and math.min(MAX, up(best.score / (1 + V.pen) / w, minH)) or MAX
+      local out = job.pack(w, MAX, V, limit)
+      if out then
+        local tw, th = up(math.max(out.w, job.keepW), minW), up(math.max(out.h, job.keepH), minH)
+        out.score = cost(tw, th) * (1 + V.pen) + out.w * out.h * 1e-3
+        if not best or out.score < best.score - 1e-6 then best = out; out.texW, out.texH = tw, th end
+      end
+    end
+  end
+  if best and opts.shake then
+    -- time left: the best layouts again with the pieces in slightly other
+    -- orders, only looking for textures that beat the best one
+    local seed = 12345
+    local function shake(n) seed = (seed * 1103515245 + 12345) % 2147483648; return (seed >> 8) % n + 1 end
+    local idle = 0
+    while os.clock() < deadline and idle < 400 do
+      idle = idle + 1
+      local V = VARIANTS[shake(#VARIANTS)]
+      local w = order[shake(math.min(#order, 6))][1]
+      local ideal1 = cost(w, up(math.max(minH, math.ceil(job.area / w)), minH)) * (1 + V.pen)
+      if ideal1 < best.score * 0.999 then
+        local out = job.pack(w, MAX, V, math.min(MAX, up(best.score / (1 + V.pen) / w, minH)), nil, shake)
+        if out then
+          local tw, th = up(math.max(out.w, job.keepW), minW), up(math.max(out.h, job.keepH), minH)
+          out.score = cost(tw, th) * (1 + V.pen) + out.w * out.h * 1e-3
+          if out.score < best.score * 0.995 then best = out; out.texW, out.texH = tw, th; idle = 0 end
+        end
+      end
+    end
+  end
+  if not best then
+    return false, { placed = 0, failed = job.nTodo, placedFaces = {}, remap = {}, moves = {} }
+  end
+  return true, job.apply(best, opts.srcW or minW, opts.srcH or minH), best.texW, best.texH
+end
+
+-- packs everything into the smallest texture (multiples of 8, roughly square).
+-- mode "all" keeps the pieces, "fresh" unfolds again. Returns ok, info, w, h
+function M.packTight(mesh, gap, mode, opts)
+  local o = {}
+  for k, v in pairs(opts or {}) do o[k] = v end
+  o.budget = o.budget or 0.35
+  o.shake = true
+  return M.unwrapSized(mesh, 8, 8, 8, gap, mode, o)
 end
 
 -- affine map from one face's new UVs to its old UVs: returns fn(u, v) -> ou, ov
@@ -1846,6 +2520,126 @@ function M.uvAffine(newUV, oldUV)
     end
   end
   return nil
+end
+
+-- For a face that changed its size: fn(u, v) from the new UVs to the old ones
+-- that never scales. The corners listed in `anchors` did not move in 3D, so
+-- the painting stays put there; the rest is cut off or shows new space.
+function M.uvAnchored(newUV, oldUV, anchors)
+  local bestF, bestE
+  for q = 1, 4 do
+    local c, sn = QUARTER[q][1], QUARTER[q][2]
+    local tx, ty = 0, 0
+    for _, k in ipairs(anchors) do
+      local p = newUV[k]
+      tx = tx + oldUV[k][1] - (c * p[1] - sn * p[2])
+      ty = ty + oldUV[k][2] - (sn * p[1] + c * p[2])
+    end
+    tx, ty = floor(tx / #anchors + 0.5), floor(ty / #anchors + 0.5)
+    local e = 0
+    for k, p in ipairs(newUV) do
+      local dx = c * p[1] - sn * p[2] + tx - oldUV[k][1]
+      local dy = sn * p[1] + c * p[2] + ty - oldUV[k][2]
+      e = e + math.sqrt(dx * dx + dy * dy)
+    end
+    for _, k in ipairs(anchors) do
+      local p = newUV[k]
+      e = e + 20 * (abs(c * p[1] - sn * p[2] + tx - oldUV[k][1]) + abs(sn * p[1] + c * p[2] + ty - oldUV[k][2]))
+    end
+    if not bestE or e < bestE - 1e-6 then
+      bestE = e
+      bestF = function(u, v) return c * u - sn * v + tx, sn * u + c * v + ty end
+    end
+  end
+  return bestF
+end
+
+-- New UVs for a face that changed its size while some corners stayed: those
+-- keep their pixels exactly, the moved ones go to whole pixels. nil when the
+-- face has to be laid out from scratch. Returns pts (relative, as snapFace).
+function M.growFace(mesh, f, anchors)
+  if #anchors < 2 then return nil end
+  local raw = M.projectFace(mesh, f)
+  local old, n = f.uv, #raw
+  -- the turn that puts the projection onto the old UVs, from the two corners
+  -- furthest apart
+  local a, b, far = nil, nil, 0.5
+  for i = 1, #anchors - 1 do
+    for j = i + 1, #anchors do
+      local p, q = raw[anchors[i]], raw[anchors[j]]
+      local d = (p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2
+      if d > far then a, b, far = anchors[i], anchors[j], d end
+    end
+  end
+  if not a then return nil end
+  local x1, y1 = raw[b][1] - raw[a][1], raw[b][2] - raw[a][2]
+  local x2, y2 = old[b][1] - old[a][1], old[b][2] - old[a][2]
+  local l1, l2 = math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2)
+  if l2 < 0.5 then return nil end
+  local c, sn = (x1 * x2 + y1 * y2) / (l1 * l2), (x1 * y2 - y1 * x2) / (l1 * l2)
+  local isAnchor, out = {}, {}
+  for _, k in ipairs(anchors) do isAnchor[k] = true end
+  for k = 1, n do
+    if isAnchor[k] then out[k] = { old[k][1], old[k][2] }
+    else
+      local dx, dy = raw[k][1] - raw[a][1], raw[k][2] - raw[a][2]
+      local p = { old[a][1] + c * dx - sn * dy, old[a][2] + sn * dx + c * dy }
+      for ax = 1, 2 do
+        -- on the same row / column as an old corner: stays on it
+        local v
+        for j = 1, n do if abs(old[j][ax] - p[ax]) < 0.02 then v = old[j][ax] break end end
+        if not v then
+          local kept = abs(old[k][ax] - p[ax]) < 0.5 and old[k][ax]
+          v = kept or floor(p[ax] + 0.5)
+        end
+        p[ax] = v
+      end
+      out[k] = p
+    end
+  end
+  if signedArea(out) > -0.5 then return nil end
+  local function turnsBack(pts)
+    for k = 1, n do
+      local p, q, r = pts[k], pts[k % n + 1], pts[(k + 1) % n + 1]
+      if (q[1] - p[1]) * (r[2] - q[2]) - (q[2] - p[2]) * (r[1] - q[1]) > 1e-6 then return true end
+    end
+    return false
+  end
+  if turnsBack(out) and not turnsBack(raw) then return nil end
+  return out
+end
+
+-- After M.inset with the inner corners moved in: the inner face and the ring
+-- each take the part of the old UVs they cover, so the painting stays put.
+-- rings = { { fi = inner face, outer = {vi...}, ring = {fi...} }, ... }
+function M.insetUVs(mesh, rings)
+  for _, e in ipairs(rings) do
+    local f = mesh.faces[e.fi]
+    local n = #f.v
+    if f.uv and #f.uv == n then
+      local c, cu = { 0, 0, 0 }, { 0, 0 }
+      for k = 1, n do
+        local p = mesh.verts[e.outer[k]]
+        for i = 1, 3 do c[i] = c[i] + p[i] / n end
+        cu[1], cu[2] = cu[1] + f.uv[k][1] / n, cu[2] + f.uv[k][2] / n
+      end
+      local inner, moved = {}, false
+      for k = 1, n do
+        local o, p = mesh.verts[e.outer[k]], mesh.verts[f.v[k]]
+        local full = len(sub(c, o))
+        local t = full > 1e-6 and len(sub(p, o)) / full or 0
+        if t > 1e-3 then moved = true end
+        inner[k] = { f.uv[k][1] + (cu[1] - f.uv[k][1]) * t, f.uv[k][2] + (cu[2] - f.uv[k][2]) * t }
+      end
+      if moved then
+        for k = 1, n do
+          local j = k % n + 1
+          mesh.faces[e.ring[k]].uv = { f.uv[k], f.uv[j], { inner[j][1], inner[j][2] }, { inner[k][1], inner[k][2] } }
+        end
+        f.uv = inner
+      end
+    end
+  end
 end
 
 -- texel centers of a face's UV polygon (rect texels whose center is inside
@@ -2481,7 +3275,7 @@ function M.inset(mesh, faceSet)
   local list = {}
   for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
   table.sort(list)
-  local inner, rig = {}, {}
+  local inner, rig, rings = {}, {}, {}
   for _, fi in ipairs(list) do
     local f = mesh.faces[fi]
     local c = M.faceCenter(mesh, f)
@@ -2493,14 +3287,17 @@ function M.inset(mesh, faceSet)
       iv[k] = #mesh.verts
       rig[iv[k]] = { outer = f.v[k], center = c }
     end
+    local ring = { fi = fi, outer = f.v, ring = {} }
+    rings[#rings+1] = ring
     for k = 1, n do
       local j = k % n + 1
       mesh.faces[#mesh.faces+1] = { v = { f.v[k], f.v[j], iv[j], iv[k] }, o = f.o }
+      ring.ring[k] = #mesh.faces
     end
     f.v = iv           -- the inner face keeps its UVs (and its painting)
     inner[fi] = true
   end
-  return inner, rig
+  return inner, rig, rings   -- rings: for M.insetUVs
 end
 
 -- vertex -> its mirror across x = 0 (only for vertices that have one)

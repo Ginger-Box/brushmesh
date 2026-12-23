@@ -543,34 +543,61 @@ function X.ensureObjLayer(oi, map)
   return X.objLayer(oi, map) or X.createObjLayer(oi)
 end
 
+-- fn(x, y) -> the nearest pixel that belongs to a UV polygon: new space on a
+-- face that grew continues the painting's edge
+function X.clampTo(uv)
+  local rows, y0, y1 = {}, math.huge, -math.huge
+  for _, r in ipairs(M.cover(uv)) do rows[r.y] = r; y0 = min(y0, r.y); y1 = max(y1, r.y) end
+  return function(x, y)
+    y = max(y0, min(y1, y))
+    local r = rows[y]
+    if not r then return x, y end
+    return max(r.x, min(r.x + r.w - 1, x)), y
+  end
+end
+
 -- (inside a transaction) carries painted pixels along when faces get new
 -- UVs: every texel of the new spot is read from the matching spot of the old
 -- UVs (exact for moves, quarter turns and flips)
 function X.remapPixels(remap)
   if not remap or #remap == 0 then return end
-  local byObj = {}
+  local byObj, moving = {}, {}
   for _, e in ipairs(remap) do
     local f = S.mesh.faces[e.fi]
-    local fn = f and f.uv and M.uvAffine(f.uv, e.old)
+    local fn = f and f.uv and (e.anchor and M.uvAnchored(f.uv, e.old, e.anchor) or M.uvAffine(f.uv, e.old))
     if fn then
       byObj[f.o] = byObj[f.o] or {}
-      table.insert(byObj[f.o], { f = f, fn = fn, old = e.old })
+      moving[f] = true
+      table.insert(byObj[f.o], { f = f, fn = fn, old = e.old, clamp = X.clampTo(e.old) })
     end
   end
   local map = X.layerMap()
   for oi, list in pairs(byObj) do
     local layer = X.ensureObjLayer(oi, map)
+    -- pixels under faces that stay (cut faces share the pixels on the cut)
+    local stay = {}
+    for _, f in ipairs(S.mesh.faces) do
+      if f.o == oi and f.uv and not moving[f] then
+        for _, r in ipairs(M.faceCover(f)) do
+          for x = r.x, r.x + r.w - 1 do stay[r.y * 65536 + x] = true end
+        end
+      end
+    end
     for _, fr in ipairs(S.sprite.frames) do
       local src = X.celImage(layer, fr)
       local out = Image(src)
       local W, H = src.width, src.height
       -- the old spots are emptied first
       for _, e in ipairs(list) do
-        for _, r in ipairs(M.cover(e.old)) do X.fillRect(out, r, 0) end
+        for _, r in ipairs(M.cover(e.old)) do
+          for x = max(0, r.x), min(W, r.x + r.w) - 1 do
+            if r.y >= 0 and r.y < H and not stay[r.y * 65536 + x] then out:drawPixel(x, r.y, 0) end
+          end
+        end
       end
       local function copy(e, x, y)
         local u, v = e.fn(x + 0.5, y + 0.5)
-        local sx, sy = floor(u), floor(v)
+        local sx, sy = e.clamp(floor(u + 1e-6), floor(v + 1e-6))
         if sx >= 0 and sy >= 0 and sx < W and sy < H and x >= 0 and y >= 0 and x < W and y < H then
           out:drawPixel(x, y, src:getPixel(sx, sy))
         end
@@ -586,6 +613,63 @@ function X.remapPixels(remap)
       end
       X.setCelImage(layer, fr, out)
     end
+  end
+end
+
+-- (inside a transaction) new faces that replace a part of an older surface
+-- (bevels): every pixel takes the color of the nearest spot of the old one.
+-- from = { mesh = the mesh before, obj = its object, faces = {fi = true} }
+function X.fillFromSurface(from, placed)
+  local old = {}
+  for _, f in ipairs(from.mesh.faces) do
+    if f.o == from.obj and f.uv and #f.uv == #f.v then
+      local fr = M.faceFrame(from.mesh, f)
+      if fr then
+        old[#old+1] = { fr = fr, n = M.faceNormal(from.mesh, f), p = from.mesh.verts[f.v[1]], c = M.faceCenter(from.mesh, f),
+          clamp = X.clampTo(f.uv) }
+      end
+    end
+  end
+  local layer = #old > 0 and X.objLayer(from.obj)
+  if not layer then return end
+  local plan = {}
+  for _, fi in ipairs(placed) do
+    local f = S.mesh.faces[fi]
+    local fr = from.faces[fi] and M.faceFrame(S.mesh, f)
+    if fr then
+      -- the few old faces closest to this one are enough to look at
+      local function dist(e, p)
+        local d = abs(V3.dot(V3.sub(p, e.p), e.n))
+        local u, v = M.frameToUV(e.fr, p)
+        local x, y = floor(u + 1e-4), floor(v + 1e-4)
+        local cx, cy = e.clamp(x, y)
+        return d + math.sqrt((x - cx) ^ 2 + (y - cy) ^ 2), cx, cy
+      end
+      local c, near = M.faceCenter(S.mesh, f), {}
+      for i, e in ipairs(old) do near[i] = { dist(e, c), i, e } end
+      table.sort(near, function(a, b) if abs(a[1] - b[1]) > 1e-6 then return a[1] < b[1] end return a[2] < b[2] end)
+      for _, r in ipairs(M.faceCover(f)) do
+        for x = r.x, r.x + r.w - 1 do
+          local p = M.frameToWorld(fr, x + 0.5, r.y + 0.5)
+          local best, bx, by
+          for i = 1, min(5, #near) do
+            local d, cx, cy = dist(near[i][3], p)
+            if not best or d < best - 1e-4 then best, bx, by = d, cx, cy end
+          end
+          if bx then plan[#plan+1] = { x, r.y, bx, by } end
+        end
+      end
+    end
+  end
+  for _, fr in ipairs(S.sprite.frames) do
+    local img = X.celImage(layer, fr)
+    local W, H = img.width, img.height
+    local vals = {}
+    for i, q in ipairs(plan) do
+      vals[i] = q[3] >= 0 and q[4] >= 0 and q[3] < W and q[4] < H and img:getPixel(q[3], q[4]) or 0
+    end
+    for i, q in ipairs(plan) do if vals[i] >> 24 > 0 then img:drawPixel(q[1], q[2], vals[i]) end end
+    X.setCelImage(layer, fr, img)
   end
 end
 
@@ -734,13 +818,23 @@ local setMode
 -- color on their object's layer. Returns ok, info, newW, newH of that unwrap.
 local function commitMesh(label, extra, unwrapMode, size)
   if app.sprite ~= S.sprite then error("switch to the model's tab first") end
-  local uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, unwrapMode or "new", size)
+  local refit, fillFrom = S.refit, S.fillFrom
+  S.refit, S.fillFrom = nil, nil
+  local uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, unwrapMode or "new", size, refit)
+  if refit and uok then
+    for _, e in ipairs(uinfo.remap) do e.anchor = refit.anchor[e.fi] end
+  elseif refit then
+    -- no room at the right size: the faces stay stretched
+    uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, "new")
+  end
   local shrink = nw and (nw < S.sprite.width or nh < S.sprite.height)
   S.busy = true
   local ok, err = pcall(app.transaction, label, function()
-    if nw and not shrink then growCanvas(S.sprite, nw, nh) end
+    -- (narrower but higher: first room for both, the rest is cut off below)
+    if nw then growCanvas(S.sprite, max(nw, S.sprite.width), max(nh, S.sprite.height)) end
     X.remapPixels(uinfo.remap)
     X.fillNewFaces(uinfo.placedFaces)
+    if fillFrom then X.fillFromSurface(fillFrom, uinfo.placedFaces) end
     if extra then extra(uinfo) end
     if S.afterCommit then local f = S.afterCommit; S.afterCommit = nil; f(uinfo) end
     -- object names follow into their layers
@@ -2235,21 +2329,172 @@ local function texFor(fi)
   return (S.texByObj and S.texByObj[f.o]) or S.tex
 end
 
+-- the texels a face covers: { [y * 65536 + x] = true } (kept until the mesh changes)
+function X.faceCells(fi)
+  local c = S.cellCache
+  if not c or c.mesh ~= S.mesh or c.rev ~= S.rev then c = { mesh = S.mesh, rev = S.rev }; S.cellCache = c end
+  local cells = c[fi]
+  if not cells then
+    cells = {}
+    for _, r in ipairs(M.faceCover(S.mesh.faces[fi])) do
+      for xx = r.x, r.x + r.w - 1 do cells[r.y * 65536 + xx] = true end
+    end
+    c[fi] = cells
+  end
+  return cells
+end
+
+-- "Paint only selected faces" (M): Edit Mode's face selection is the mask
+function X.canPaint(fi)
+  if not S.paintMask or next(S.sel.faces) == nil then return true end
+  return S.sel.faces[fi] == true
+end
+
+-- faces across each edge of a face: { {fi, k, gi, j}, ... } (same object)
+function X.faceNeighbours(fi)
+  local c = S.nbCache
+  if not c or c.mesh ~= S.mesh or c.rev ~= S.rev then
+    c = { mesh = S.mesh, rev = S.rev, edges = {} }
+    for gi, g in ipairs(S.mesh.faces) do
+      if g.uv then
+        local n = #g.v
+        for k = 1, n do
+          local key = M.ekey(g.v[k], g.v[k % n + 1])
+          local l = c.edges[key]
+          if not l then l = {}; c.edges[key] = l end
+          l[#l+1] = gi; l[#l+1] = k
+        end
+      end
+    end
+    S.nbCache = c
+  end
+  local out = {}
+  local f = S.mesh.faces[fi]
+  local n = #f.v
+  for k = 1, n do
+    local l = c.edges[M.ekey(f.v[k], f.v[k % n + 1])] or {}
+    for i = 1, #l, 2 do
+      if l[i] ~= fi and S.mesh.faces[l[i]].o == f.o then out[#out+1] = { k = k, gi = l[i], j = l[i + 1] } end
+    end
+  end
+  return out
+end
+
+-- The texture around face fi folded flat: calls visit(gi, T) for the face and
+-- its neighbours, nearest first. T = {a, b, c, d, tx, ty} takes texel
+-- coordinates of gi back to the plane of fi. visit returns true to go on to
+-- the faces next to gi. Only faces you can see take part.
+function X.unfoldAround(fi, visit)
+  local mesh = S.mesh
+  local queue, seen, at = { { fi, { 1, 0, 0, 1, 0, 0 } } }, { [fi] = true }, 1
+  while queue[at] and at <= 200 do
+    local cur, T0 = queue[at][1], queue[at][2]
+    at = at + 1
+    if visit(cur, T0) then
+      local f = mesh.faces[cur]
+      for _, e in ipairs(X.faceNeighbours(cur)) do
+        if not seen[e.gi] and S.B.fbox[e.gi] then
+          local g = mesh.faces[e.gi]
+          local a1, b1 = f.uv[e.k], f.uv[e.k % #f.v + 1]
+          local a2, b2 = g.uv[e.j], g.uv[e.j % #g.v + 1]
+          if g.v[e.j] ~= f.v[e.k] then a2, b2 = b2, a2 end
+          local x1, y1, x2, y2 = b1[1] - a1[1], b1[2] - a1[2], b2[1] - a2[1], b2[2] - a2[2]
+          local l1, l2 = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2
+          if l1 > 1e-6 and l2 > 1e-6 then
+            seen[e.gi] = true
+            -- both sides of the seam must fold open, not over each other
+            local mirrored = (X.uvArea(f) > 0) ~= (X.uvArea(g) > 0)
+            local s2 = mirrored and -1 or 1
+            local yy = y2 * s2
+            local len = math.sqrt(l1 * l2)
+            local c, sn = (x1 * x2 + y1 * yy) / len, (y1 * x2 - x1 * yy) / len
+            -- (x, y) of g -> f's plane
+            local A = { c, -sn * s2, sn, c * s2 }
+            local mx, my = (a2[1] + b2[1]) / 2, (a2[2] + b2[2]) / 2
+            local tx = (a1[1] + b1[1]) / 2 - (A[1] * mx + A[2] * my)
+            local ty = (a1[2] + b1[2]) / 2 - (A[3] * mx + A[4] * my)
+            queue[#queue+1] = { e.gi, {
+              T0[1] * A[1] + T0[2] * A[3], T0[1] * A[2] + T0[2] * A[4],
+              T0[3] * A[1] + T0[4] * A[3], T0[3] * A[2] + T0[4] * A[4],
+              T0[1] * tx + T0[2] * ty + T0[5], T0[3] * tx + T0[4] * ty + T0[6] } }
+          end
+        end
+      end
+    end
+  end
+end
+
+function X.uvArea(f)
+  local a, n = 0, #f.uv
+  for k = 1, n do local p, q = f.uv[k], f.uv[k % n + 1]; a = a + p[1] * q[2] - q[1] * p[2] end
+  return a
+end
+
+-- Texels to paint for a set of points on face fi's plane: pts = { {x, y, value}, ... }.
+-- Points past the face's edge continue on the visible face next to it.
+-- Returns { {x, y, value, face}, ... }
+function X.spreadTexels(fi, pts)
+  local out, rest, nRest = {}, {}, 0
+  local cells = X.faceCells(fi)
+  local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+  for _, p in ipairs(pts) do
+    local k = p[2] * 65536 + p[1]
+    if cells[k] then out[#out+1] = { p[1], p[2], p[3], fi }
+    else
+      rest[k] = p; nRest = nRest + 1
+      x0, y0, x1, y1 = min(x0, p[1]), min(y0, p[2]), max(x1, p[1]), max(y1, p[2])
+    end
+  end
+  if nRest == 0 then return out end
+  X.unfoldAround(fi, function(gi, Q)
+    if gi == fi then return true end
+    -- the texels of gi that may fall on the points: the points' box, turned
+    local bx0, by0, bx1, by1 = math.huge, math.huge, -math.huge, -math.huge
+    for i = 0, 3 do
+      local x = (i % 2 == 0 and x0 or x1 + 1) - Q[5]
+      local y = (i < 2 and y0 or y1 + 1) - Q[6]
+      -- (Q is a turn or a mirrored turn: its inverse is the transpose)
+      local u, v = Q[1] * x + Q[3] * y, Q[2] * x + Q[4] * y
+      bx0, by0, bx1, by1 = min(bx0, u), min(by0, v), max(bx1, u), max(by1, v)
+    end
+    local r = M.uvRect(S.mesh.faces[gi])
+    local gc, hit = nil, false
+    for y = max(r.y, floor(by0)), min(r.y + r.h - 1, floor(by1)) do
+      for x = max(r.x, floor(bx0)), min(r.x + r.w - 1, floor(bx1)) do
+        local px, py = Q[1] * (x + 0.5) + Q[2] * (y + 0.5) + Q[5], Q[3] * (x + 0.5) + Q[4] * (y + 0.5) + Q[6]
+        local p = rest[floor(py + 1e-6) * 65536 + floor(px + 1e-6)]
+        if p then
+          gc = gc or X.faceCells(gi)
+          if gc[y * 65536 + x] then out[#out+1] = { x, y, p[3], gi }; hit = true end
+        end
+      end
+    end
+    return hit
+  end)
+  return out
+end
+
+-- where texel (tx, ty) of face gi lies on face fi's plane (nil: not connected)
+function X.texelSeenFrom(fi, gi, tx, ty)
+  if fi == gi then return tx, ty end
+  local rx, ry
+  X.unfoldAround(fi, function(hi, Q)
+    if hi == gi and not rx then
+      rx = floor(Q[1] * (tx + 0.5) + Q[2] * (ty + 0.5) + Q[5] + 1e-6)
+      ry = floor(Q[3] * (tx + 0.5) + Q[4] * (ty + 0.5) + Q[6] + 1e-6)
+    end
+    return rx == nil
+  end)
+  return rx, ry
+end
+
 -- writes one texel of face fi (clipped to the face's piece of the texture);
 -- remembers the old value so shape tools can redraw their preview
 function X.putTexel(x, y, value, fi, changed)
   local f = S.mesh.faces[fi]
   -- only texels this face really covers (neighbouring triangles may sit
   -- inside its bounding box)
-  local cells = S.stroke.rects[fi]
-  if not cells then
-    cells = {}
-    for _, r in ipairs(M.faceCover(f)) do
-      for xx = r.x, r.x + r.w - 1 do cells[r.y * 65536 + xx] = true end
-    end
-    S.stroke.rects[fi] = cells
-  end
-  if not cells[y * 65536 + x] then return end
+  if not X.faceCells(fi)[y * 65536 + x] or not X.canPaint(fi) then return end
   if x < 0 or y < 0 or x >= S.tex.w or y >= S.tex.h then return end
   local layer = X.faceLayer(fi)
   local img = X.strokeImage(layer)
@@ -2345,7 +2590,14 @@ function X.brushMask()
   return pts
 end
 
-local function paintDab(hit, changed, faces)
+-- the texels under the brush at a hit: { {x, y, color or nil, face}, ... }
+function X.dabTexels(hit, mask)
+  local pts = {}
+  for i, d in ipairs(mask) do pts[i] = { hit.tx + d[1], hit.ty + d[2], d[3] } end
+  return X.spreadTexels(hit.face, pts)
+end
+
+local function paintDab(hit, changed)
   local f = S.mesh.faces[hit.face]
   if not f or not f.uv or not hit.tx then return end
   local tool = S.paintTool
@@ -2353,64 +2605,132 @@ local function paintDab(hit, changed, faces)
   local mask = S.stroke.mask or X.brushMask()
   S.stroke.mask = mask
   if tool == "blur" then
-    -- average of the 3x3 neighbourhood inside the face
-    local rect = M.uvRect(f)
+    -- average of the 3x3 neighbourhood inside the face; see-through pixels
+    -- only thin the result out, they have no color to give
     local out = {}
-    for _, d in ipairs(mask) do
-      local x, y = hit.tx + d[1], hit.ty + d[2]
+    for _, d in ipairs(X.dabTexels(hit, mask)) do
+      local x, y, fi = d[1], d[2], d[4]
+      local cells = X.faceCells(fi)
       local sr, sg, sb, sa, n = 0, 0, 0, 0, 0
       for oy = -1, 1 do
         for ox = -1, 1 do
           local xx, yy = x + ox, y + oy
-          if xx >= rect.x and yy >= rect.y and xx < rect.x + rect.w and yy < rect.y + rect.h then
-            local c = X.getTexel(xx, yy, hit.face)
-            sr = sr + (c & 0xff); sg = sg + ((c >> 8) & 0xff); sb = sb + ((c >> 16) & 0xff); sa = sa + ((c >> 24) & 0xff)
+          if cells[yy * 65536 + xx] then
+            local c = X.getTexel(xx, yy, fi)
+            local a = (c >> 24) & 0xff
+            sr = sr + (c & 0xff) * a; sg = sg + ((c >> 8) & 0xff) * a; sb = sb + ((c >> 16) & 0xff) * a; sa = sa + a
             n = n + 1
           end
         end
       end
       if n > 0 then
-        out[#out+1] = { x, y, app.pixelColor.rgba(sr // n, sg // n, sb // n, sa // n) }
+        local function q(v) return sa > 0 and min(255, (v + sa // 2) // sa) or 0 end
+        out[#out+1] = { x, y, app.pixelColor.rgba(q(sr), q(sg), q(sb), (sa + n // 2) // n), fi }
       end
     end
-    for _, o in ipairs(out) do strokePixel(o[1], o[2], o[3], changed, hit.face) end
+    for _, o in ipairs(out) do strokePixel(o[1], o[2], o[3], changed, o[4]) end
   elseif tool == "spray" then
     local r = max(1, S.brush)
-    for _ = 1, max(1, r // 2) do
+    local pts = {}
+    for i = 1, max(1, r // 2) do
       local a, d = math.random() * math.pi * 2, math.random() * r
-      strokePixel(hit.tx + floor(math.cos(a) * d + 0.5), hit.ty + floor(math.sin(a) * d + 0.5), fg, changed, hit.face)
+      pts[i] = { hit.tx + floor(math.cos(a) * d + 0.5), hit.ty + floor(math.sin(a) * d + 0.5) }
     end
+    for _, d in ipairs(X.spreadTexels(hit.face, pts)) do strokePixel(d[1], d[2], fg, changed, d[4]) end
   else
     local erase = tool == "erase"
-    for _, d in ipairs(mask) do
-      local value = erase and 0 or (d[3] or fg)
-      strokePixel(hit.tx + d[1], hit.ty + d[2], value, changed, hit.face)
+    for _, d in ipairs(X.dabTexels(hit, mask)) do
+      strokePixel(d[1], d[2], erase and 0 or (d[3] or fg), changed, d[4])
     end
   end
-  faces[hit.face] = true
 end
 
--- every face that shares changed texels must be recolored too (mirrored UVs etc.)
+-- every face that shows changed texels must be recolored (neighbours across a
+-- seam, mirrored and stacked faces): changed = { [texel] = true }
 local function recolorAll(changed)
-  if next(changed) then
-    local faces = {}
-    for fi in pairs(S.B.fbox) do faces[fi] = true end
-    recolorTexels(changed, faces)
+  if not next(changed) or not S.tex then return end
+  local w = S.tex.w
+  local x0, y0, x1, y1 = math.huge, math.huge, -1, -1
+  for ti in pairs(changed) do
+    local x, y = ti % w, ti // w
+    x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
   end
+  local faces = {}
+  for fi in pairs(S.B.fbox) do
+    local f = S.mesh.faces[fi]
+    local r = f and M.uvRect(f)
+    if r and r.x <= x1 and r.y <= y1 and r.x + r.w > x0 and r.y + r.h > y0 then faces[fi] = true end
+  end
+  recolorTexels(changed, faces)
+end
+
+-- "Pixel-perfect strokes" (1 px pencil): the corner of an L is taken back,
+-- so slow diagonals come out one pixel thin, as in Aseprite
+function X.trimCorner(hit, changed)
+  local st = S.stroke
+  local tr = st.trail or {}
+  st.trail = tr
+  local n = #tr
+  if n > 0 and tr[n].face == hit.face and tr[n].tx == hit.tx and tr[n].ty == hit.ty then return end
+  -- (a texel this stroke already passed before is not taken back)
+  local ti = hit.ty * S.tex.w + hit.tx
+  st.passed = st.passed or {}
+  local again = st.passed[hit.face * 2^32 + ti]
+  st.passed[hit.face * 2^32 + ti] = true
+  tr[n + 1] = { face = hit.face, tx = hit.tx, ty = hit.ty, again = again }
+  if #tr > 3 then table.remove(tr, 1) end
+  local a, b, c = tr[1], tr[2], tr[3]
+  if not c or b.again or a.face ~= b.face or b.face ~= c.face then return end
+  if abs(a.tx - c.tx) == 1 and abs(a.ty - c.ty) == 1
+    and (b.tx == a.tx or b.ty == a.ty) and (b.tx == c.tx or b.ty == c.ty) then
+    X.restoreTexel(b.tx, b.ty, b.face, changed)
+    if S.mirror then
+      local mx, my, gi = X.mirrorTexel(b.tx, b.ty, b.face)
+      if mx then X.restoreTexel(mx, my, gi, changed) end
+    end
+    table.remove(tr, 2)
+  end
+end
+
+function X.restoreTexel(x, y, fi, changed)
+  local st = S.stroke
+  local key = tostring(X.faceLayer(fi)) .. ":" .. (y * S.tex.w + x)
+  local o = st.orig[key]
+  if not o then return end
+  st.layers[o.layer].img:drawPixel(o.x, o.y, o.v)
+  o.tex.pix[o.ti + 1] = o.v
+  changed[o.ti] = true
+  st.orig[key] = nil
+end
+
+-- one step of a freehand stroke, from the last hit to this one. When the
+-- mouse jumped over texels, the gap is closed with a straight line of dabs.
+function X.strokeTo(hit, changed)
+  local st = S.stroke
+  local last = st.lastHit
+  local function dab(h)
+    paintDab(h, changed)
+    if S.pixelPerfect and S.brush == 1 and (S.paintTool == "draw" or S.paintTool == "erase") then X.trimCorner(h, changed) end
+  end
+  if last and last.face == hit.face and S.paintTool ~= "spray" then
+    if last.tx == hit.tx and last.ty == hit.ty then return end
+    local pts = X.shapeTexels("line", last.tx, last.ty, hit.tx, hit.ty)
+    for i = 2, #pts do dab({ face = hit.face, tx = pts[i][1], ty = pts[i][2] }) end
+  else
+    dab(hit)
+  end
+  st.lastHit = hit
 end
 
 local function paintLine(x0, y0, x1, y1)
   local steps = max(1, floor(max(abs(x1 - x0), abs(y1 - y0)) / max(1, S.ps)))
-  local changed, faces = {}, {}
-  local lastT
+  local changed = {}
   for i = 0, steps do
     local t = i / steps
     local hit = pickAt(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
     -- one dab per texel (keeps blur / spray from piling up)
-    if hit and hit.tx then
-      local key = hit.face * 1e7 + hit.ty * 4096 + hit.tx
-      if key ~= lastT then paintDab(hit, changed, faces); lastT = key end
-    end
+    if hit and hit.tx then X.strokeTo(hit, changed)
+    else S.stroke.lastHit = nil end      -- off the model: do not bridge the gap
   end
   recolorAll(changed)
 end
@@ -2445,11 +2765,49 @@ function X.shapeTexels(kind, ax, ay, bx, by)
       put(floor(cx + math.cos(a) * rx + 0.5), floor(cy + math.sin(a) * ry + 0.5))
     end
   end
+  if S.shapeFilled and kind ~= "line" then
+    -- everything between the outline's ends in each row
+    local lo, hi = {}, {}
+    for _, p in ipairs(pts) do
+      lo[p[2]] = min(lo[p[2]] or p[1], p[1]); hi[p[2]] = max(hi[p[2]] or p[1], p[1])
+    end
+    pts = {}
+    for y, a in pairs(lo) do for x = a, hi[y] do pts[#pts+1] = { x, y } end end
+  end
   return pts
 end
 
+-- Shift: lines go at 0 / 45 / 90 degrees (and 1:2), shapes become square
+function X.shapeEnd(kind, ax, ay, bx, by)
+  local dx, dy = bx - ax, by - ay
+  local w, h = abs(dx), abs(dy)
+  local sx, sy = dx < 0 and -1 or 1, dy < 0 and -1 or 1
+  if kind ~= "line" then local m = max(w, h); return ax + sx * m, ay + sy * m end
+  local slope = max(w, h) > 0 and min(w, h) / max(w, h) or 0
+  if slope < 0.25 then if w > h then h = 0 else w = 0 end
+  elseif slope < 0.75 then if w > h then h = w // 2 else w = h // 2 end
+  else w = max(w, h); h = w end
+  return ax + sx * w, ay + sy * h
+end
+
+-- widens thin shape points by the brush
+function X.brushed(pts)
+  local mask = S.stroke.mask or X.brushMask()
+  S.stroke.mask = mask
+  if #mask <= 1 and not (mask[1] and mask[1][3]) then return pts end
+  local out, seen = {}, {}
+  for _, p in ipairs(pts) do
+    for _, d in ipairs(mask) do
+      local x, y = p[1] + d[1], p[2] + d[2]
+      local k = y * 65536 + x
+      if not seen[k] then seen[k] = true; out[#out+1] = { x, y, d[3] } end
+    end
+  end
+  return out
+end
+
 -- redraws the shape preview of the current stroke
-function X.updateShape(lx, ly)
+function X.updateShape(lx, ly, shift)
   local st = S.stroke
   if not st or not st.shape then return end
   -- put back what the previous preview changed
@@ -2464,10 +2822,12 @@ function X.updateShape(lx, ly)
   local hit = pickAt(lx, ly)
   local bx, by = st.shape.tx, st.shape.ty
   local fi = st.shape.face
-  if hit and hit.face == fi and hit.tx then
-    bx, by = hit.tx, hit.ty
+  local ux, uy
+  if hit and hit.tx then ux, uy = X.texelSeenFrom(fi, hit.face, hit.tx, hit.ty) end
+  if ux then
+    bx, by = ux, uy
   elseif hit and hit.tx then
-    -- another face: aim at the same spot through the start face's plane
+    -- a face that is not connected: aim through the start face's plane
     local fr = M.faceFrame(S.mesh, S.mesh.faces[fi])
     local hf = M.faceFrame(S.mesh, S.mesh.faces[hit.face])
     if fr and hf then
@@ -2475,10 +2835,14 @@ function X.updateShape(lx, ly)
       bx, by = floor(u), floor(v)
     end
   end
+  -- (off the model the shape stays as it was)
+  if not (hit and hit.tx) and st.shape.bx then bx, by = st.shape.bx, st.shape.by end
   st.shape.bx, st.shape.by = bx, by
+  if shift then bx, by = X.shapeEnd(st.shape.kind, st.shape.tx, st.shape.ty, bx, by) end
   local value = app.fgColor.rgbaPixel
-  for _, p in ipairs(X.shapeTexels(st.shape.kind, st.shape.tx, st.shape.ty, bx, by)) do
-    strokePixel(p[1], p[2], value, changed, fi)
+  local pts = X.brushed(X.shapeTexels(st.shape.kind, st.shape.tx, st.shape.ty, bx, by))
+  for _, p in ipairs(X.spreadTexels(fi, pts)) do
+    strokePixel(p[1], p[2], p[3] or value, changed, p[4])
   end
   recolorAll(changed)
 end
@@ -2498,49 +2862,107 @@ local function endStroke()
   sceneChanged()
 end
 
--- bucket: contiguous area of the clicked color inside the face. With faces
--- selected (Edit Mode) or Shift held, the color is replaced on all of them.
+-- faces that make one flat surface with fi (loop cuts, triangles): fill and
+-- other tools treat them as one
+function X.flatPatch(fi)
+  local out, stack = { [fi] = true }, { fi }
+  local n0 = M.faceNormal(S.mesh, S.mesh.faces[fi])
+  while #stack > 0 do
+    local cur = table.remove(stack)
+    for _, e in ipairs(X.faceNeighbours(cur)) do
+      if not out[e.gi] and V3.dot(n0, M.faceNormal(S.mesh, S.mesh.faces[e.gi])) > 0.9999 then
+        out[e.gi] = true; stack[#stack+1] = e.gi
+      end
+    end
+  end
+  return out
+end
+
+-- bucket: contiguous area of the clicked color on the clicked flat surface
+-- (cuts do not stop it). With Shift, or when the clicked face is one of the
+-- faces selected in Edit Mode, the color is replaced on all of them.
 local function fillAt(hit, global)
   local f = S.mesh.faces[hit.face]
   if not f or not f.uv or not hit.tx then return end
+  if not X.canPaint(hit.face) then X.maskNote(); return end
   beginStroke()
-  S.stroke.rects = {}
   local target = X.getTexel(hit.tx, hit.ty, hit.face)
   local value = app.fgColor.rgbaPixel
   if target == value then S.stroke = nil return end
   local changed = {}
-  local targets = {}
-  if next(S.sel.faces) and S.sel.obj == f.o then
-    for fi in pairs(S.sel.faces) do if S.mesh.faces[fi] and S.mesh.faces[fi].uv then targets[#targets+1] = fi end end
-    global = true
+  local patch = X.flatPatch(hit.face)
+  if S.sel.faces[hit.face] then
+    patch, global = {}, true
+    for fi in pairs(S.sel.faces) do
+      if S.mesh.faces[fi] and S.mesh.faces[fi].o == f.o and S.mesh.faces[fi].uv then patch[fi] = true end
+    end
   end
-  if #targets == 0 then targets = { hit.face } end
+  -- collect first, then paint: mirrored pixels must not stop the fill
+  local todo = {}
   if global then
-    for _, fi in ipairs(targets) do
-      local r = M.uvRect(S.mesh.faces[fi])
-      for y = r.y, r.y + r.h - 1 do
-        for x = r.x, r.x + r.w - 1 do
-          if X.getTexel(x, y, fi) == target then strokePixel(x, y, value, changed, fi) end
-        end
+    for fi in pairs(patch) do
+      for k in pairs(X.faceCells(fi)) do
+        local x, y = k % 65536, k // 65536
+        if X.getTexel(x, y, fi) == target then todo[#todo+1] = { x, y, fi } end
       end
     end
   else
-    local rect = M.uvRect(f)
-    local stack, seen = { { hit.tx, hit.ty } }, {}
+    local stack, seen = { { hit.tx, hit.ty, hit.face } }, {}
     while #stack > 0 do
       local p = table.remove(stack)
-      local x, y = p[1], p[2]
-      local k = y * 100000 + x
-      if not seen[k] and x >= rect.x and y >= rect.y and x < rect.x + rect.w and y < rect.y + rect.h
-        and X.getTexel(x, y, hit.face) == target then
+      local x, y, fi = p[1], p[2], p[3]
+      local k = fi * 2^32 + y * 65536 + x
+      if not seen[k] then
         seen[k] = true
-        strokePixel(x, y, value, changed, hit.face)
-        stack[#stack+1] = { x + 1, y }; stack[#stack+1] = { x - 1, y }
-        stack[#stack+1] = { x, y + 1 }; stack[#stack+1] = { x, y - 1 }
+        if X.faceCells(fi)[y * 65536 + x] then
+          if X.getTexel(x, y, fi) == target then
+            todo[#todo+1] = p
+            stack[#stack+1] = { x + 1, y, fi }; stack[#stack+1] = { x - 1, y, fi }
+            stack[#stack+1] = { x, y + 1, fi }; stack[#stack+1] = { x, y - 1, fi }
+          end
+        elseif x >= 0 and y >= 0 then
+          -- over the edge: on to the other parts of this flat surface
+          for _, e in ipairs(X.faceNeighbours(fi)) do
+            if patch[e.gi] then
+              local nx, ny = X.acrossEdge(fi, e, x, y)
+              if nx and X.faceCells(e.gi)[ny * 65536 + nx] then stack[#stack+1] = { nx, ny, e.gi } end
+            end
+          end
+        end
       end
     end
   end
+  for _, p in ipairs(todo) do strokePixel(p[1], p[2], value, changed, p[3]) end
   endStroke()
+end
+
+-- texel (x, y) just outside face fi, as a texel of the face across edge e
+function X.acrossEdge(fi, e, x, y)
+  local c = X.frameCache or {}
+  if c.mesh ~= S.mesh or c.rev ~= S.rev then c = { mesh = S.mesh, rev = S.rev }; X.frameCache = c end
+  local function frame(i)
+    if c[i] == nil then c[i] = M.faceFrame(S.mesh, S.mesh.faces[i]) or false end
+    return c[i]
+  end
+  local a, b = frame(fi), frame(e.gi)
+  if not a or not b then return nil end
+  local u, v = M.frameToUV(b, M.frameToWorld(a, x + 0.5, y + 0.5))
+  return floor(u + 1e-6), floor(v + 1e-6)
+end
+
+-- changes when the camera does
+function X.viewId()
+  local c = S.cam
+  return string.format("%.4f %.4f %.3f %.2f %.2f %.2f", c.yaw, c.pitch, c.dist, c.target[1], c.target[2], c.target[3])
+end
+
+function X.maskNote() say("Only the selected faces take paint (M turns that off)") end
+
+-- Esc during a stroke: nothing happened
+function X.cancelStroke()
+  S.stroke, S.drag = nil, nil
+  S.texDirty = true
+  sceneChanged()
 end
 
 local function pickColor(hit)
@@ -2924,6 +3346,36 @@ local function updateModal(lx, ly, ctrl)
   sceneChanged()
 end
 
+-- Faces a move / rotate / scale in Edit Mode stretched: they get new UVs at
+-- 1 pixel per unit. Corners that stayed in place hold the painting.
+-- Returns { redo = {fi = true}, home = {fi = {x, y}}, anchor = {fi = {k...}} }
+function X.resizedFaces(m)
+  if prefs.uvRefit == false or S.mode ~= "edit" or not m.orig or m.anim then return nil end
+  local mesh, out = S.mesh, nil
+  local moved = {}
+  for vi, o in pairs(m.orig) do
+    local p = mesh.verts[vi]
+    if p and V3.len(V3.sub(p, o)) > 1e-4 then moved[vi] = o end
+  end
+  for fi, f in ipairs(mesh.faces) do
+    if f.uv and #f.uv == #f.v then
+      local touched, still = false, {}
+      for k, vi in ipairs(f.v) do
+        if moved[vi] then touched = true else still[#still+1] = k end
+      end
+      -- (UVs that did not fit before were made that way on purpose)
+      if touched and not M.uvFits(mesh, f) and M.uvFits(mesh, f, moved) then
+        out = out or { redo = {}, home = {}, anchor = {}, given = {} }
+        out.given[fi] = M.growFace(mesh, f, still)
+        local r = M.uvRect({ uv = out.given[fi] or f.uv })
+        out.redo[fi], out.home[fi] = true, { r.x, r.y }
+        if #still > 0 then out.anchor[fi] = still end
+      end
+    end
+  end
+  return out
+end
+
 local function confirmModal()
   local m = S.modal
   if not m then return end
@@ -2933,6 +3385,8 @@ local function confirmModal()
     sceneChanged()
     return
   end
+  if m.rings then M.insetUVs(S.mesh, m.rings) end
+  S.refit = X.resizedFaces(m)
   commitMesh(m.label)
   say(nil)
 end
@@ -2988,53 +3442,35 @@ end
 local PRIM_NAMES = { lathe = "Lathe", cube = "Cube", plane = "Plane", cylinder = "Cylinder", sphere = "Sphere",
   cone = "Cone", pyramid = "Pyramid", torus = "Torus" }
 
+function X.uvOpts(spr, extra)
+  local o = { style = prefs.uvStyle, rotate = prefs.uvRotate, stack = prefs.uvStack or nil,
+    srcW = spr.width, srcH = spr.height }
+  for k, v in pairs(extra or {}) do o[k] = v end
+  return o
+end
+
 -- Unwrap new faces. When they do not fit, the texture canvas grows (bottom /
--- right, existing pixels stay where they are) until they do.
+-- right, existing pixels stay where they are) in 16 px steps to the smallest,
+-- squarest size that holds them.
+-- size: "tight" = the smallest texture there is.
 -- Returns ok, info, newW, newH (newW/newH only when the canvas size changes).
--- The canvas grows in small steps (16 px), the shorter side first, so the
--- texture stays compact instead of doubling.
-function fitUnwrap(mesh, spr, gap, mode, size)
+function fitUnwrap(mesh, spr, gap, mode, size, extra)
   mode = mode or "smart"
   gap = gap or 1
   local w, h = spr.width, spr.height
-  if size then w, h = size[1], size[2] end
-  local ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
-  if ok then
-    if w ~= spr.width or h ~= spr.height then return ok, info, w, h end
-    return ok, info
-  end
-  if prefs.autoGrow == false then return ok, info end
-  -- try bigger canvases from the smallest area up (16 px steps), so the
-  -- texture grows only as much as needed
-  local need = M.tightSize(mesh, gap, mode == "fresh" and "fresh" or "all")
-  local cands = {}
-  for dw = 0, 512, 16 do
-    for dh = 0, 512, 16 do
-      local cw, ch = w + dw, h + dh
-      if (dw > 0 or dh > 0) and cw <= 2048 and ch <= 2048 and cw * ch >= need * need * 0.9 then
-        cands[#cands+1] = { cw, ch }
-      end
+  local ok, info, nw, nh
+  if size == "tight" then
+    ok, info, nw, nh = M.packTight(mesh, gap, mode, X.uvOpts(spr, extra))
+  else
+    local o = X.uvOpts(spr, extra)
+    o.canGrow = prefs.autoGrow ~= false
+    ok, info = M.unwrap(mesh, w, h, gap, mode, o)
+    if not ok and o.canGrow then
+      o.job = info.job
+      ok, info, nw, nh = M.unwrapSized(mesh, w, h, 16, gap, mode, o)
     end
   end
-  -- small area, but not a long thin strip
-  local function score(c) return c[1] * c[2] * math.sqrt(max(c[1], c[2]) / min(c[1], c[2])) end
-  table.sort(cands, function(a, b)
-    local sa, sb = score(a), score(b)
-    if sa ~= sb then return sa < sb end
-    return a[1] < b[1]
-  end)
-  for i = 1, min(#cands, 60) do
-    local c = cands[i]
-    ok, info = M.unwrap(mesh, c[1], c[2], gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
-    if ok then return ok, info, c[1], c[2] end
-  end
-  -- far too small: grow in big steps
-  for _ = 1, 40 do
-    if h <= w then h = h + 64 else w = w + 64 end
-    if w > 2048 or h > 2048 then break end
-    ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
-    if ok then return ok, info, w, h end
-  end
+  if ok and nw and (nw ~= w or nh ~= h) then return ok, info, nw, nh end
   return ok, info
 end
 
@@ -3684,20 +4120,11 @@ local function opUnwrap(mode)
   if mode == "tight" or mode == "tightFresh" then
     -- smallest square-ish texture that holds everything; pixels move along
     local um = mode == "tight" and "all" or "fresh"
-    local side = M.tightSize(S.mesh, S.gap, um)
-    local test = M.copy(S.mesh)
-    local w, h = side, side
-    local okFit = false
-    for _ = 1, 400 do
-      if M.unwrap(test, w, h, S.gap, um, { style = prefs.uvStyle, rotate = prefs.uvRotate, thorough = true }) then okFit = true break end
-      test = M.copy(S.mesh)
-      if h <= w then h = h + 8 else w = w + 8 end
-      if w > 2048 or h > 2048 then break end
-    end
-    if not okFit then say("Could not pack the texture", true); return end
     local ow, oh = S.sprite.width, S.sprite.height
-    local ok = commitMesh(mode == "tight" and "Pack UVs Tight" or "Unwrap Everything", nil, um, { w, h })
-    if ok then say("Packed: texture " .. ow .. "x" .. oh .. " -> " .. w .. "x" .. h .. " (painting kept)") end
+    local ok, _, nw, nh = commitMesh(mode == "tight" and "Pack UVs Tight" or "Unwrap Everything", nil, um, "tight")
+    if not ok then say("Could not pack the texture", true)
+    elseif nw then say("Packed: texture " .. ow .. "x" .. oh .. " -> " .. nw .. "x" .. nh .. " (painting kept)")
+    else say("Packed (painting kept) - " .. ow .. "x" .. oh .. " is already the smallest texture") end
   elseif mode == "all" then
     local ok, info, nw = commitMesh("Repack UVs", nil, "all")
     if ok and not nw then say("UVs repacked (painting kept)") end
@@ -3729,12 +4156,11 @@ function X.opFillEmpty()
         local any = false
         for _, f in ipairs(S.mesh.faces) do
           if f.o == oi and f.uv then
-            local r = M.uvRect(f)
-            for y = max(0, r.y), min(img.height, r.y + r.h) - 1 do
+            for _, r in ipairs(M.faceCover(f)) do for y = max(0, r.y), min(img.height, r.y + r.h) - 1 do
               for x = max(0, r.x), min(img.width, r.x + r.w) - 1 do
                 if (img:getPixel(x, y) >> 24) == 0 then img:drawPixel(x, y, color); any = true; filled = filled + 1 end
               end
-            end
+            end end
           end
         end
         if any then X.setCelImage(layer, fr, img) end
@@ -4605,11 +5031,11 @@ function X.opInset()
   local faces = X.selectedFaces()
   if next(faces) == nil then say("Select faces to inset"); return end
   local backup = M.copy(S.mesh)
-  local inner, rig = M.inset(S.mesh, faces)
+  local inner, rig, rings = M.inset(S.mesh, faces)
   setSelMode("face")
   S.sel.faces = inner
   startModal("inset", { backup = backup, label = "Inset" })
-  if S.modal then S.modal.rig = rig end
+  if S.modal then S.modal.rig, S.modal.rings = rig, rings end
 end
 
 -- Bevel (Ctrl+B): selected edges (or the edges of selected faces / between
@@ -4638,12 +5064,15 @@ function X.opBevel(width, selCopy)
   for k in pairs(sel.edges) do saved.edges[k] = true end
   for k in pairs(sel.faces) do saved.faces[k] = true end
   width = width or S.bevelWidth or 2
+  local before = M.copy(S.mesh)
   local added, used = M.bevel(S.mesh, keys, width, activeFilter())
   if not added then say("Nothing to bevel there (edges need a face on both sides)"); return end
   S.bevelWidth = width
   setSelMode("face")
   S.sel.faces = added
   S.sel.verts, S.sel.edges = {}, {}
+  -- the new strips continue the painting of the faces they cut
+  S.fillFrom = { mesh = before, obj = S.active, faces = added }
   local ok = commitMesh("Bevel")
   if ok then
     S.adjust = { title = "Adjust Bevel", specs = { { "w", "Width (px)", 0.5, 64, 0.5 } }, params = { w = width },
@@ -4685,6 +5114,13 @@ function X.opSymmetrize()
   fixActiveAfterRemap(remap)
   commitMesh("Symmetrize")
   say("Symmetrized: the -X side now mirrors the +X side (" .. n .. " faces, sharing their pixels)")
+end
+
+function X.togglePaintMask()
+  S.paintMask = not S.paintMask
+  if not S.paintMask then say("Every face takes paint")
+  elseif next(S.sel.faces) then say("Only the faces selected in Edit Mode take paint")
+  else say("Paint mask is on: select faces in Edit Mode (3) to use it") end
 end
 
 function X.toggleMirror()
@@ -4939,7 +5375,7 @@ local function buildModel(spr, shape, size, fillColor)
       if cel and cel.layer.isImage then
         -- only the faces get the base color; the rest of the canvas stays free
         local img = Image(spr.width, spr.height, ColorMode.RGB)
-        for _, f in ipairs(mesh.faces) do if f.uv then X.fillRect(img, M.uvRect(f), fillColor) end end
+        for _, f in ipairs(mesh.faces) do for _, r in ipairs(M.faceCover(f)) do X.fillRect(img, r, fillColor) end end
         cel.image = img
         cel.position = Point(0, 0)
         layer = cel.layer
@@ -5154,6 +5590,8 @@ X.HELP = {
     { "Alt+click", "take the color under the mouse" },
     { "Shift+click", "straight line from the last point" },
     { "Shift + Fill", "replace the color on the whole face" },
+    { "Shift while dragging a shape", "square, circle, straight line" },
+    { "Esc", "undo the stroke you are drawing" },
     { "Ctrl+wheel", "brush size" },
   },
   uvedit = { title = "UV Editor",
@@ -5188,11 +5626,11 @@ local TIPS = {
   extrude = { "Extrude", "E", "Pulls new geometry out of the selection: faces move out along their normal and get side walls, edges grow a new face. Drag in the view." },
   draw = { "Draw", "B", "Paints with Aseprite's foreground color and Aseprite's current brush (size, round / square, custom brushes). Ctrl+wheel or [ ] = size, Shift+click = line." },
   erase = { "Erase", "E", "Makes texture pixels transparent (shown as a checker)." },
-  fill = { "Fill", "G", "Fills the same-colored area inside one face. Shift+click (or faces selected in Edit Mode) replaces that color on the whole face(s)." },
+  fill = { "Fill", "G", "Fills the same-colored area of one flat surface. Shift+click replaces that color on the whole surface, clicking a face selected in Edit Mode on all selected faces." },
   pick = { "Pick color", "I", "Takes the color under the cursor as the foreground color. Alt+click does the same with any tool." },
-  line = { "Line", "L", "Drag a straight line of pixels on one face. With the pencil, Shift+click draws a line from the last point." },
-  rect = { "Rectangle", "U", "Drag a pixel rectangle outline on one face." },
-  ellipse = { "Ellipse", "Shift+U", "Drag a pixel ellipse outline on one face." },
+  line = { "Line", "L", "Drag a straight line of pixels, as thick as the brush; it goes on over the edges. Shift = straight or diagonal. With the pencil, Shift+click draws a line from the last point." },
+  rect = { "Rectangle", "U", "Drag a pixel rectangle, as thick as the brush. Shift = square. Brush menu: filled." },
+  ellipse = { "Ellipse", "Shift+U", "Drag a pixel ellipse, as thick as the brush. Shift = circle. Brush menu: filled." },
   blur = { "Blur", "R", "Softens pixels under the brush (averages each pixel with its neighbours on the same face)." },
   spray = { "Spray", "Shift+B", "Sprinkles random pixels of the foreground color around the cursor." },
   inset = { "Inset", "I", "Makes a smaller copy of each selected face inside it, with a ring of new faces around. Move the mouse to set the width, click to confirm." },
@@ -5472,6 +5910,10 @@ local function menuItems(name)
       { text = "Rotate pieces to fit", check = function() return prefs.uvRotate ~= false end,
         action = function() prefs.uvRotate = (prefs.uvRotate == false); say(prefs.uvRotate ~= false and "Pieces may turn 90 degrees when that packs tighter" or "Pieces stay upright") end },
       "-",
+      { text = "Keep pixels square when resizing", check = function() return prefs.uvRefit ~= false end,
+        action = function() prefs.uvRefit = (prefs.uvRefit == false); say(prefs.uvRefit ~= false and "Resized faces get more or fewer pixels, the painting stays put" or "Resized faces stretch their pixels (U fits them again)") end },
+      { text = "Stack identical faces", check = function() return prefs.uvStack == true end,
+        action = function() prefs.uvStack = not prefs.uvStack; say(prefs.uvStack and "Equal faces of a new shape share pixels: paint one, all change" or "Every face gets its own pixels") end },
       { text = "Grow texture when full", check = function() return prefs.autoGrow ~= false end,
         action = function() prefs.autoGrow = (prefs.autoGrow == false) end },
     }
@@ -5481,6 +5923,11 @@ local function menuItems(name)
       { text = "Smaller Brush", key = "[", action = function() X.setBrushSize(S.brush - 1) end, keep = true },
       { text = "Bigger Brush", key = "]", action = function() X.setBrushSize(S.brush + 1) end, keep = true },
       { text = "Mirror X Painting", key = "Shift+X", check = function() return S.mirror end, action = X.toggleMirror },
+      { text = "Paint only selected faces", key = "M", check = function() return S.paintMask end, action = function() X.togglePaintMask() end },
+      { text = "Pixel-perfect strokes (1 px pencil)", check = function() return S.pixelPerfect end,
+        action = function() S.pixelPerfect = not S.pixelPerfect; prefs.pixelPerfect = S.pixelPerfect end },
+      { text = "Filled rectangles and ellipses", check = function() return S.shapeFilled end,
+        action = function() S.shapeFilled = not S.shapeFilled end },
       { text = "Paint on the pose (off = rest shape)", check = function() return prefs.paintPose ~= false end,
         action = function() prefs.paintPose = prefs.paintPose == false; sceneChanged() end },
       "-",
@@ -6969,32 +7416,41 @@ local function drawBrushPreview(gc, vx, vy)
   local B, tex, ps = S.B, S.tex, S.ps
   local fb = B.fbox[h.face]
   if not fb or not tex then return end
-  local r0 = floor((S.brush - 1) / 2)
-  local tx0, ty0 = h.tx - r0, h.ty - r0
-  local tx1, ty1 = tx0 + S.brush - 1, ty0 + S.brush - 1
-  local face, texel, W, tw = B.face, B.texel, B.w, tex.w
+  -- exactly the texels a click would change, on every face it reaches
+  local pc = S.brushPreview
+  local shape = S.paintTool
+  local ok, br = pcall(function() return Panel._brush or app.brush end)
+  local key = table.concat({ h.face, h.tx, h.ty, S.brush, ok and br and tostring(br.type) .. ":" .. tostring(br.size) or "", shape, S.rev or 0, X.viewId() }, " ")
+  if not pc or pc.key ~= key or pc.mesh ~= S.mesh then
+    local mask = (shape == "fill" or shape == "pick") and { { 0, 0 } } or X.brushMask()
+    local faces = {}
+    for _, p in ipairs(X.dabTexels(h, mask)) do
+      local l = faces[p[4]]
+      if not l then l = {}; faces[p[4]] = l end
+      l[p[2] * tex.w + p[1]] = true
+    end
+    pc = { key = key, mesh = S.mesh, faces = faces }
+    S.brushPreview = pc
+  end
+  local face, texel, W = B.face, B.texel, B.w
   local preview = S.paintTool == "erase" and Color { r = 255, g = 255, b = 255, a = 110 }
     or Color { r = app.fgColor.red, g = app.fgColor.green, b = app.fgColor.blue, a = 170 }
   gc.color = preview
-  for y = fb[2], fb[4] do
-    local row = y * W
-    local runStart = nil
-    for x = fb[1], fb[3] + 1 do
-      local inside = false
-      if x <= fb[3] then
-        local i = row + x + 1
-        if face[i] == h.face then
-          local ti = texel[i]
-          if ti >= 0 then
-            local tx, ty = ti % tw, ti // tw
-            inside = tx >= tx0 and tx <= tx1 and ty >= ty0 and ty <= ty1
+  for fi, set in pairs(pc.faces) do
+    local fb = X.canPaint(fi) and B.fbox[fi]
+    if fb then
+      for y = fb[2], fb[4] do
+        local row = y * W
+        local runStart = nil
+        for x = fb[1], fb[3] + 1 do
+          local i = row + x + 1
+          local inside = x <= fb[3] and face[i] == fi and set[texel[i]]
+          if inside and not runStart then runStart = x
+          elseif not inside and runStart then
+            gc:fillRect(Rectangle(vx + runStart * ps, vy + y * ps, (x - runStart) * ps, ps))
+            runStart = nil
           end
         end
-      end
-      if inside and not runStart then runStart = x
-      elseif not inside and runStart then
-        gc:fillRect(Rectangle(vx + runStart * ps, vy + y * ps, (x - runStart) * ps, ps))
-        runStart = nil
       end
     end
   end
@@ -7195,10 +7651,13 @@ function X.uvXform(kind, R, a, b)
     return { fwd = function(u, v) return u + a, v + b end,
              inv = function(x, y) return x - a, y - b end,
              rect = { x = R.x + a, y = R.y + b, w = R.w, h = R.h } }
-  elseif kind == "rot" then  -- 90 degrees clockwise
-    return { fwd = function(u, v) return R.x + (R.h - (v - R.y)), R.y + (u - R.x) end,
-             inv = function(x, y) return R.x + (y - R.y), R.y + R.h - 1 - (x - R.x) end,
-             rect = { x = R.x, y = R.y, w = R.h, h = R.w } }
+  elseif kind == "rot" then  -- 90 degrees clockwise around the middle
+    local d = (R.w - R.h) / 2
+    d = d < 0 and ceil(d) or floor(d)      -- (four turns come back to the start)
+    local nx, ny = R.x + d, R.y - d
+    return { fwd = function(u, v) return nx + (R.h - (v - R.y)), ny + (u - R.x) end,
+             inv = function(x, y) return R.x + (y - ny), R.y + R.h - 1 - (x - nx) end,
+             rect = { x = nx, y = ny, w = R.h, h = R.w } }
   elseif kind == "flipx" then
     return { fwd = function(u, v) return R.x + R.w - (u - R.x), v end,
              inv = function(x, y) return R.x + R.w - 1 - (x - R.x), y end, rect = R }
@@ -7220,6 +7679,16 @@ function X.uvApply(kind, a, b)
   local xf = X.uvXform(kind, R, a, b)
   local nr = xf.rect
   local W, H = S.sprite.width, S.sprite.height
+  -- a turned or bigger piece slides back inside the texture if there is room
+  local sx = max(0, min(nr.x, W - nr.w)) - nr.x
+  local sy = max(0, min(nr.y, H - nr.h)) - nr.y
+  if kind ~= "move" and (sx ~= 0 or sy ~= 0) and nr.w <= W and nr.h <= H then
+    local f0, i0 = xf.fwd, xf.inv
+    xf = { fwd = function(u, v) local x, y = f0(u, v); return x + sx, y + sy end,
+           inv = function(x, y) return i0(x - sx, y - sy) end,
+           rect = { x = nr.x + sx, y = nr.y + sy, w = nr.w, h = nr.h } }
+    nr = xf.rect
+  end
   if nr.x < 0 or nr.y < 0 or nr.x + nr.w > W or nr.y + nr.h > H then say("That would leave the texture", true); return end
   -- source pixel areas, per object
   local srcRects, objs = {}, {}
@@ -7236,6 +7705,7 @@ function X.uvApply(kind, a, b)
       f.uv[k] = { u, v }
     end
   end
+  local shared = false
   local labels = { move = "Move UVs", rot = "Rotate UVs", flipx = "Flip UVs", flipy = "Flip UVs", scale = "Scale UVs" }
   commitMesh(labels[kind], function()
     local map = X.layerMap()
@@ -7243,11 +7713,14 @@ function X.uvApply(kind, a, b)
       local layer = map[S.mesh.objects[oi].uid]
       if layer then
         local rects = srcRects[oi]
-        local function inside(x, y)
-          for _, r in ipairs(rects) do
-            if x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h then return true end
+        local srcSet, others = {}, {}
+        for _, r in ipairs(rects) do for x = r.x, r.x + r.w - 1 do srcSet[r.y * 65536 + x] = true end end
+        local function inside(x, y) return srcSet[y * 65536 + x] end
+        -- pixels of the faces that are not moving are never painted over
+        for fi, f in ipairs(S.mesh.faces) do
+          if f.o == oi and f.uv and not sel[fi] then
+            for _, r in ipairs(M.faceCover(f)) do for x = r.x, r.x + r.w - 1 do others[r.y * 65536 + x] = true end end
           end
-          return false
         end
         -- destination area = transformed rects
         local dst = {}
@@ -7255,16 +7728,31 @@ function X.uvApply(kind, a, b)
           local f = S.mesh.faces[fi]
           if f.o == oi then for _, r in ipairs(M.faceCover(f)) do dst[#dst+1] = r end end
         end
+        local onTop = false
+        for _, r in ipairs(dst) do
+          for x = r.x, r.x + r.w - 1 do
+            local c = r.y * 65536 + x
+            if others[c] and not srcSet[c] then onTop = true end
+          end
+        end
+        shared = shared or onTop
         for _, fr in ipairs(S.sprite.frames) do
           local src = X.celImage(layer, fr)
           local out = Image(src)
-          for _, r in ipairs(rects) do X.fillRect(out, r, 0) end
+          -- (dropped onto other faces: the old pixels stay where they were)
+          for _, r in ipairs(onTop and {} or rects) do
+            for x = r.x, r.x + r.w - 1 do
+              if not others[r.y * 65536 + x] and x >= 0 and r.y >= 0 and x < W and r.y < H then out:drawPixel(x, r.y, 0) end
+            end
+          end
           for _, r in ipairs(dst) do
             for y = r.y, r.y + r.h - 1 do
               for x = r.x, r.x + r.w - 1 do
+                if others[y * 65536 + x] then goto next end
                 local sx, sy = xf.inv(x, y)
                 sx, sy = floor(sx), floor(sy)
                 if inside(sx, sy) then out:drawPixel(x, y, src:getPixel(sx, sy)) end
+                ::next::
               end
             end
           end
@@ -7274,6 +7762,7 @@ function X.uvApply(kind, a, b)
     end
   end)
   app.refresh()
+  if shared then say("On top of other faces: they share those pixels now") end
 end
 
 -- re-projects the selected faces pixel-perfectly where they are (fixes
@@ -7284,7 +7773,7 @@ function X.uvReset()
   for fi in pairs(sel) do
     local f = S.mesh.faces[fi]
     local r = M.uvRect(f)
-    local pts = M.projectFace(S.mesh, f)
+    local pts = M.snapFace(S.mesh, f)
     f.uv = {}
     for k, p in ipairs(pts) do f.uv[k] = { p[1] + r.x, p[2] + r.y } end
   end
@@ -8010,16 +8499,34 @@ local function onMouseDown(ev)
       if not (hitp and hitp.tx) then return end
       beginStroke()
       S.stroke.shape = { kind = shapeKind, face = hitp.face, tx = hitp.tx, ty = hitp.ty }
-      X.updateShape(lx, ly)
+      if not X.canPaint(hitp.face) then X.maskNote() end
+      X.updateShape(lx, ly, false)
       S.drag = { kind = "paint" }
       requestPaint()
       return
     end
     beginStroke()
     -- Shift+click: straight line from the last painted point
-    if ev.shiftKey and S.lastPaint then
-      paintLine(S.lastPaint[1], S.lastPaint[2], lx, ly)
+    local lp = S.lastPaint
+    if lp and lp.mesh ~= S.mesh then lp = nil end
+    local fx, fy
+    if ev.shiftKey and lp and lp.face and hitp and hitp.tx and S.mesh.faces[lp.face] and S.B.fbox[lp.face] then
+      fx, fy = X.texelSeenFrom(lp.face, hitp.face, hitp.tx, hitp.ty)
+    end
+    if fx then
+      -- on connected faces: a clean line of texels, whatever the view did since
+      local changed = {}
+      local value = S.paintTool ~= "erase" and app.fgColor.rgbaPixel or 0
+      local pts = X.brushed(X.shapeTexels("line", lp.tx, lp.ty, fx, fy))
+      for _, p in ipairs(X.spreadTexels(lp.face, pts)) do
+        strokePixel(p[1], p[2], value ~= 0 and p[3] or value, changed, p[4])
+      end
+      recolorAll(changed)
+      S.stroke.lastHit = hitp
+    elseif ev.shiftKey and lp and lp.view == X.viewId() then
+      paintLine(lp[1], lp[2], lx, ly)
     else
+      if hitp and not X.canPaint(hitp.face) then X.maskNote() end
       paintLine(lx, ly, lx, ly)
     end
     S.stroke.lastX, S.stroke.lastY = lx, ly
@@ -8130,7 +8637,7 @@ local function onMouseMove(ev)
     requestPaint()
   elseif d and d.kind == "paint" and S.stroke then
     if S.stroke.shape then
-      X.updateShape(lx, ly)
+      X.updateShape(lx, ly, ev.shiftKey)
     else
       paintLine(S.stroke.lastX, S.stroke.lastY, lx, ly)
       S.stroke.lastX, S.stroke.lastY = lx, ly
@@ -8154,7 +8661,11 @@ local function onMouseUp(ev)
   elseif d.kind == "press" then clickSelect(d.x0, d.y0, d.shift)
   elseif d.kind == "box" then boxSelect(d)
   elseif d.kind == "paint" then
-    if S.stroke and not S.stroke.shape then S.lastPaint = { S.stroke.lastX, S.stroke.lastY } end
+    if S.stroke and not S.stroke.shape then 
+      local lh = S.stroke.lastHit
+      S.lastPaint = { S.stroke.lastX, S.stroke.lastY, view = X.viewId(), mesh = S.mesh,
+        face = lh and lh.face, tx = lh and lh.tx, ty = lh and lh.ty }
+    end
     endStroke()
   elseif d.kind == "resize" then S.sceneDirty = true
   elseif d.kind == "orbit" or d.kind == "pan" or d.kind == "zoom" then
@@ -8296,6 +8807,7 @@ local function onKeyDown(ev)
     X.slideEnd(k ~= "escape")
   elseif k == "escape" then
     if S.menu then S.menu = nil elseif S.modal then cancelModal()
+    elseif S.stroke then X.cancelStroke()
     elseif S.loopCut then S.loopCut = nil; say("Cancelled") end
   elseif S.menu then
     X.menuKey(k, ev)
@@ -8330,6 +8842,7 @@ local function onKeyDown(ev)
     elseif k == "r" then S.paintTool = "blur"
     elseif k == "b" and shift then S.paintTool = "spray"
     elseif k == "x" and shift then X.toggleMirror()
+    elseif k == "m" then X.togglePaintMask()
     elseif k == "bracketleft" then X.setBrushSize(S.brush - 1)
     elseif k == "bracketright" then X.setBrushSize(S.brush + 1)
     elseif k == "z" then S.xray = not S.xray; sceneChanged()
@@ -8424,7 +8937,7 @@ function Panel.open()
   S = {
     mode = "object", editTool = "select", objectTool = "select", paintTool = "draw", brush = 1,
     pixelScale = tonumber(prefs.pixelScale) or 2,
-    shading = true, xray = false, grid = true, snap = true, paintWire = false,
+    shading = true, xray = false, grid = true, snap = true, paintWire = false, pixelPerfect = prefs.pixelPerfect or false,
     primSize = 16, gap = prefs.uvGap or 1, outlinerOpen = true, outScroll = 0, gridStep = 1, mirror = false,
     cam = R.newCamera(), sel = emptySel("vert"), objSel = {},
     autoKey = prefs.autoKey == true, sceneDirty = true, texDirty = true, cw = 640, ch = 480, hits = {},
@@ -8509,6 +9022,6 @@ Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onM
   join = opJoin, export = exportOBJ, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
   layerMap = X.layerMap, fillEmpty = X.opFillEmpty, armLoopCut = X.armLoopCut, doLoopCut = X.doLoopCut,
   turntable = X.renderTurntable, X = X, renderSprites = X.renderSprites, bake = X.bakeSprites, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
-  pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge } end
+  pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge, fitUnwrap = fitUnwrap, commit = commitMesh, setSelFaces = function(fs) S.sel.faces = fs end } end
 
 return Panel

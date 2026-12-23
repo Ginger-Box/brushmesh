@@ -11,7 +11,7 @@ if [ $# -eq 0 ]; then set -- $(cd "$HERE" && ls *.lua | grep -v '^perf_\|^lib' |
 bad=0
 for t in "$@"; do
   printf 'print(pcall(dofile, app.params.test))\nprint("@@END")\n' > "$OUT/_w_$t.lua"
-  log="$("$ASE" -b --script-param out="$OUT" --script-param src="$SRC" --script-param dir="$EXT" --script-param test="$HERE/$t.lua" --script "$OUT/_w_$t.lua" 2>&1 | grep -v pixellab)"
+  log="$("$ASE" -b --script-param out="$OUT" --script-param src="$SRC" --script-param dir="$EXT" ${PARAMS} --script-param test="$HERE/$t.lua" --script "$OUT/_w_$t.lua" 2>&1 | grep -v "pixellab\|crash_report")"
   rm -f "$OUT/_w_$t.lua"
   if echo "$log" | grep -q '^true' && ! echo "$log" | grep -q '^ *\(ERR\|FAIL\)'; then
     echo "PASS $t"; case $t in perf_*) echo "$log" | grep -v '^ok\|^true\|@@';; esac
