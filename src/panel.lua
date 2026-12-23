@@ -358,6 +358,10 @@ local ICONS = {
     "........##",
     ".........#",
   },
+  play = { "##.....", "####...", "######.", "#######", "######.", "####...", "##....." },
+  stop = { "#######", "#######", "#######", "#######", "#######", "#######", "#######" },
+  record = { "..###..", ".#####.", "#######", "#######", "#######", ".#####.", "..###.." },
+  loop = { "......#...", ".#######..", "#.....#..#", "#........#", "#........#", "#..#.....#", "..#######.", "...#......" },
   down = {
     "#####",
     ".###.",
@@ -716,6 +720,8 @@ local function loadMesh()
   local p = S.sprite.properties(KEY)
   S.mesh = M.deserialize(p.mesh)
   S.rev = p.rev or 0
+  -- models animated before pivots were stored: pin them where they were
+  X.freezePivots(X.readAnim())
   sanitizeSel()
 end
 
@@ -846,8 +852,9 @@ local function detachSprite()
   S.modal, S.stroke, S.drag = nil, nil, nil
 end
 
-local function onSpriteChange()
+local function onSpriteChange(ev)
   if S then S.animCache, S.refCache = nil, nil end
+  if S and S.sprite then pcall(X.noteFrames, ev and ev.fromUndo) end
   if not S or S.busy or not S.sprite then return end
   local p = S.sprite.properties(KEY)
   if p.mesh == nil then
@@ -943,6 +950,7 @@ local function attachSprite(spr, force)
     S.texDirty = true
     if Panel._applyScene then pcall(Panel._applyScene) end
     S.spriteListener = spr.events:on("change", safe(onSpriteChange))
+    S.frameSigs, S.follow, S.pendingFrames = X.readFrameSigs(), {}, nil
     frameModel()
   end
   sceneChanged()
@@ -1089,7 +1097,7 @@ end
 -- viewport region and rendering
 -------------------------------------------------------------------------------
 local function viewport()
-  return TOOL_W, HEADER_H, max(16, S.cw - TOOL_W), max(16, S.ch - HEADER_H - STATUS_H)
+  return TOOL_W, HEADER_H, max(16, S.cw - TOOL_W), max(16, S.ch - HEADER_H - STATUS_H - (S.stripH or 0))
 end
 
 -- effective pixel size: coarser while orbiting/zooming/dragging (progressive)
@@ -1134,7 +1142,7 @@ end
 
 -- read once per change: callers get their own copy to edit
 local function copyAnim(a)
-  local out = { smooth = a.smooth, objs = {} }
+  local out = { smooth = a.smooth, step = a.step, loop = a.loop, stamp = a.stamp, objs = {} }
   for uid, keys in pairs(a.objs) do
     local list = {}
     for i, k in ipairs(keys) do
@@ -1162,7 +1170,7 @@ function X.readAnim()
   if not (S and S.sprite) then return out end
   local t = S.sprite.properties(KEY).anim
   if type(t) ~= "table" then return out end
-  out.smooth = t.smooth == true
+  out.smooth, out.step, out.loop, out.stamp = t.smooth == true, t.step == true, t.loop == true, t.stamp
   for uid, keys in pairs(type(t.objs) == "table" and t.objs or {}) do
     local list = {}
     for _, k in ipairs(keys) do
@@ -1176,16 +1184,40 @@ function X.readAnim()
   return out
 end
 
+-- (inside a transaction) saves the keys; true when a pivot had to be pinned
 function X.animStore(data)
   local objs = {}
   for uid, keys in pairs(data.objs) do if #keys > 0 then objs[uid] = keys end end
-  S.sprite.properties(KEY).anim = { smooth = data.smooth == true, objs = objs }
+  S.sprite.properties(KEY).anim = { smooth = data.smooth == true, step = data.step == true, loop = data.loop == true,
+    stamp = data.stamp, objs = objs }
   S.animCache = nil
+  return X.freezePivots(data)
+end
+
+-- an animated object turns around a stored point: the average of its vertices
+-- would move (and shift the whole animation) when its shape is edited
+function X.freezePivots(data)
+  local any = false
+  for oi, o in ipairs(S.mesh and S.mesh.objects or {}) do
+    if not o.pivot and data.objs[tostring(o.uid)] then
+      local c = M.pivotOf(S.mesh, oi)
+      o.pivot = { c[1], c[2], c[3] }
+      any = true
+    end
+  end
+  return any
 end
 
 function X.animWrite(data, label)
   S.busy = true
-  pcall(app.transaction, label or "Animation", function() X.animStore(data) end)
+  pcall(app.transaction, label or "Animation", function()
+    if X.animStore(data) then
+      local p = S.sprite.properties(KEY)
+      S.rev = (p.rev or 0) + 1
+      p.mesh = M.serialize(S.mesh)
+      p.rev = S.rev
+    end
+  end)
   S.busy = false
   S.animCache = nil
   sceneChanged()
@@ -1196,8 +1228,39 @@ function X.hasAnim(data)
   return next(data.objs) ~= nil
 end
 
-function X.objPivot(mesh, oi)
-  return M.center(mesh, M.objectVerts(mesh, { [oi] = true }))
+-- how the poses between keys are made (see M.poseAt)
+function X.interp(data) return data.step and "step" or data.smooth end
+
+-- the innermost Aseprite tag around a frame
+function X.tagAt(frame)
+  local best
+  for _, t in ipairs(S.sprite.tags) do
+    local a, b = t.fromFrame.frameNumber, t.toFrame.frameNumber
+    if a <= frame and frame <= b and (not best or b - a < best.to - best.from) then
+      best = { from = a, to = b, name = t.name, loop = t.repeats ~= 1 }
+    end
+  end
+  return best
+end
+
+-- with Loop on, every tag is a clip of its own that flows back to its start
+function X.clipAt(data, frame)
+  if not data.loop or not S.sprite then return nil end
+  return X.tagAt(frame) or { from = 1, to = #S.sprite.frames, loop = true }
+end
+
+function X.posesAt(mesh, data, frame)
+  local poses, clip, mode = {}, X.clipAt(data, frame), X.interp(data)
+  for oi, o in ipairs(mesh.objects) do
+    local keys = data.objs[tostring(o.uid)]
+    if keys then poses[oi] = M.poseAt(keys, frame, mode, clip) end
+  end
+  return poses
+end
+
+-- every object's world matrix on a frame (nil = at rest)
+function X.worldAt(mesh, data, frame)
+  return M.worldMatrices(mesh, X.posesAt(mesh, data, frame))
 end
 
 -- the model as it stands on a frame (the rest mesh when nothing is animated)
@@ -1207,10 +1270,8 @@ function X.posedMesh(frame, data, extra)
   local mesh = S.mesh
   if not mesh then return mesh end
   if extra then
-    local merged = { smooth = data.smooth, objs = {} }
-    for k, v in pairs(data.objs) do merged.objs[k] = v end
-    for k, v in pairs(extra) do merged.objs[k] = v end
-    data = merged
+    data = copyAnim(data)
+    for k, v in pairs(extra) do data.objs[k] = v end
   end
   if not next(data.objs) then return mesh end
   local pc = S.poseCache
@@ -1218,25 +1279,14 @@ function X.posedMesh(frame, data, extra)
      and pc.nv == #mesh.verts then
     return pc.posed
   end
-  local verts = {}
-  for i, v in ipairs(mesh.verts) do verts[i] = v end
-  for oi, o in ipairs(mesh.objects) do
-    local keys = data.objs[tostring(o.uid)]
-    local pose = keys and M.poseAt(keys, frame, data.smooth)
-    if pose then
-      local set = M.objectVerts(mesh, { [oi] = true })
-      local c = M.center(mesh, set)
-      for vi in pairs(set) do verts[vi] = M.posePoint(pose, c, mesh.verts[vi]) end
-    end
-  end
-  local posed = { verts = verts, faces = mesh.faces, objects = mesh.objects }
+  local posed = { verts = M.poseVerts(mesh, X.worldAt(mesh, data, frame)), faces = mesh.faces, objects = mesh.objects }
   if cached then S.poseCache = { mesh = mesh, rev = S.rev, frame = frame, token = S.animToken, nv = #mesh.verts, posed = posed } end
   return posed
 end
 
 function X.displayMesh()
   if S.modal and S.modal.anim then return S.mesh end
-  if S.mode == "object" then return X.posedMesh(X.curFrame()) end
+  if S.mode == "object" or (S.mode == "paint" and prefs.paintPose ~= false) then return X.posedMesh(X.curFrame()) end
   return S.mesh
 end
 
@@ -1268,7 +1318,7 @@ function X.insertKey()
   for _, oi in ipairs(list) do
     local uid = tostring(S.mesh.objects[oi].uid)
     local keys = data.objs[uid] or {}
-    setKey(keys, fr, M.poseAt(keys, fr, data.smooth) or M.poseIdentity())
+    setKey(keys, fr, M.poseAt(keys, fr, X.interp(data), X.clipAt(data, fr)) or M.poseIdentity())
     data.objs[uid] = keys
   end
   X.animWrite(data, "Insert Keyframe")
@@ -1294,43 +1344,99 @@ function X.deleteKey(all)
   say(all and "Animation cleared" or ("Deleted " .. n .. " keyframe(s)"))
 end
 
-function X.toggleSmooth()
+function X.setInterp(mode)
   local data = X.animData()
-  data.smooth = not data.smooth
-  X.animWrite(data, "Smooth Animation")
+  data.smooth, data.step = mode == "smooth", mode == "step"
+  X.animWrite(data, "Animation In-betweens")
 end
 
--- the pose a confirmed Object Mode move / rotate / scale leaves behind
-function X.finishAnimModal(m)
-  local posed = S.mesh
-  S.mesh = m.anim.rest
+function X.toggleLoop()
   local data = X.animData()
-  for uid, keys in pairs(m.anim.dupKeys or {}) do data.objs[uid] = keys end
-  if not m.op and not m.anim.commit then return end
-  local fr = X.curFrame()
-  local keyed, restMoved = m.anim.dupKeys ~= nil, m.anim.commit
-  if m.op then
-    for _, oi in ipairs(X.selectedObjects()) do
-      local uid = tostring(S.mesh.objects[oi].uid)
-      local keys = data.objs[uid]
-      if m.anim.dupKeys and m.anim.dupKeys[uid] and m.op.kind == "grab" then
-        -- a fresh copy: its whole animation moves along
-        for _, k in ipairs(keys) do k.t = V3.add(k.t, m.op.move) end
-      elseif (keys and #keys > 0) or S.autoKey then
-        keys = keys or {}
-        local pose = M.poseAt(keys, fr, data.smooth) or M.poseIdentity()
-        setKey(keys, fr, M.poseCompose(pose, X.objPivot(S.mesh, oi), m.op))
-        data.objs[uid] = keys
-        keyed = true
-      else
-        for vi in pairs(M.objectVerts(S.mesh, { [oi] = true })) do S.mesh.verts[vi] = posed.verts[vi] end
-        restMoved = true
-      end
+  data.loop = not data.loop
+  X.animWrite(data, "Loop Animation")
+  say(data.loop and "Loop: the last key flows back into the first (each tag loops on its own)" or "Loop off: the last key holds")
+end
+
+-- selected objects that are not below another selected one: moving them
+-- takes everything below along
+function X.selectedRoots()
+  local list, sel = {}, X.selectedObjects()
+  for _, oi in ipairs(sel) do
+    local under = false
+    for _, other in ipairs(sel) do if other ~= oi and M.isAncestor(S.mesh, other, oi) then under = true break end end
+    if not under then list[#list+1] = oi end
+  end
+  return list
+end
+
+-- a move / rotate / scale made in the 3D view, worked into the keys or (no
+-- keys and no auto-key) into the rest shape. Changes mesh and data in place.
+-- Returns keyed, restMoved, keysTurned
+function X.applyOp(mesh, data, op, fr, dupKeys)
+  local poses = X.posesAt(mesh, data, fr)
+  local W = M.worldMatrices(mesh, poses)
+  local keyed, restMoved, turned = false, false, false
+  for _, oi in ipairs(X.selectedRoots()) do
+    local uid = tostring(mesh.objects[oi].uid)
+    local keys = data.objs[uid]
+    local p = M.parentOf(mesh, oi)
+    local lop = M.opInside(op, p and W[p])
+    if dupKeys and dupKeys[uid] and op.kind == "grab" then
+      -- a fresh copy: its whole animation moves along
+      for _, k in ipairs(keys) do k.t = V3.add(k.t, lop.move) end
+      keyed = true
+    elseif (keys and #keys > 0) or S.autoKey then
+      keys = keys or {}
+      setKey(keys, fr, M.poseCompose(poses[oi] or M.poseIdentity(), M.pivotOf(mesh, oi), lop))
+      data.objs[uid] = keys
+      keyed = true
+    else
+      M.transformRest(mesh, M.withChildren(mesh, { [oi] = true }), lop, function(i)
+        local k = data.objs[tostring(mesh.objects[i].uid)]
+        if k and lop.kind ~= "grab" then turned = true end
+        return k
+      end)
+      restMoved = true
     end
   end
-  if restMoved then
+  return keyed, restMoved, turned
+end
+
+function X.modalData(m)
+  local data = X.animData()
+  for uid, keys in pairs(m.anim.dupKeys or {}) do
+    local list = {}
+    for i, k in ipairs(keys) do list[i] = { f = k.f, t = k.t, q = k.q, s = k.s } end
+    data.objs[uid] = list
+  end
+  return data
+end
+
+-- while dragging: show exactly what the click will leave behind
+function X.previewModal(m)
+  local rest = m.anim.rest
+  local mesh = { verts = {}, faces = rest.faces, objects = {} }
+  for i, v in ipairs(rest.verts) do mesh.verts[i] = v end
+  for i, o in ipairs(rest.objects) do mesh.objects[i] = { name = o.name, uid = o.uid, parent = o.parent, pivot = o.pivot, hidden = o.hidden } end
+  local data = X.modalData(m)
+  local fr = X.curFrame()
+  X.applyOp(mesh, data, m.op, fr, m.anim.dupKeys)
+  local W = X.worldAt(mesh, data, fr)
+  S.mesh.verts = M.poseVerts(mesh, W)
+  m.anim.pivotMesh, m.anim.W = mesh, W
+end
+
+-- a confirmed Object Mode move / rotate / scale
+function X.finishAnimModal(m)
+  S.mesh = m.anim.rest
+  if not m.op and not m.anim.commit then return end
+  local data = X.modalData(m)
+  local fr = X.curFrame()
+  local keyed, restMoved, turned = false, false, false
+  if m.op then keyed, restMoved, turned = X.applyOp(S.mesh, data, m.op, fr, m.anim.dupKeys) end
+  if restMoved or m.anim.commit then
     -- shape and keys in one undo step
-    if keyed then
+    if keyed or turned or m.anim.dupKeys then
       local prev = S.afterCommit
       S.afterCommit = function(...) if prev then prev(...) end; X.animStore(data) end
     end
@@ -1339,7 +1445,553 @@ function X.finishAnimModal(m)
   elseif keyed then
     X.animWrite(data, m.label .. " (keyframe)")
   end
-  if keyed and m.op then say("Keyframe on frame " .. fr) end
+  if keyed and m.op then say("Keyframe on frame " .. fr)
+  elseif restMoved and X.hasAnim() then say("Moved on every frame (this object has no keys: I or auto-key makes them)")
+  else say(nil) end
+end
+
+-------------------------------------------------------------------------------
+-- parents and pivots
+-------------------------------------------------------------------------------
+-- hangs object oi on np (nil = on nothing) without moving it: its keys are
+-- rewritten; an object without keys keeps its place on frame fr
+function X.reparent(mesh, data, oi, np, fr)
+  local o = mesh.objects[oi]
+  local uid = tostring(o.uid)
+  local keys = data.objs[uid]
+  local c = M.pivotOf(mesh, oi)
+  local frames = {}
+  for _, k in ipairs(keys or {}) do frames[#frames+1] = k.f end
+  if #frames == 0 then frames[1] = fr end
+  local list = {}
+  for i, f in ipairs(frames) do
+    local W = X.worldAt(mesh, data, f)
+    local A = W[oi] or { 1,0,0, 0,1,0, 0,0,1, 0,0,0 }
+    if np and W[np] then A = M.xf.mul(M.xf.inverse(W[np]), A) end
+    if keys or not M.isIdentity(A) then
+      local k = M.matrixPose(A, c)
+      k.f = f
+      list[#list+1] = k
+    end
+  end
+  data.objs[uid] = #list > 0 and list or nil
+  o.parent = np and mesh.objects[np].uid or nil
+end
+
+function X.commitWithAnim(label, data)
+  S.afterCommit = function() X.animStore(data) end
+  commitMesh(label)
+  S.animCache = nil
+  sceneChanged()
+end
+
+function X.setParent()
+  if not S.mesh or S.mode ~= "object" then return end
+  if S.modal then return end
+  local a = S.active
+  local list = {}
+  for _, oi in ipairs(X.selectedObjects()) do if oi ~= a then list[#list+1] = oi end end
+  if not a or #list == 0 then say("Select the children, then Shift+click the parent last (it is the active one)"); return end
+  for _, oi in ipairs(list) do
+    if M.isAncestor(S.mesh, oi, a) then
+      say(S.mesh.objects[a].name .. " already hangs on " .. S.mesh.objects[oi].name .. ": clear that parent first (Alt+P)", true)
+      return
+    end
+  end
+  local data, n = X.animData(), 0
+  for _, oi in ipairs(list) do
+    -- a part of a selected chain keeps its own parent
+    local p = M.parentOf(S.mesh, oi)
+    if not (p and p ~= a and S.objSel[p]) then X.reparent(S.mesh, data, oi, a, X.curFrame()); n = n + 1 end
+  end
+  X.commitWithAnim("Set Parent", data)
+  say(n .. " object(s) now follow " .. S.mesh.objects[a].name)
+end
+
+function X.clearParent()
+  if not S.mesh or S.mode ~= "object" or S.modal then return end
+  local data, n = X.animData(), 0
+  for _, oi in ipairs(X.selectedObjects()) do
+    if S.mesh.objects[oi].parent then X.reparent(S.mesh, data, oi, nil, X.curFrame()); n = n + 1 end
+  end
+  if n == 0 then say("The selected objects have no parent"); return end
+  X.commitWithAnim("Clear Parent", data)
+  say(n .. " object(s) stand on their own again")
+end
+
+-- before objects disappear (delete, join): their children move up to the next
+-- parent that stays, or onto `target`
+function X.unhook(data, gone, target)
+  local mesh = S.mesh
+  local function up(oi)
+    local p = M.parentOf(mesh, oi)
+    while p and gone[p] do p = M.parentOf(mesh, p) end
+    return p
+  end
+  local fr = X.curFrame()
+  if target then
+    local p = M.parentOf(mesh, target)
+    if p and gone[p] then X.reparent(mesh, data, target, up(target), fr) end
+  end
+  for oi in ipairs(mesh.objects) do
+    local p = M.parentOf(mesh, oi)
+    if not gone[oi] and oi ~= target and p and gone[p] then
+      local np = target
+      if not np or M.isAncestor(mesh, oi, np) then np = up(oi) end
+      X.reparent(mesh, data, oi, np, fr)
+    end
+  end
+  for oi in pairs(gone) do
+    if mesh.objects[oi] then data.objs[tostring(mesh.objects[oi].uid)] = nil end
+  end
+end
+
+-- a part cut out of an object keeps following it
+function X.inheritParent(src, no)
+  local s, n = S.mesh.objects[src], S.mesh.objects[no]
+  if X.animData(true).objs[tostring(s.uid)] then n.parent = s.uid else n.parent = s.parent end
+end
+
+function X.selectChildren()
+  if not S.mesh or S.mode ~= "object" then return end
+  local before = count(S.objSel)
+  S.objSel = M.withChildren(S.mesh, S.objSel)
+  if count(S.objSel) == before then say("Nothing hangs on the selected objects") end
+  sceneChanged()
+end
+
+-- where: "center" | "bottom" | "top" | "selection" (Edit Mode)
+function X.setPivot(where)
+  if not S.mesh or S.modal then return end
+  local mesh, list = S.mesh, {}
+  if S.mode == "object" then list = X.selectedObjects() elseif S.active then list = { S.active } end
+  if #list == 0 then say("Select an object first"); return end
+  local point
+  if where == "selection" then
+    local vs = S.mode == "edit" and M.selectedVerts(mesh, S.sel) or {}
+    if next(vs) == nil then say("In Edit Mode, select the vertices or the face it should turn around, then Set Pivot"); return end
+    point = M.center(mesh, vs)
+  end
+  local data = X.animData()
+  for _, oi in ipairs(list) do
+    local o = mesh.objects[oi]
+    local set = M.objectVerts(mesh, { [oi] = true })
+    local p = point
+    if not p then
+      local mn, mx = M.bounds(mesh, set)
+      if where == "center" then p = M.center(mesh, set)
+      elseif mn then p = { (mn[1] + mx[1]) / 2, where == "top" and mx[2] or mn[2], (mn[3] + mx[3]) / 2 } end
+    end
+    if p then
+      local keys = data.objs[tostring(o.uid)]
+      if keys then
+        -- the keyed poses stay where they are, turned around the new point
+        local c = M.pivotOf(mesh, oi)
+        for i, k in ipairs(keys) do
+          local nk = M.matrixPose(M.poseMatrix(k, c), p)
+          keys[i] = { f = k.f, t = nk.t, q = k.q, s = k.s }
+        end
+      end
+      if where == "center" and not keys then o.pivot = nil else o.pivot = { p[1], p[2], p[3] } end
+    end
+  end
+  X.commitWithAnim("Set Pivot", data)
+  say("Pivot set: R turns " .. (#list == 1 and mesh.objects[list[1]].name or "them") .. " around it")
+end
+
+-- pivots in world space of the objects to mark in the view: { x, y, z, oi }
+function X.shownPivots()
+  local mesh, W = S.mesh, nil
+  if S.modal and S.modal.anim then
+    mesh, W = S.modal.anim.pivotMesh or S.modal.anim.rest, S.modal.anim.W
+  end
+  local list = {}
+  if S.mode == "edit" then
+    if S.active then list[1] = S.active end
+    W = {}
+  elseif S.mode == "object" then list = X.selectedObjects()
+  else return {}, {} end
+  if #list > 40 then return {}, {} end
+  W = W or X.worldAt(mesh, X.animData(true), X.curFrame())
+  local out, links = {}, {}
+  local function at(oi)
+    local p = M.pivotOf(mesh, oi)
+    return W[oi] and M.xf.apply(W[oi], p) or p
+  end
+  for _, oi in ipairs(list) do
+    if mesh.objects[oi] then
+      local p = at(oi)
+      out[#out+1] = p
+      local par = M.parentOf(mesh, oi)
+      if par then links[#links+1] = { p, at(par) } end
+    end
+  end
+  return out, links
+end
+
+function X.drawPivots(gc, vx, vy)
+  if not S.V or not S.mesh then return end
+  local c = S.pivotCache
+  if not (c and c.V == S.V) then
+    local pts, links = X.shownPivots()
+    c = { V = S.V, pts = {}, links = {} }
+    for _, p in ipairs(pts) do
+      local x, y = R.project(S.V, p)
+      if x then c.pts[#c.pts+1] = { floor(x * S.ps), floor(y * S.ps) } end
+    end
+    for _, l in ipairs(links) do
+      local x0, y0 = R.project(S.V, l[1])
+      local x1, y1 = R.project(S.V, l[2])
+      if x0 and x1 then c.links[#c.links+1] = { x0 * S.ps, y0 * S.ps, x1 * S.ps, y1 * S.ps } end
+    end
+    S.pivotCache = c
+  end
+  -- dotted line up to the parent, like Blender's relationship lines
+  for _, l in ipairs(c.links) do
+    local dx, dy = l[3] - l[1], l[4] - l[2]
+    local n = min(200, floor(math.sqrt(dx * dx + dy * dy) / 5))
+    for i = 1, n do
+      local x, y = floor(vx + l[1] + dx * i / n), floor(vy + l[2] + dy * i / n)
+      gc.color = Color { r = 0, g = 0, b = 0, a = 150 }
+      gc:fillRect(Rectangle(x, y + 1, 2, 2))
+      gc.color = Color { r = 235, g = 235, b = 235, a = 220 }
+      gc:fillRect(Rectangle(x, y, 2, 2))
+    end
+  end
+  for _, p in ipairs(c.pts) do
+    local x, y = vx + p[1], vy + p[2]
+    gc.color = Color { r = 0, g = 0, b = 0 }
+    gc:fillRect(Rectangle(x - 1, y - 3, 3, 7)); gc:fillRect(Rectangle(x - 3, y - 1, 7, 3)); gc:fillRect(Rectangle(x - 2, y - 2, 5, 5))
+    gc.color = T.orange
+    gc:fillRect(Rectangle(x - 1, y - 2, 3, 5)); gc:fillRect(Rectangle(x - 2, y - 1, 5, 3))
+  end
+end
+
+-------------------------------------------------------------------------------
+-- poses: copy, paste, paste mirrored, walk cycles
+-------------------------------------------------------------------------------
+-- the name of the same part on the other side ("Leg.L" -> "Leg.R"), or nil
+function X.otherSide(name)
+  for _, p in ipairs({ { "[Ll]eft", "left", "right" }, { "[Rr]ight", "right", "left" } }) do
+    local a, b = name:find(p[1])
+    if a then
+      local w = p[3]
+      if name:sub(a, a):match("%u") then w = w:sub(1, 1):upper() .. w:sub(2) end
+      return name:sub(1, a - 1) .. w .. name:sub(b + 1)
+    end
+  end
+  local swap = { l = "r", r = "l", L = "R", R = "L" }
+  local pre, c, post = name:match("^(.*[%._%- ])([lrLR])(.*)$")
+  if c and (post == "" or post:match("^[%._%- ]")) then return pre .. swap[c] .. post end
+  c, post = name:match("^([lrLR])([%._%- ].*)$")
+  if c then return swap[c] .. post end
+  return nil
+end
+
+-- which object is the mirror twin of which: by name, else by place and size.
+-- Returns { [oi] = twin (or itself) }, axis (1 = x, 3 = z)
+function X.mirrorPairs()
+  local mesh = S.mesh
+  local info, byName = {}, {}
+  for oi, o in ipairs(mesh.objects) do
+    byName[o.name] = oi
+    local mn, mx = M.bounds(mesh, M.objectVerts(mesh, { [oi] = true }))
+    if mn then
+      info[oi] = { c = { (mn[1]+mx[1])/2, (mn[2]+mx[2])/2, (mn[3]+mx[3])/2 }, s = V3.sub(mx, mn) }
+    end
+  end
+  local pairs_, named, dx, dz = {}, 0, 0, 0
+  for oi, o in ipairs(mesh.objects) do
+    local other = X.otherSide(o.name)
+    local tw = other and byName[other]
+    if tw and info[oi] and info[tw] then
+      pairs_[oi] = tw; named = named + 1
+      dx = dx + abs(info[oi].c[1] - info[tw].c[1]); dz = dz + abs(info[oi].c[3] - info[tw].c[3])
+    end
+  end
+  local best
+  for _, axis in ipairs({ 1, 3 }) do
+    if named == 0 or axis == (dx >= dz and 1 or 3) then
+      local planes = { 0 }
+      for oi in pairs(info) do if not mesh.objects[oi].parent then planes[#planes+1] = info[oi].c[axis] end end
+      for _, pl in ipairs(planes) do
+        local found, n = {}, 0
+        for oi, a in pairs(info) do
+          if not pairs_[oi] and abs(a.c[axis] - pl) > 0.6 then
+            for oj, b in pairs(info) do
+              local ok = oj ~= oi and not pairs_[oj]
+              for k = 1, 3 do
+                local want = k == axis and 2 * pl - a.c[k] or a.c[k]
+                if abs(b.c[k] - want) > 0.6 or abs(b.s[k] - a.s[k]) > 0.6 then ok = false end
+              end
+              if ok and not found[oi] then found[oi] = oj; n = n + 1 end
+            end
+          end
+        end
+        if not best or n > best.n then best = { n = n, axis = axis, found = found } end
+      end
+    end
+  end
+  for oi, tw in pairs(best and best.found or {}) do pairs_[oi] = tw end
+  for oi in ipairs(mesh.objects) do pairs_[oi] = pairs_[oi] or oi end
+  return pairs_, best and best.axis or 1
+end
+
+local POSE
+function X.copyPose()
+  if not S.mesh or S.mode ~= "object" then return end
+  local list = X.selectedObjects()
+  if #list == 0 then for oi in ipairs(S.mesh.objects) do list[#list+1] = oi end end
+  local poses = X.posesAt(S.mesh, X.animData(true), X.curFrame())
+  POSE = {}
+  for _, oi in ipairs(list) do
+    local o = S.mesh.objects[oi]
+    POSE[#POSE+1] = { uid = o.uid, name = o.name, pose = poses[oi] or M.poseIdentity(), moved = poses[oi] ~= nil }
+  end
+  say("Copied the pose of " .. #POSE .. " object(s) - go to another frame, Ctrl+Shift+V pastes, Alt+Shift+V pastes it mirrored")
+end
+
+function X.pastePose(mirrored)
+  if not S.mesh or S.mode ~= "object" then return end
+  if not POSE then say("Copy a pose first (Ctrl+Shift+C)"); return end
+  local data, fr, n = X.animData(), X.curFrame(), 0
+  local twins, axis
+  if mirrored then twins, axis = X.mirrorPairs() end
+  for _, e in ipairs(POSE) do
+    local oi
+    for i, o in ipairs(S.mesh.objects) do if o.uid == e.uid and o.name == e.name then oi = i end end
+    for i, o in ipairs(S.mesh.objects) do if not oi and o.name == e.name then oi = i end end
+    if oi and mirrored then oi = twins[oi] end
+    if oi then
+      local uid = tostring(S.mesh.objects[oi].uid)
+      if e.moved or data.objs[uid] then
+        data.objs[uid] = data.objs[uid] or {}
+        setKey(data.objs[uid], fr, mirrored and M.mirrorPose(e.pose, axis) or e.pose)
+        n = n + 1
+      end
+    end
+  end
+  if n == 0 then say("Nothing to paste: the copied objects are not in this model or were not posed"); return end
+  X.animWrite(data, mirrored and "Paste Pose Mirrored" or "Paste Pose")
+  say((mirrored and "Mirrored pose" or "Pose") .. " pasted on frame " .. fr .. " (" .. n .. " objects)")
+end
+
+-- a walk cycle from its first half: the second half gets the same keys with
+-- left and right swapped
+function X.mirrorCycle()
+  if not S.mesh or not S.sprite then return end
+  local data = X.animData()
+  local clip = X.tagAt(X.curFrame()) or { from = 1, to = #S.sprite.frames }
+  local n = clip.to - clip.from + 1
+  if n < 4 or n % 2 == 1 then say("Needs an even number of frames, 4 or more (here: " .. n .. ")", true); return end
+  local half = n // 2
+  local twins, axis = X.mirrorPairs()
+  local add, any = {}, false
+  for oi, o in ipairs(S.mesh.objects) do
+    local keys = data.objs[tostring(o.uid)]
+    for _, k in ipairs(keys or {}) do
+      if k.f >= clip.from and k.f < clip.from + half then
+        local tw = tostring(S.mesh.objects[twins[oi]].uid)
+        add[tw] = add[tw] or {}
+        table.insert(add[tw], { k.f + half, M.mirrorPose(k, axis) })
+        any = true
+      end
+    end
+  end
+  if not any then say("Key the first half first (frames " .. clip.from .. " to " .. (clip.from + half - 1) .. ")"); return end
+  for _, keys in pairs(data.objs) do
+    for i = #keys, 1, -1 do
+      if keys[i].f >= clip.from + half and keys[i].f <= clip.to then table.remove(keys, i) end
+    end
+  end
+  for uid, list in pairs(add) do
+    data.objs[uid] = data.objs[uid] or {}
+    for _, e in ipairs(list) do setKey(data.objs[uid], e[1], e[2]) end
+  end
+  data.loop = true
+  X.animWrite(data, "Mirror First Half")
+  say("Frames " .. (clip.from + half) .. "-" .. clip.to .. " are the mirror of " .. clip.from .. "-" .. (clip.from + half - 1) .. "; looping is on")
+end
+
+-- Alt+G / Alt+R / Alt+S: back to the rest place / rotation / size on this frame
+function X.clearPose(what)
+  if not S.mesh then return end
+  local data, fr, n = X.animData(), X.curFrame(), 0
+  local poses = X.posesAt(S.mesh, data, fr)
+  for _, oi in ipairs(X.selectedObjects()) do
+    local keys = data.objs[tostring(S.mesh.objects[oi].uid)]
+    if keys then
+      local p, id = poses[oi], M.poseIdentity()
+      setKey(keys, fr, { t = what == "t" and id.t or p.t, q = what == "q" and id.q or p.q, s = what == "s" and id.s or p.s })
+      n = n + 1
+    end
+  end
+  if n == 0 then say("The selected objects have no keys"); return end
+  X.animWrite(data, "Clear Pose")
+  say((what == "t" and "Position" or what == "q" and "Rotation" or "Size") .. " back to the rest shape on frame " .. fr)
+end
+
+-- moves the keys of the selected (or all) objects from one frame to another
+function X.moveKeys(from, to)
+  if from == to then return end
+  local data, n = X.animData(), 0
+  for uid in pairs(X.stripUids()) do
+    local keys = data.objs[uid]
+    for i, k in ipairs(keys or {}) do
+      if k.f == from then
+        table.remove(keys, i)
+        setKey(keys, to, k)
+        n = n + 1
+        break
+      end
+    end
+  end
+  if n == 0 then return end
+  X.animWrite(data, "Move Keyframes")
+  say("Moved " .. n .. " key(s) from frame " .. from .. " to " .. to)
+end
+
+-------------------------------------------------------------------------------
+-- frames inserted, deleted or reordered in Aseprite's timeline: the keys
+-- follow. Aseprite tells only that "something changed", so every frame is
+-- recognized by the ids of the images on it.
+-------------------------------------------------------------------------------
+function X.readFrameSigs()
+  local sigs = {}
+  if not S.sprite then return sigs end
+  for i = 1, #S.sprite.frames do sigs[i] = {} end
+  for li, l in ipairs(X.allLayers(S.sprite)) do
+    if l.isImage then
+      for _, cel in ipairs(l.cels) do
+        local t = sigs[cel.frameNumber]
+        if t then t[#t+1] = li .. ":" .. cel.image.id end
+      end
+    end
+  end
+  for i, t in ipairs(sigs) do sigs[i] = table.concat(t, " ") end
+  return sigs
+end
+
+-- old frame -> new frame (false = deleted). nil when nothing moved;
+-- nil, true when frames changed in a way that can't be told
+function X.frameMap(old, new, cur)
+  local no, nn = #old, #new
+  if no == nn then
+    local at, moved = {}, false
+    for i, s in ipairs(new) do
+      if s == "" or at[s] then return nil end   -- can't tell them apart
+      at[s] = i
+    end
+    local map = {}
+    for i, s in ipairs(old) do
+      if not at[s] then return nil end           -- a repainted cel, not a move
+      map[i] = at[s]
+      if map[i] ~= i then moved = true end
+    end
+    return moved and map or nil
+  end
+  -- one block went in or out: find where the rest lines up
+  local d = abs(nn - no)
+  local small, big = nn > no and old or new, nn > no and new or old
+  local fits = {}
+  for p = 0, #small do
+    local ok = true
+    for i = 1, #small do if small[i] ~= big[i <= p and i or i + d] then ok = false break end end
+    if ok then fits[#fits+1] = p end
+  end
+  if #fits == 0 then return nil, true end
+  -- several places fit when frames look alike (empty or linked): the new
+  -- block holds the current frame; a deleted one leaves the cursor at its place
+  local p = fits[#fits]
+  for _, q in ipairs(fits) do
+    if nn > no and q < cur and cur <= q + d then p = q break end
+    if nn < no and q == cur - 1 then p = q break end
+  end
+  local map = {}
+  for i = 1, no do
+    if nn > no then map[i] = i <= p and i or i + d
+    else map[i] = i <= p and i or (i > p + d and i - d or false) end
+  end
+  return map
+end
+
+function X.noteFrames(fromUndo)
+  local old, new = S.frameSigs, X.readFrameSigs()
+  S.frameSigs = new
+  local stamp = X.animData(true).stamp
+  local before = S.lastStamp
+  S.lastStamp = stamp
+  if S.busy or not old then return end
+  if fromUndo then
+    -- frames and keys changed in two steps: undo / redo takes them together
+    for _, e in ipairs(S.follow or {}) do
+      if stamp == e.before and #new == e.n and before == e.after then X.defer(function() app.command.Undo() end)
+      elseif stamp == e.before and before == e.before and table.concat(new, "|") == e.sig then
+        X.defer(function() app.command.Redo() end)
+      end
+    end
+    return
+  end
+  if not X.hasAnim() then return end
+  local map, lost = X.frameMap(old, new, X.curFrame())
+  if lost then say("Frames changed in a way that can't be followed: check the keys", true); return end
+  if map then
+    if S.pendingFrames then
+      local m = S.pendingFrames
+      for i, f in pairs(m) do if f then m[i] = map[f] or false end end
+    else S.pendingFrames = map end
+    X.defer(X.followFrames)
+  end
+end
+
+function X.followFrames()
+  local map = S.pendingFrames
+  S.pendingFrames = nil
+  if not map or app.sprite ~= S.sprite then return end
+  local data = X.animData()
+  local moved = false
+  for uid, keys in pairs(data.objs) do
+    local list = {}
+    for _, k in ipairs(keys) do
+      local f = map[k.f]
+      if f == nil then f = k.f end
+      if f ~= k.f then moved = true end
+      if f then k.f = f; list[#list+1] = k end
+    end
+    table.sort(list, function(a, b) return a.f < b.f end)
+    data.objs[uid] = #list > 0 and list or nil
+  end
+  if not moved then return end
+  local before = data.stamp
+  S.followN = (S.followN or 0) + 1
+  data.stamp = os.time() * 1000 + S.followN
+  S.follow = S.follow or {}
+  table.insert(S.follow, { before = before, after = data.stamp, n = #S.sprite.frames, sig = table.concat(S.frameSigs, "|") })
+  X.animWrite(data, "Keys Follow Frames")
+  S.lastStamp = data.stamp
+  say("The keys moved along with the frames")
+end
+
+-- runs fn right after Aseprite finished what it is doing (a sprite can't be
+-- changed safely from inside its own change event)
+function X.defer(fn)
+  S.deferred = S.deferred or {}
+  table.insert(S.deferred, fn)
+  if not S.deferTimer then
+    S.deferTimer = Timer { interval = 0.01, ontick = safe(function()
+      if not S then return end
+      if S.modal or S.stroke then return end   -- wait until the mouse is done
+      S.deferTimer:stop()
+      X.runDeferred()
+    end) }
+  end
+  S.deferTimer:start()
+end
+
+function X.runDeferred()
+  local list = S.deferred or {}
+  S.deferred = nil
+  for _, fn in ipairs(list) do fn() end
 end
 
 function X.togglePlay()
@@ -1356,7 +2008,11 @@ function X.togglePlay()
       if S and S.playTimer then pcall(function() S.playTimer:stop() end); S.playTimer = nil end
       return
     end
-    local n = X.curFrame() % #spr.frames + 1
+    -- the tag around the current frame plays in a loop, like in Aseprite
+    local cur = X.curFrame()
+    local tag = X.tagAt(cur)
+    local a, b = tag and tag.from or 1, tag and tag.to or #spr.frames
+    local n = cur >= b and a or cur + 1
     app.frame = spr.frames[n]
     S.playTimer.interval = spr.frames[n].duration
   end }
@@ -2117,9 +2773,10 @@ end
 local function startModal(kind, opts)
   opts = opts or {}
   if not S.mesh then return false end
-  -- with animation, Object Mode moves the posed objects (keys follow)
+  -- Object Mode moves the posed objects with everything below them
+  -- (keys, children and pivots follow)
   local anim
-  if S.mode == "object" and (S.autoKey or X.hasAnim() or opts.dupKeys) then
+  if S.mode == "object" then
     anim = { rest = S.mesh, dupKeys = opts.dupKeys, commit = opts.backup ~= nil }
     local posed = X.posedMesh(X.curFrame(), nil, opts.dupKeys)
     local verts = {}
@@ -2132,6 +2789,14 @@ local function startModal(kind, opts)
   local orig = {}
   for vi in pairs(set) do local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
   local center = M.center(S.mesh, set)
+  if anim then
+    -- one object turns around its pivot
+    local roots = X.selectedRoots()
+    if #roots == 1 then center = X.shownPivots()[1] or center end
+    for vi in pairs(M.objectVerts(S.mesh, M.withChildren(S.mesh, S.objSel))) do
+      if not set[vi] then set[vi] = true; local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
+    end
+  end
   -- mirror X: the twins of moved vertices follow, mirrored
   local twins
   if S.mirror and S.mode == "edit" and S.active and kind ~= "inset" then
@@ -2248,6 +2913,7 @@ local function updateModal(lx, ly, ctrl)
     end
     m.info = string.format("Inset: %.1f px  (move toward the center)", amount)
   end
+  if m.anim and m.op then X.previewModal(m) end
   -- mirror twins follow
   if m.twins then
     for vi, t in pairs(m.twins) do
@@ -2412,8 +3078,13 @@ function X.copyObjects()
     local layer = map[mesh.objects[oi].uid]
     clip.objects[#clip.objects+1] = { name = mesh.objects[oi].name,
       img = layer and Image(X.celImage(layer, frame)) or nil,
-      keys = X.animData().objs[tostring(mesh.objects[oi].uid)] }
+      keys = X.animData().objs[tostring(mesh.objects[oi].uid)],
+      pivot = mesh.objects[oi].pivot, sprite = S.sprite, parentUid = mesh.objects[oi].parent }
     objIdx[oi] = #clip.objects
+  end
+  for _, oi in ipairs(order) do
+    local p = M.parentOf(mesh, oi)
+    clip.objects[objIdx[oi]].parent = p and objIdx[p]
   end
   for _, f in ipairs(mesh.faces) do
     if objs[f.o] then
@@ -2445,6 +3116,14 @@ function X.pasteObjects()
   if S.mode ~= "object" then setMode("object") end
   local newObj = {}
   for i, o in ipairs(clip.objects) do newObj[i] = M.addObject(mesh, o.name) end
+  for i, o in ipairs(clip.objects) do
+    local n = mesh.objects[newObj[i]]
+    n.pivot = o.pivot and { o.pivot[1], o.pivot[2], o.pivot[3] } or nil
+    if o.parent then n.parent = mesh.objects[newObj[o.parent]].uid
+    elseif o.sprite == S.sprite then
+      for _, q in ipairs(mesh.objects) do if q.uid == o.parentUid then n.parent = q.uid end end
+    end
+  end
   local base = #mesh.verts
   for _, p in ipairs(clip.verts) do mesh.verts[#mesh.verts+1] = { p[1], p[2], p[3] } end
   local pasted = {}
@@ -2813,10 +3492,13 @@ local function opDelete()
       local l = map[S.mesh.objects[oi].uid]
       if l then gone[#gone+1] = l end
     end
+    local data = X.animData()
+    X.unhook(data, S.objSel)
     local remap = M.deleteObjects(S.mesh, S.objSel)
     S.objSel = {}
     fixActiveAfterRemap(remap)
     commitMesh("Delete objects", function()
+      X.animStore(data)
       for _, l in ipairs(gone) do pcall(function() S.sprite:deleteLayer(l) end) end
     end)
     return
@@ -2908,6 +3590,7 @@ local function opSeparate()
   local src = S.active
   local no = M.addObject(S.mesh, S.mesh.objects[S.active].name)
   M.separateFaces(S.mesh, faces, no)
+  X.inheritParent(src, no)
   S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
   commitMesh("Separate", function() movePiecesToLayers(src, { no }) end)
   say("Separated into " .. S.mesh.objects[no].name)
@@ -2919,6 +3602,7 @@ local function opSeparateLoose()
   local made, pieces = 0, {}
   for oi in pairs(objs) do
     local ids = M.separateLoose(S.mesh, oi)
+    for _, no in ipairs(ids) do X.inheritParent(oi, no) end
     made = made + #ids
     pieces[oi] = ids
   end
@@ -2943,10 +3627,14 @@ local function opJoin()
       if l then moves[#moves+1] = { layer = l, rects = X.rectsOf({ [oi] = true }) } end
     end
   end
+  local data, gone = X.animData(), {}
+  for oi in pairs(S.objSel) do if oi ~= S.active then gone[oi] = true end end
+  X.unhook(data, gone, S.active)
   local target = M.joinObjects(S.mesh, S.objSel, S.active)
   S.active = target
   S.objSel = { [target] = true }
   commitMesh("Join", function()
+    X.animStore(data)
     into = into or X.ensureObjLayer(target)
     for _, mv in ipairs(moves) do
       X.copyRects(mv.layer, into, mv.rects, false)
@@ -3352,14 +4040,25 @@ X.DIR_NAMES = {
   [4] = { "S", "W", "N", "E" },
   [8] = { "S", "SW", "W", "NW", "N", "NE", "E", "SE" },
 }
-X.BAKE_KEYS = { "views", "start", "pitch", "light", "colors", "dither", "outline", "corners", "lines",
-  "clean", "trim", "bg", "frames", "scale", "ms", "anim" }
-X.BAKE_VIEWS = { "8 directions", "4 directions", "Current view", "Turntable (smooth spin)" }
-X.BAKE_LIGHT = { "Scene light (flat facets)", "Smooth light (round parts get gradients)", "No light (texture only)" }
-X.BAKE_COLORS = { "Only the model's palette", "Any colors" }
+X.BAKE_KEYS = { "views", "start", "pitch", "light", "contrast", "smooth", "colors", "dither", "outline", "corners", "lines",
+  "clean", "steady", "trim", "bg", "frames", "size", "scale", "ms", "anim", "layout" }
+X.BAKE_VIEWS = { "8 directions", "4 directions", "Current view", "Turntable (smooth spin)",
+  "4 diagonal directions", "Side view (faces right)", "Side view (right and left)" }
+X.BAKE_LIGHT = { "Sprite light (front = painted color)", "Scene light", "No light (texture only)" }
+X.BAKE_COLORS = { "Only the model's palette", "Any colors", "Small ramps of the painted colors" }
 X.BAKE_DITHER = { "No dithering", "Dither 2x2", "Dither 4x4" }
 X.BAKE_OUTLINE = { "No outline", "Outside, darker shade", "Outside, foreground color", "Inside, darker shade" }
 X.BAKE_ANIM = { "All frames", "Only the current frame" }
+X.BAKE_SIZE = { "By pixels per unit", "Fit 16x16", "Fit 24x24", "Fit 32x32", "Fit 48x48", "Fit 64x64", "Fit 96x96", "Fit 128x128" }
+X.BAKE_LAYOUT = { "Frames with tags", "One sheet (a row per direction)" }
+-- what a preset puts into the dialog
+X.BAKE_PRESETS = {
+  { "Isometric 2:1, character", { views = 1, pitch = 30 } },
+  { "Isometric 2:1, building or tile", { views = 5, pitch = 30 } },
+  { "Top-down RPG", { views = 2, pitch = 45 } },
+  { "Side view, platformer", { views = 6, pitch = 0 } },
+  { "Item, icon", { views = 3, pitch = 30 } },
+}
 
 -- textures of every object on a given frame
 function X.texturesAt(frame)
@@ -3376,61 +4075,122 @@ function X.texturesAt(frame)
   return tex, byObj
 end
 
-function X.bakeSprites(o)
-  local hid = hiddenSet()
-  local data = X.animData()
-  -- frames of the animation to render
-  local frames = {}
-  if o.anim == X.BAKE_ANIM[2] or #S.sprite.frames < 2 or o.previewOnly then
-    frames[1] = X.curFrame()
-  else
-    for i = 1, #S.sprite.frames do frames[i] = i end
-  end
-  -- one size for every frame: the bounds over all poses
-  local mn, mx
-  local posed = {}
-  for _, fr in ipairs(frames) do
-    local pm = X.posedMesh(fr, data)
-    posed[fr] = pm
-    local vset = {}
-    for _, f in ipairs(pm.faces) do if not hid[f.o] then for _, vi in ipairs(f.v) do vset[vi] = true end end end
-    local a, b = M.bounds(pm, vset)
-    if a then
-      if not mn then mn, mx = a, b
-      else
-        mn = { min(mn[1], a[1]), min(mn[2], a[2]), min(mn[3], a[3]) }
-        mx = { max(mx[1], b[1]), max(mx[2], b[2]), max(mx[3], b[3]) }
-      end
-    end
-  end
-  if not mn then return nil, "Nothing visible to render" end
-  local c = { (mn[1]+mx[1])/2, (mn[2]+mx[2])/2, (mn[3]+mx[3])/2 }
-  local rad = V3.len(V3.sub(mx, mn)) / 2
-  local k = o.scale
-  local size = max(8, ceil(rad * 2 * k) + 6)
-  if size > 1024 then return nil, "Too big: lower Pixels per unit" end
-  -- which camera angles, and the tag of each
+-- the camera angles of a choice of views, and the tag of each
+function X.bakeViews(o)
   local yaws, names = {}, {}
-  if o.views == X.BAKE_VIEWS[1] or o.views == X.BAKE_VIEWS[2] then
-    local n = o.views == X.BAKE_VIEWS[1] and 8 or 4
-    for i = 0, n - 1 do yaws[#yaws+1] = i * 2 * math.pi / n; names[#names+1] = X.DIR_NAMES[n][i + 1] end
-  elseif o.views == X.BAKE_VIEWS[3] then
-    yaws[1] = S.cam.yaw
+  local function dirs(n, list)
+    for _, i in ipairs(list) do yaws[#yaws+1] = i * 2 * math.pi / n; names[#names+1] = X.DIR_NAMES[n][i + 1] end
+  end
+  local v = o.views
+  if v == X.BAKE_VIEWS[1] then dirs(8, { 0, 1, 2, 3, 4, 5, 6, 7 })
+  elseif v == X.BAKE_VIEWS[2] then dirs(4, { 0, 1, 2, 3 })
+  elseif v == X.BAKE_VIEWS[3] then yaws[1] = S.cam.yaw
+  elseif v == X.BAKE_VIEWS[5] then dirs(8, { 1, 3, 5, 7 })
+  elseif v == X.BAKE_VIEWS[6] then dirs(4, { 3 })
+  elseif v == X.BAKE_VIEWS[7] then dirs(4, { 3, 1 })
   else
     local n = max(1, min(64, floor(o.frames or 8)))
     local y0 = o.start and S.cam.yaw or 0
     for i = 0, n - 1 do yaws[#yaws+1] = y0 + i * 2 * math.pi / n end
-    if #frames > 1 then frames = { frames[1] } end   -- a spin of one pose
   end
-  if o.previewOnly then
-    yaws = { yaws[((o.previewView or 1) - 1) % #yaws + 1] }
-    names = {}
+  return yaws, names
+end
+
+function X.bakeSprites(o)
+  local hid = hiddenSet()
+  local data = X.animData(true)
+  local mesh = S.mesh
+  -- frames of the animation to render
+  local frames = {}
+  if o.anim == X.BAKE_ANIM[2] or #S.sprite.frames < 2 then
+    frames[1] = X.curFrame()
+  else
+    for i = 1, #S.sprite.frames do frames[i] = i end
   end
+  local yaws, names = X.bakeViews(o)
+  if #names == 0 and #yaws > 1 then frames = { X.curFrame() } end   -- a spin of one pose
+  local shown, used = {}, {}
+  for _, f in ipairs(mesh.faces) do
+    if not hid[f.o] then shown[f.o] = true; for _, vi in ipairs(f.v) do used[vi] = f.o end end
+  end
+  if next(used) == nil then return nil, "Nothing visible to render" end
+
+  -- the axis everything turns around: the model's root (its pivot) or the
+  -- middle of its rest shape, on the floor. It never depends on the pose, so
+  -- the feet stay on the same pixel in every frame and direction
+  local restV = {}
+  for vi in pairs(used) do restV[vi] = true end
+  local mn, mx = M.bounds(mesh, restV)
+  local axis = { (mn[1] + mx[1]) / 2, mn[2], (mn[3] + mx[3]) / 2 }
+  local roots, kids = {}, false
+  for oi in pairs(shown) do
+    if M.parentOf(mesh, oi) then kids = true else roots[#roots+1] = oi end
+  end
+  if kids and #roots == 1 then
+    local p = M.pivotOf(mesh, roots[1])
+    axis[1], axis[3] = p[1], p[3]
+  end
+  local pivots = {}
+  for oi in ipairs(mesh.objects) do pivots[oi] = M.pivotOf(mesh, oi) end
+
+  local basis = {}
+  for i, yaw in ipairs(yaws) do
+    basis[i] = R.setup({ yaw = yaw, pitch = math.rad(o.pitch or 30), target = axis, dist = 100, fov = 1, ortho = true }, 2, 2)
+  end
+  local worlds, posed = {}, {}
+  for _, fr in ipairs(frames) do
+    worlds[fr] = X.worldAt(mesh, data, fr)
+    posed[fr] = M.poseVerts(mesh, worlds[fr])
+  end
+  local function flat(V, p)   -- on the picture plane, in units, from the axis
+    local x, y, z = p[1] - axis[1], p[2] - axis[2], p[3] - axis[3]
+    return x*V.r[1] + y*V.r[2] + z*V.r[3], -(x*V.u[1] + y*V.u[2] + z*V.u[3])
+  end
+  local function extents(V, verts)
+    local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+    for vi in pairs(used) do
+      local x, y = flat(V, verts[vi])
+      if x < x0 then x0 = x end
+      if x > x1 then x1 = x end
+      if y < y0 then y0 = y end
+      if y > y1 then y1 = y end
+    end
+    return x0, y0, x1, y1
+  end
+  local ex0, ey0, ex1, ey1 = 0, math.huge, 0, -math.huge
+  for i in ipairs(yaws) do
+    for _, fr in ipairs(frames) do
+      local a, b, c, d = extents(basis[i], posed[fr])
+      ex0, ey0, ex1, ey1 = min(ex0, a), min(ey0, b), max(ex1, c), max(ey1, d)
+    end
+  end
+  -- pixels per unit: given, or whatever fills the wanted sprite size
+  local ol = o.outline
+  local outlined = ol == X.BAKE_OUTLINE[2] or ol == X.BAKE_OUTLINE[3]
+  local fit = o.size and tonumber(tostring(o.size):match("(%d+)x"))
+  local k = o.scale or 1
+  if fit then
+    local room = fit - (outlined and 2 or 0)
+    k = min(room / (2 * max(-ex0, ex1, 1e-3)), room / max(ey1 - ey0, 1e-3)) * (o.shrink or 1)
+  end
+  if max(ex1 - ex0, ey1 - ey0) * k > 1024 then return nil, "Too big: lower Pixels per unit" end
+
+  -- where the axis lands: so that the first view at rest starts on a whole
+  -- pixel at the bottom and is centered on pixels (odd width) or between them
+  local r0, _, r1, rb = extents(basis[1], mesh.verts)
+  local wide = (r1 - r0) * k
+  local even = abs((r1 + r0) * k / 2) < 0.02      -- the same on both sides
+  local fx = (even and floor(wide + 0.5) % 2 == 1) and 0.5 or 0
+  local fy = -(rb * k) % 1
+  if fy > 0.999 then fy = 0 end
+  local pad = 3
+  local ox, oy = ceil(-ex0 * k) + pad + fx, ceil(-ey0 * k) + pad + fy
+  local size = { w = ceil(ox + ex1 * k) + pad, h = ceil(oy + ey1 * k) + pad }
+
   local pal
-  if o.colors == X.BAKE_COLORS[1] then
+  if o.colors ~= X.BAKE_COLORS[2] and o.colors ~= X.BAKE_COLORS[3] then
     pal = {}
-    local P = S.sprite.palettes[1]
-    local seen = {}
+    local P, seen = S.sprite.palettes[1], {}
     for i = 0, #P - 1 do
       local col = P:getColor(i)
       local key = col.red * 65536 + col.green * 256 + col.blue
@@ -3438,64 +4198,130 @@ function X.bakeSprites(o)
     end
     if #pal == 0 then pal = nil end
   end
-  local ol = o.outline
-  local bakeOpts = {
-    pal = pal,
+  -- the light: older settings ("Smooth light ...") still work
+  local light = o.light or X.BAKE_LIGHT[1]
+  local smooth = o.smooth
+  if smooth == nil then smooth = light:match("^Smooth") ~= nil or light:match("^Sprite") ~= nil end
+  local bake = {
+    match = (pal and R.paletteMatcher(pal)) or (o.colors == X.BAKE_COLORS[3] and R.rampMatcher()) or nil,
     dither = (o.dither == X.BAKE_DITHER[2] and 2) or (o.dither == X.BAKE_DITHER[3] and 4) or 0,
-    clean = o.clean, lines = o.lines, lineDepth = 2.5, corners = o.corners,
-    outline = (ol == X.BAKE_OUTLINE[2] or ol == X.BAKE_OUTLINE[3]) and "outside" or (ol == X.BAKE_OUTLINE[4] and "inside") or nil,
+    clean = o.clean, lines = o.lines, corners = o.corners, smooth = smooth, ss = k >= 2.5 and 2 or 4,
+    outline = outlined and "outside" or (ol == X.BAKE_OUTLINE[4] and "inside") or nil,
     outlineColor = ol == X.BAKE_OUTLINE[3] and app.fgColor.rgbaPixel or nil,
   }
   if S.texDirty then refreshTexture() end
-  local texCache = {}
-  local B = R.newBuffers(size, size)
-  local imgs, durations, tags = {}, {}, {}
-  local bx0, by0, bx1, by1 = size, size, -1, -1
-  for vi, yaw in ipairs(yaws) do
-    local first = #imgs + 1
-    for _, fr in ipairs(frames) do
-      local cam = { yaw = yaw, pitch = math.rad(o.pitch or 30), target = c,
-                    dist = rad * 4 + 10, fov = S.cam.fov, ortho = true }
-      local V = R.setup(cam, size, size)
-      V.k = k
-      local st = renderState { clean = true, mesh = posed[fr] }
-      st.hidden = hid
-      st.shading = o.light ~= X.BAKE_LIGHT[3]
-      if o.light == X.BAKE_LIGHT[2] then st.bands = 0; st.smooth = true end
-      if not texCache[fr] then
-        local t, byObj = X.texturesAt(S.sprite.frames[fr])
-        texCache[fr] = { t, byObj }
-      end
-      st.tex, st.texByObj = texCache[fr][1], texCache[fr][2]
-      R.render(B, V, st)
-      local img = Image(size, size, ColorMode.RGB)
-      local x0, y0, x1, y1 = R.bake(B, img, bakeOpts)
-      imgs[#imgs+1] = img
-      durations[#imgs] = S.sprite.frames[fr].duration
-      -- the part every frame uses (frames stay aligned when cropped)
-      if x0 then
-        bx0, by0, bx1, by1 = min(bx0, x0), min(by0, y0), max(bx1, x1), max(by1, y1)
-      end
+  local views, shots = {}, frames
+  if o.previewOnly then
+    local v = ((o.previewView or 1) - 1) % #yaws + 1
+    views[1] = v
+    if not o.previewAll then shots = { #frames > 1 and X.curFrame() or frames[1] } end
+  else for i in ipairs(yaws) do views[i] = i end end
+
+  local texCache, out, durations, tags = {}, {}, {}, {}
+  local bx0, by0, bx1, by1 = size.w, size.h, -1, -1
+  local srcTags = {}
+  if #frames > 1 and not o.previewOnly then
+    for _, t in ipairs(S.sprite.tags) do
+      srcTags[#srcTags+1] = { name = t.name, from = t.fromFrame.frameNumber, to = t.toFrame.frameNumber }
     end
-    if names[vi] then tags[#tags+1] = { name = names[vi], from = first, to = #imgs } end
   end
-  S.sceneDirty = true
+  for _, vi in ipairs(views) do
+    local V = basis[vi]
+    local first = #out + 1
+    V.k, V.w, V.h = k, size.w, size.h
+    -- the origin of the world on the picture
+    V.ox = ox - (axis[1]*V.r[1] + axis[2]*V.r[2] + axis[3]*V.r[3]) * k
+    V.oy = oy + (axis[1]*V.u[1] + axis[2]*V.u[2] + axis[3]*V.u[3]) * k
+    if light:match("^No") then bake.light = nil
+    elseif light:match("^Sprite") then bake.light = R.spriteLight(V, (o.contrast or 100) / 100)
+    else
+      local sc = S.scene or {}
+      bake.light = R.sceneLight(V, S.sceneSun, (sc.ambient or 55) / 100, not smooth and sc.bands or 0)
+    end
+    for _, fr in ipairs(shots) do
+      local W = worlds[fr]
+      local verts, anchor, shift = posed[fr], {}, {}
+      for oi in pairs(shown) do
+        local px, py = flat(V, pivots[oi])
+        local sx, sy = 0, 0
+        if W[oi] then
+          local qx, qy = flat(V, M.xf.apply(W[oi], pivots[oi]))
+          if o.steady ~= false and #frames > 1 then
+            -- parts move by whole pixels, so their drawing does not shimmer
+            local dx, dy = (qx - px) * k, (qy - py) * k
+            sx, sy = floor(dx + 0.5) - dx, floor(dy + 0.5) - dy
+            if abs(sx) > 1e-6 or abs(sy) > 1e-6 then shift[oi] = { sx / k, -sy / k } end
+          end
+          px, py = qx, qy
+        end
+        anchor[oi] = { floor(ox + px * k + sx + 0.5), floor(oy + py * k + sy + 0.5) }
+      end
+      if next(shift) then
+        local moved = {}
+        for i, v in ipairs(verts) do
+          local s = shift[used[i]]
+          moved[i] = s and { v[1] + V.r[1]*s[1] + V.u[1]*s[2], v[2] + V.r[2]*s[1] + V.u[2]*s[2], v[3] + V.r[3]*s[1] + V.u[3]*s[2] } or v
+        end
+        verts = moved
+      end
+      if not texCache[fr] then texCache[fr] = { X.texturesAt(S.sprite.frames[fr]) } end
+      local tex, byObj = texCache[fr][1], texCache[fr][2]
+      bake.anchor = anchor
+      local c, x0, y0, x1, y1 = R.bakeFrame({ mesh = { verts = verts, faces = mesh.faces, objects = mesh.objects },
+        MeshLib = M, hidden = hid, texOf = function(oi) return byObj[oi] or tex end }, V, bake)
+      out[#out+1] = c or {}
+      durations[#out] = S.sprite.frames[fr].duration
+      -- the part every frame uses (frames stay aligned when cropped)
+      if c then bx0, by0, bx1, by1 = min(bx0, x0), min(by0, y0), max(bx1, x1), max(by1, y1) end
+    end
+    local name = names[vi]
+    if name and not o.previewOnly then
+      if #srcTags > 0 then
+        for _, t in ipairs(srcTags) do
+          tags[#tags+1] = { name = #names > 1 and (t.name .. " " .. name) or t.name, from = first + t.from - 1, to = first + t.to - 1 }
+        end
+      else tags[#tags+1] = { name = name, from = first, to = #out } end
+    end
+  end
   if bx1 < 0 then return nil, "Nothing visible to render" end
-  local W, H, ox, oy = size, size, 0, 0
-  if o.trim then
-    local pad = o.pad or 1
-    ox, oy = max(0, bx0 - pad), max(0, by0 - pad)
-    W, H = min(size, bx1 + pad + 1) - ox, min(size, by1 + pad + 1) - oy
+  -- the frame every image is cut to
+  local W, H, cx, cy = size.w, size.h, 0, 0
+  if fit then
+    -- rounding to whole pixels may add one: then a touch smaller
+    if max(bx1 - bx0, by1 - by0) >= fit and (o.shrink or 1) > 0.7 then
+      local again = {}
+      for key, v in pairs(o) do again[key] = v end
+      again.shrink = (o.shrink or 1) * 0.97
+      return X.bakeSprites(again)
+    end
+    W, H = fit, fit
+    cx, cy = floor(ox) - fit // 2, by1 + 1 - fit
+    if bx0 < cx then cx = bx0 elseif bx1 >= cx + fit then cx = bx1 + 1 - fit end
+  elseif o.trim then
+    local p = o.pad or 1
+    cx, cy = bx0 - p, by0 - p
+    W, H = bx1 - bx0 + 1 + 2 * p, by1 - by0 + 1 + 2 * p
   end
-  local out = {}
-  for i, img in ipairs(imgs) do
-    local cut = Image(W, H, ColorMode.RGB)
-    if o.bg then cut:clear(o.bg) end
-    cut:drawImage(img, Point(-ox, -oy))
-    out[i] = cut
+  local images = {}
+  local fmt, fill = "<" .. string.rep("I4", W), o.bg or 0
+  for i, c in ipairs(out) do
+    local rows = {}
+    for y = cy, cy + H - 1 do
+      local row = {}
+      for x = 1, W do
+        local sx = cx + x - 1
+        row[x] = sx >= 0 and y >= 0 and sx < size.w and y < size.h and c[y * size.w + sx + 1] or fill
+      end
+      rows[#rows+1] = string.pack(fmt, table.unpack(row))
+    end
+    local img = Image(W, H, ColorMode.RGB)
+    img.bytes = table.concat(rows)
+    images[i] = img
   end
-  return { images = out, names = names, tags = tags, durations = durations, w = W, h = H,
-           pal = pal and S.sprite.palettes[1] or nil, animFrames = #frames }
+  return { images = images, names = names, tags = tags, durations = durations, w = W, h = H, k = k,
+           pivot = { x = floor(ox) - cx, y = floor(oy + 0.5) - cy }, rows = #views,
+           pal = pal and S.sprite.palettes[1] or nil, animFrames = #shots,
+           previewName = o.previewOnly and names[views[1]] or nil }
 end
 
 function X.renderSprites(preset)
@@ -3504,9 +4330,11 @@ function X.renderSprites(preset)
   for _, key in ipairs(X.BAKE_KEYS) do last[key] = prefs["bake_" .. key] end
   local o = preset
   if not o then
-    local d = Dialog { title = "Render Sprites" }
+    local d
+    local pv = { view = 1, at = 1 }
+    local timer
+    d = Dialog { title = "Render Sprites", onclose = function() if timer then timer:stop() end end }
     local function pick(t, v) for _, x in ipairs(t) do if x == v then return v end end return t[1] end
-    local pv = { view = 1 }
     local PW, PH = 260, 170
     local function gather()
       local data = d.data
@@ -3521,13 +4349,16 @@ function X.renderSprites(preset)
       local g = gather()
       g.previewOnly = true
       g.previewView = pv.view
+      g.previewAll = #S.sprite.frames <= 24      -- one direction, all its frames
       if g.bg then g.bg = R.BG | 0xff000000 end
-      local ok, res = pcall(X.bakeSprites, g)
-      pv.img = ok and res and res.images and res.images[1] or nil
-      pv.err = (not ok) and tostring(res) or nil
-      local n = (g.views == X.BAKE_VIEWS[1] and 8) or (g.views == X.BAKE_VIEWS[2] and 4) or nil
-      pv.label = n and ("Preview: " .. X.DIR_NAMES[n][(pv.view - 1) % n + 1]) or "Preview"
-      pcall(function() d:modify { id = "pvlabel", text = pv.label .. (pv.img and ("  " .. pv.img.width .. "x" .. pv.img.height) or "") } end)
+      local ok, res, err = pcall(X.bakeSprites, g)
+      pv.res = ok and res or nil
+      local text = "Preview"
+      if pv.res then
+        text = (res.previewName and ("Preview: " .. res.previewName) or "Preview") .. string.format("  %dx%d", res.w, res.h)
+        if g.size and g.size ~= X.BAKE_SIZE[1] then text = text .. string.format(", %.2f px per unit", res.k) end
+      else text = tostring((not ok) and res or err) end
+      pcall(function() d:modify { id = "pvlabel", text = text } end)
       d:repaint()
     end
     d:canvas { id = "pv", width = PW, height = PH,
@@ -3535,7 +4366,8 @@ function X.renderSprites(preset)
         local gc = ev.context
         gc.color = Color { r = 60, g = 60, b = 76 }
         gc:fillRect(Rectangle(0, 0, PW, PH))
-        local img = pv.img
+        local imgs = pv.res and pv.res.images
+        local img = imgs and imgs[(pv.at - 1) % #imgs + 1]
         if img then
           local z = max(1, min(floor(PW / img.width), floor(PH / img.height), 6))
           local w, h = img.width * z, img.height * z
@@ -3544,41 +4376,66 @@ function X.renderSprites(preset)
       end,
       onmousedown = function(ev)
         pv.view = pv.view + ((ev.button == MouseButton.RIGHT) and -1 or 1)
-        if pv.view < 1 then pv.view = 8 end
         refresh()
       end }
-    d:label { id = "pvlabel", text = "Preview (click: next direction)" }
-    d:separator { text = "Views" }
+    d:label { id = "pvlabel", text = "Preview" }
+    d:label { text = "Click the picture for the next direction." }
+    d:tab { id = "tabview", text = "View" }
+    local presets = { "Choose..." }
+    for _, p in ipairs(X.BAKE_PRESETS) do presets[#presets+1] = p[1] end
+    d:combobox { id = "preset", label = "Preset", options = presets, option = presets[1], onchange = function()
+      for _, p in ipairs(X.BAKE_PRESETS) do
+        if p[1] == d.data.preset then
+          d:modify { id = "views", option = X.BAKE_VIEWS[p[2].views] }
+          d:modify { id = "pitch", value = p[2].pitch }
+          pv.view = 1
+        end
+      end
+      refresh()
+    end }
     d:combobox { id = "views", label = "Views", options = X.BAKE_VIEWS, option = pick(X.BAKE_VIEWS, last.views), onchange = refresh }
-    if #S.sprite.frames > 1 then
-      d:combobox { id = "anim", label = "Animation", options = X.BAKE_ANIM, option = pick(X.BAKE_ANIM, last.anim), onchange = refresh }
-    end
+    d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = last.pitch or 30, onchange = refresh }
+    d:combobox { id = "size", label = "Size", options = X.BAKE_SIZE, option = pick(X.BAKE_SIZE, last.size), onchange = refresh }
+    d:number { id = "scale", label = "Pixels per unit", text = tostring(last.scale or 1), decimals = 2, onchange = refresh }
     d:number { id = "frames", label = "Turntable frames", text = tostring(last.frames or 8), decimals = 0, onchange = refresh }
     d:check { id = "start", label = "", text = "turntable starts at the current view", selected = last.start ~= false, onclick = refresh }
-    d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = last.pitch or 30, onchange = refresh }
-    d:number { id = "scale", label = "Pixels per unit", text = tostring(last.scale or 1), decimals = 2, onchange = refresh }
-    d:separator { text = "Look" }
+    d:tab { id = "tablook", text = "Look" }
     d:combobox { id = "light", label = "Light", options = X.BAKE_LIGHT, option = pick(X.BAKE_LIGHT, last.light), onchange = refresh }
+    d:slider { id = "contrast", label = "Contrast", min = 0, max = 200, value = last.contrast or 100, onchange = refresh }
+    d:check { id = "smooth", label = "", text = "round parts get gradients", selected = last.smooth ~= false, onclick = refresh }
     d:combobox { id = "colors", label = "Colors", options = X.BAKE_COLORS, option = pick(X.BAKE_COLORS, last.colors), onchange = refresh }
     d:combobox { id = "dither", label = "Dithering", options = X.BAKE_DITHER, option = pick(X.BAKE_DITHER, last.dither), onchange = refresh }
     d:combobox { id = "outline", label = "Outline", options = X.BAKE_OUTLINE, option = pick(X.BAKE_OUTLINE, last.outline), onchange = refresh }
     d:check { id = "corners", label = "", text = "outline corners too (thicker look)", selected = last.corners == true, onclick = refresh }
     d:check { id = "lines", label = "", text = "dark lines where parts overlap", selected = last.lines ~= false, onclick = refresh }
-    d:check { id = "clean", label = "", text = "remove stray edge pixels", selected = last.clean ~= false, onclick = refresh }
-    d:separator { text = "Output" }
+    d:check { id = "clean", label = "", text = "remove stray pixels", selected = last.clean ~= false, onclick = refresh }
+    d:label { text = "Dithering shows on round parts, not with Any colors." }
+    d:tab { id = "tabout", text = "Output" }
+    if #S.sprite.frames > 1 then
+      d:combobox { id = "anim", label = "Animation", options = X.BAKE_ANIM, option = pick(X.BAKE_ANIM, last.anim), onchange = refresh }
+      d:check { id = "steady", label = "", text = "parts move by whole pixels (no shimmer)", selected = last.steady ~= false, onclick = refresh }
+    end
+    d:combobox { id = "layout", label = "Result", options = X.BAKE_LAYOUT, option = pick(X.BAKE_LAYOUT, last.layout) }
     d:check { id = "trim", label = "", text = "crop to the model (same size every frame)", selected = last.trim ~= false, onclick = refresh }
     d:check { id = "bg", label = "", text = "fill the background (else transparent)", selected = last.bg == true, onclick = refresh }
     d:number { id = "ms", label = "Frame time (ms)", text = tostring(last.ms or 100), decimals = 0 }
-    d:label { text = "Dithering needs: Smooth light + Only the model's palette." }
-    d:label { text = "Each direction becomes a tag (S faces you); animation frames go inside it." }
+    d:label { text = "Each direction becomes a tag; S faces you." }
+    d:endtabs { id = "tabs", selected = "tabview" }
     d:button { id = "ok", text = "Render" }
     d:button { id = "cancel", text = "Cancel" }
     pcall(refresh)
+    if #S.sprite.frames > 1 then
+      timer = Timer { interval = max(0.03, X.curFrameDuration()), ontick = function()
+        if pv.res and #pv.res.images > 1 then pv.at = pv.at % #pv.res.images + 1; d:repaint() end
+      end }
+      timer:start()
+    end
     d:show()
+    if timer then timer:stop() end
     local data = d.data
     if not data or not data.ok or not S or not S.mesh then return end
     o = gather()
-    for _, key in ipairs(X.BAKE_KEYS) do prefs["bake_" .. key] = o[key] end
+    for _, key in ipairs(X.BAKE_KEYS) do if o[key] ~= nil then prefs["bake_" .. key] = o[key] end end
   end
   local given = o
   o = {}
@@ -3588,10 +4445,22 @@ function X.renderSprites(preset)
   local res, err = X.bakeSprites(o)
   if not res then say(err, true); return end
   local name = (S.sprite.filename ~= "" and app.fs.fileTitle(S.sprite.filename)) or "model"
-  local spr = Sprite(res.w, res.h, ColorMode.RGB)
+  local sheet = o.layout == X.BAKE_LAYOUT[2]
+  local rows = (sheet and res.animFrames > 1) and res.rows or 1
+  local cols = sheet and #res.images // rows or 1
+  local spr = Sprite(res.w * cols, res.h * rows, ColorMode.RGB)
   app.transaction("Render Sprites", function()
     if res.pal then spr:setPalette(res.pal) end
     spr.layers[1].name = name
+    if sheet then
+      local all = Image(spr.width, spr.height, ColorMode.RGB)
+      for i, img in ipairs(res.images) do
+        all:drawImage(img, Point((i - 1) % cols * res.w, (i - 1) // cols * res.h), 255, BlendMode.SRC)
+      end
+      spr.cels[1].image = all
+      spr.gridBounds = Rectangle(0, 0, res.w, res.h)
+      return
+    end
     for i = 2, #res.images do spr:newEmptyFrame(i) end
     for i, img in ipairs(res.images) do
       if i == 1 then spr.cels[1].image = img else spr:newCel(spr.layers[1], spr.frames[i], img, Point(0, 0)) end
@@ -3602,11 +4471,18 @@ function X.renderSprites(preset)
       local tag = spr:newTag(t.from, t.to)
       tag.name = t.name
     end
+    -- the point on the ground under the model, for the game engine
+    local slice = spr:newSlice(Rectangle(0, 0, res.w, res.h))
+    slice.name = "origin"
+    slice.pivot = Point(res.pivot.x, res.pivot.y)
   end)
   app.refresh()
-  say("Rendered " .. #res.images .. " frame(s), " .. res.w .. "x" .. res.h .. ", into a new sprite")
+  say(sheet and string.format("Sheet: %d x %d cells of %dx%d (set as the grid)", cols, rows, res.w, res.h)
+    or ("Rendered " .. #res.images .. " frame(s), " .. res.w .. "x" .. res.h .. ", into a new sprite"))
   return spr
 end
+
+function X.curFrameDuration() return S.sprite.frames[X.curFrame()].duration end
 
 -- old name, kept for scripts
 function X.renderTurntable()
@@ -3957,6 +4833,28 @@ local function snapshot()
   app.refresh()
 end
 
+-- the animation for glTF: one clip per tag, or one for all frames. Every
+-- frame is a sample; a last one closes the clip, so its length is right
+function X.gltfAnim()
+  local data, spr = X.animData(true), S.sprite
+  local clips = {}
+  local function add(name, from, to)
+    local c = { name = name, times = {}, poses = {} }
+    local t = 0
+    for f = from, to do
+      c.times[#c.times+1] = t; c.poses[#c.poses+1] = X.posesAt(S.mesh, data, f)
+      t = t + spr.frames[f].duration
+    end
+    local clip = X.clipAt(data, from)
+    c.times[#c.times+1] = t
+    c.poses[#c.poses+1] = (clip and clip.loop and clip.from == from and clip.to == to) and c.poses[1] or c.poses[#c.poses]
+    clips[#clips+1] = c
+  end
+  for _, t in ipairs(spr.tags) do add(t.name, t.fromFrame.frameNumber, t.toFrame.frameNumber) end
+  if #clips == 0 then add("Animation", 1, #spr.frames) end
+  return { step = data.step, clips = clips }
+end
+
 local function exportOBJ()
   if not needModel() then return end
   local d = Dialog { title = "Export Model" }
@@ -3967,7 +4865,7 @@ local function exportOBJ()
   d:check { id = "hidden", label = "Hidden objects", text = "include", selected = false }
   local animated = X.hasAnim() and #S.sprite.frames > 1
   if animated then
-    d:check { id = "anim", label = "Animation", text = "glTF: include it (every frame)", selected = true }
+    d:check { id = "anim", label = "Animation", text = "glTF: include it (one per timeline tag)", selected = true }
     d:check { id = "pose", label = "Pose", text = "OBJ / STL / PLY: as on the current frame", selected = true }
   end
   d:button { id = "ok", text = "Export" }
@@ -4014,21 +4912,7 @@ local function exportOBJ()
     local f = io.open(pngPath, "rb")
     local png = f and f:read("a") or ""
     if f then f:close() end
-    local anim
-    if useAnim then
-      local adata = X.animData(true)
-      anim = { times = {}, objs = {} }
-      local t = 0
-      for i, fr in ipairs(S.sprite.frames) do anim.times[i] = t; t = t + fr.duration end
-      for oi, o in ipairs(S.mesh.objects) do
-        local keys = adata.objs[tostring(o.uid)]
-        if keys then
-          local poses = {}
-          for i = 1, #S.sprite.frames do poses[i] = M.poseAt(keys, i, adata.smooth) end
-          anim.objs[oi] = { pivot = X.objPivot(S.mesh, oi), poses = poses }
-        end
-      end
-    end
+    local anim = useAnim and X.gltfAnim() or nil
     write(path, M.toGLTF(mesh, W, H, png, unit, anim))
     say("Exported " .. name .. ".gltf (texture inside, nearest filtering)")
   elseif ext == "stl" then
@@ -4329,6 +5213,11 @@ local TIPS = {
   grip = { "Resize panel", nil, "Drag this edge to fit the panel to your Aseprite layout. It is remembered." },
   brushMinus = { "Smaller brush", "[", nil },
   brushPlus = { "Bigger brush", "]", nil },
+  play = { "Play / Stop", "Alt+A", "Plays the frames in the 3D view (the tag around the current frame, if there is one)." },
+  loop = { "Loop", nil, "The last key flows back into the first, so a walk repeats without a jump. With tags in the timeline, every tag loops on its own." },
+  autokey = { "Auto-key", nil, "On: every move, rotate or scale in Object Mode makes a key on the current frame. Off: only objects that already have keys do." },
+  frames = { "Frames", "Left / Right", "Aseprite's frames. Click or drag to go to a frame." },
+  keys = { "Keys", "I", "A dot = a key of the selected objects (grey: of other objects). Click goes there, drag a dot to move the key to another frame." },
   fg = { "Foreground color", nil, "Aseprite's current foreground color: pick it in the palette." },
 }
 
@@ -4422,6 +5311,7 @@ local function menuItems(name)
       return {
         { text = "All / None", key = "A", action = selectAll },
         { text = "Invert Selection", action = X.invertObjects },
+        { text = "Children too", key = "]", action = X.selectChildren },
       }
     end
     return {
@@ -4433,16 +5323,32 @@ local function menuItems(name)
       { text = "Edge", key = "2", check = function() return S.sel.mode == "edge" end, action = function() setSelMode("edge") end },
       { text = "Face", key = "3", check = function() return S.sel.mode == "face" end, action = function() setSelMode("face") end },
     }
+  elseif name == "pivot" then
+    return {
+      { text = "Pivot to Selected Vertices / Face", action = function() X.setPivot("selection") end },
+      { text = "Pivot to Top (arm, leg)", action = function() X.setPivot("top") end },
+      { text = "Pivot to Bottom (head, tree)", action = function() X.setPivot("bottom") end },
+      { text = "Pivot to Center", action = function() X.setPivot("center") end },
+    }
   elseif name == "animate" then
     local data = X.animData()
     return {
       { text = "Insert Keyframe (selected objects)", key = "I", action = X.insertKey },
       { text = "Delete Keyframe on this frame", key = "Alt+I", action = function() X.deleteKey(false) end },
       { text = "Clear Animation of selected", action = function() X.deleteKey(true) end },
+      { text = "Auto Keying (moves always make keys)", check = function() return S.autoKey end, action = X.toggleAutoKey },
       "-",
-      { text = "Auto Keying (moves always make keys)", check = function() return S.autoKey end,
-        action = function() S.autoKey = not S.autoKey end },
-      { text = "Smooth start / stop between keys", check = function() return data.smooth end, action = X.toggleSmooth },
+      { text = "Copy Pose", key = "Ctrl+Shift+C", action = X.copyPose },
+      { text = "Paste Pose", key = "Ctrl+Shift+V", action = function() X.pastePose(false) end },
+      { text = "Paste Pose Mirrored (left <-> right)", key = "Alt+Shift+V", action = function() X.pastePose(true) end },
+      { text = "Walk Cycle: Mirror First Half into Second", action = X.mirrorCycle },
+      { text = "Reset Position / Rotation / Size here", key = "Alt+G/R/S",
+        action = function() X.clearPose("t"); X.clearPose("q"); X.clearPose("s") end },
+      "-",
+      { text = "Between keys: straight", check = function() return not data.smooth and not data.step end, action = function() X.setInterp("linear") end },
+      { text = "Between keys: smooth start / stop", check = function() return data.smooth and not data.step end, action = function() X.setInterp("smooth") end },
+      { text = "Between keys: hold the pose", check = function() return data.step end, action = function() X.setInterp("step") end },
+      { text = "Repeat Animation (last key flows into the first)", check = function() return data.loop end, action = X.toggleLoop },
       { text = "Onion skin (frames before / after)", check = function() return S.onion ~= false end,
         action = function() S.onion = S.onion == false; sceneChanged() end },
       "-",
@@ -4479,6 +5385,10 @@ local function menuItems(name)
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
       { text = "Copy", key = "Ctrl+C", action = function() X.copyObjects() end },
       { text = "Paste (also into another model)", key = "Ctrl+V", action = function() X.pasteObjects() end },
+      { text = "Set Parent (follow the active object)", key = "Ctrl+P", action = X.setParent },
+      { text = "Clear Parent", key = "Alt+P", action = X.clearParent },
+      { text = "Set Pivot...", key = "Ctrl+Shift+Alt+C", action = X.openPivotMenu },
+      "-",
       { text = "Join", key = "Ctrl+J", action = opJoin },
       { text = "Separate Loose Parts", action = opSeparateLoose },
       { text = "Rename", key = "F2", action = function() opRename() end },
@@ -4507,6 +5417,7 @@ local function menuItems(name)
       { text = "Make Face", key = "F", action = opMakeFace },
       { text = "Flip Normals", key = "N", action = opFlip },
       { text = "Separate to New Object", key = "P", action = opSeparate },
+      { text = "Set Pivot to Selection", action = function() X.setPivot("selection") end },
       "-",
       { text = "Delete", key = "X", action = opDelete },
     }
@@ -4570,6 +5481,8 @@ local function menuItems(name)
       { text = "Smaller Brush", key = "[", action = function() X.setBrushSize(S.brush - 1) end, keep = true },
       { text = "Bigger Brush", key = "]", action = function() X.setBrushSize(S.brush + 1) end, keep = true },
       { text = "Mirror X Painting", key = "Shift+X", check = function() return S.mirror end, action = X.toggleMirror },
+      { text = "Paint on the pose (off = rest shape)", check = function() return prefs.paintPose ~= false end,
+        action = function() prefs.paintPose = prefs.paintPose == false; sceneChanged() end },
       "-",
       { text = "Base Color...", action = X.baseColorDialog },
       { text = "Fill Empty Faces", action = X.opFillEmpty } }) do items[#items+1] = it end
@@ -4603,6 +5516,10 @@ local function openMenu(name, x, y)
   S.menu = { name = name, x = x, y = y, items = menuItems(name) }
   S.find, S.help = nil, nil
   S.tipShow, S.tipFor = false, nil
+end
+
+function X.openPivotMenu()
+  openMenu("pivot", S.mouse and S.mouse.x or 60, S.mouse and min(S.mouse.y, S.ch - 100) or 60)
 end
 
 -------------------------------------------------------------------------------
@@ -5061,7 +5978,9 @@ local function drawOutliner(gc)
   gc.color = T.border
   gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
   local ry = y
-  for oi = first, min(#objs, first + maxRows - 1) do
+  local tree = M.objectTree(S.mesh)
+  for row = first, min(#tree, first + maxRows - 1) do
+    local oi, indent = tree[row][1], min(tree[row][2], 6) * 7
     local o = objs[oi]
     local active = oi == S.active
     local selected = S.objSel[oi] or active
@@ -5078,7 +5997,12 @@ local function drawOutliner(gc)
     hit(x, ry, 16, ROW_H, function() toggleHidden(oiC) end,
       { tip = { hid[oi] and "Show" or "Hide", "H", "Same as the eye in Aseprite's timeline: the object's layer is shown or hidden." } })
     gc.color = col
-    gc:fillText(X.fit(gc, o.name, w - 22 - bar), x + 18, ry + (ROW_H - textH(gc)) // 2)
+    if indent > 0 then
+      -- the elbow down to a child
+      gc:fillRect(Rectangle(x + 13 + indent, ry + 2, 1, ROW_H // 2 - 1))
+      gc:fillRect(Rectangle(x + 13 + indent, ry + ROW_H // 2, 4, 1))
+    end
+    gc:fillText(X.fit(gc, o.name, w - 22 - bar - indent), x + 18 + indent + (indent > 0 and 1 or 0), ry + (ROW_H - textH(gc)) // 2)
     hit(x + 16, ry, w - 16, ROW_H, function() X.pickRow(oiC) end, { tip = TIPS.outliner, dbl = function() opRename(oiC) end,
       ctx = function()
         if S.mode ~= "object" then setMode("object") end
@@ -5145,6 +6069,7 @@ X.MENU_TIPS = {
 -- words people look for that are not in the item's name
 X.FIND_WORDS = {
   ["Render Sprites"] = "dithering outline palette colors ramp spritesheet directions turntable export frames png gif isometric game spin antialias",
+  ["Repeat Animation"] = "loop cycle",
   ["Scene: Background"] = "light sun lighting shadow color ambient shade steps settings toon",
   ["Shading"] = "light lighting shadow flat colors",
   ["Export Model"] = "save blender godot unity 3d print file",
@@ -6640,7 +7565,9 @@ function X.drawOnion(gc, vx, vy)
   local oc = S.onionCache
   if not (oc and oc.mesh == mesh and oc.rev == S.rev and oc.token == S.animToken) then
     local anim = {}
-    for oi, o in ipairs(mesh.objects) do if data.objs[tostring(o.uid)] and not o.hidden then anim[oi] = true end end
+    for oi, o in ipairs(mesh.objects) do if data.objs[tostring(o.uid)] then anim[oi] = true end end
+    anim = M.withChildren(mesh, anim)
+    for oi in pairs(hiddenSet()) do anim[oi] = nil end
     local seen, edges = {}, {}
     for _, f in ipairs(mesh.faces) do
       if anim[f.o] then
@@ -6699,32 +7626,132 @@ function X.drawOnion(gc, vx, vy)
   end
 end
 
--- "Frame 3 / 8  key" in the top left of the 3D view (Object Mode)
-function X.drawFrameInfo(gc, vx, vy)
-  if not S.sprite or S.mode == "uvedit" then return end
-  local n = #S.sprite.frames
+-------------------------------------------------------------------------------
+-- the frame strip under the 3D view: Aseprite's frames with a dot where the
+-- selected objects have keys. Upper row: click / drag = go there. Lower row:
+-- drag a dot = move the key.
+-------------------------------------------------------------------------------
+local STRIP_H = 26
+
+function X.stripHeight()
+  if not S.sprite or not S.mesh or S.mode == "uvedit" then return 0 end
+  return #S.sprite.frames >= 2 and STRIP_H or 0
+end
+
+-- whose keys the strip works on: the selected objects, or all
+function X.stripUids()
+  local uids = {}
+  for _, oi in ipairs(X.selectedObjects()) do uids[tostring(S.mesh.objects[oi].uid)] = true end
+  if next(uids) == nil then for _, o in ipairs(S.mesh.objects) do uids[tostring(o.uid)] = true end end
+  return uids
+end
+
+function X.stripFrameAt(x)
+  local st = S.strip
+  if not st then return 1 end
+  return max(1, min(st.n, st.first + floor((x - st.x) / st.cw)))
+end
+
+function X.gotoFrame(f)
+  if S.sprite.frames[f] and f ~= X.curFrame() then app.frame = S.sprite.frames[f] end
+end
+
+function X.stripMove(x)
+  local d = S.drag
+  d.to = X.stripFrameAt(x)
+  if d.row == "scrub" then X.gotoFrame(d.to) end
+  requestPaint()
+end
+
+function X.stripUp(d)
+  if d.row ~= "key" then return end
+  if d.to == d.from then X.gotoFrame(d.to) else X.moveKeys(d.from, d.to) end
+end
+
+function X.drawStrip(gc)
+  local h = S.stripH or 0
+  if h == 0 then return end
+  local x0, y0 = TOOL_W, S.ch - STATUS_H - h
+  local w = S.cw - x0
+  gc.color = T.border
+  gc:fillRect(Rectangle(x0, y0, w, 1))
+  gc.color = T.face
+  gc:fillRect(Rectangle(x0, y0 + 1, w, h - 1))
   local data = X.animData(true)
-  local has = next(data.objs) ~= nil
-  if n < 2 and not has then return end
-  local fr = X.curFrame()
-  local txt = "Frame " .. fr .. " / " .. n
-  local keyed = false
-  if S.mode == "object" then
-    for _, oi in ipairs(X.selectedObjects()) do
-      for _, k in ipairs(data.objs[tostring(S.mesh.objects[oi].uid)] or {}) do
-        if k.f == fr then keyed = true end
+  local bx = x0 + 3
+  local function b(o) button(gc, bx, y0 + 4, 20, 19, o); bx = bx + 20 end
+  b { icon = S.playTimer and "stop" or "play", active = S.playTimer ~= nil, tip = TIPS.play, action = X.togglePlay }
+  b { icon = "loop", style = "set", active = data.loop, tip = TIPS.loop, action = X.toggleLoop }
+  b { icon = "record", style = "set", active = S.autoKey, tip = TIPS.autokey, action = X.toggleAutoKey }
+  bx = bx + 4
+  local n, cur = #S.sprite.frames, X.curFrame()
+  local cw = max(7, min(22, floor((w - (bx - x0) - 6) / n)))
+  local shown = min(n, floor((w - (bx - x0) - 6) / cw))
+  local first = min(max(1, n - shown + 1), max(1, (S.strip and S.strip.first) or 1))
+  if not S.drag then
+    if cur < first then first = cur elseif cur >= first + shown then first = cur - shown + 1 end
+  end
+  S.strip = { x = bx, cw = cw, n = n, first = first }
+  local ry, ky = y0 + 3, y0 + 13          -- the two rows
+  gc.color = T.border
+  gc:fillRect(Rectangle(bx - 1, ry - 1, shown * cw + 2, h - 3))
+  -- keys: mine = the selected objects', other = the rest
+  local mine, other, uids = {}, {}, X.stripUids()
+  for uid, keys in pairs(data.objs) do
+    for _, k in ipairs(keys) do if uids[uid] then mine[k.f] = true else other[k.f] = true end end
+  end
+  local d = S.drag and S.drag.kind == "strip" and S.drag or nil
+  local every = cw >= 14 and 1 or 5
+  for i = 0, shown - 1 do
+    local f = first + i
+    local x = bx + i * cw
+    local on = f == cur
+    gc.color = on and T.tlActive or T.tlFace
+    gc:fillRect(Rectangle(x, ry, cw - 1, 9))
+    gc:fillRect(Rectangle(x, ky, cw - 1, 9))
+    if f == 1 or f % every == 0 or on then
+      local txt = tostring(f)
+      if textW(gc, txt) <= cw or every > 1 then
+        gc.color = on and T.tlActiveText or T.tlText
+        gc:fillText(txt, x + max(0, (cw - textW(gc, txt)) // 2), ry + (9 - textH(gc)) // 2)
       end
     end
-    if keyed then txt = txt .. "   KEY" end
-    if S.autoKey then txt = txt .. "   auto-key" end
-  elseif has then
-    txt = txt .. "   (animation shows in Object Mode)"
+    local hasMine = mine[f]
+    if d and d.row == "key" and d.to ~= d.from then
+      if f == d.from then hasMine = false elseif f == d.to then hasMine = true end
+    end
+    if hasMine or other[f] then
+      local cx, cy = x + (cw - 1) // 2, ky + 4
+      gc.color = T.border
+      for r = -3, 3 do gc:fillRect(Rectangle(cx - (3 - abs(r)), cy + r, (3 - abs(r)) * 2 + 1, 1)) end
+      gc.color = hasMine and Color { r = 255, g = 200, b = 60 } or T.disabled
+      for r = -2, 2 do gc:fillRect(Rectangle(cx - (2 - abs(r)), cy + r, (2 - abs(r)) * 2 + 1, 1)) end
+    end
   end
-  local w = textW(gc, txt) + 10
-  gc.color = Color { r = 0, g = 0, b = 0, a = 110 }
-  gc:fillRect(Rectangle(vx + 6, vy + 4, w, textH(gc) + 6))
-  gc.color = keyed and Color { r = 255, g = 200, b = 60 } or Color { r = 235, g = 235, b = 235 }
-  gc:fillText(txt, vx + 11, vy + 7)
+  -- tags: a line in the tag's color over its frames
+  for _, t in ipairs(S.sprite.tags) do
+    local a, z = max(first, t.fromFrame.frameNumber), min(first + shown - 1, t.toFrame.frameNumber)
+    if a <= z then
+      gc.color = t.color
+      gc:fillRect(Rectangle(bx + (a - first) * cw, ry - 1, (z - a + 1) * cw - 1, 2))
+    end
+  end
+  hit(bx, ry - 2, shown * cw, 11, function()
+    S.drag = { kind = "strip", row = "scrub" }
+    X.stripMove(S.mouse.x)
+  end, { tip = TIPS.frames })
+  hit(bx, ky, shown * cw, 10, function()
+    local f = X.stripFrameAt(S.mouse.x)
+    S.drag = { kind = "strip", row = mine[f] and "key" or "scrub", from = f, to = f }
+    if not mine[f] then X.stripMove(S.mouse.x) end
+  end, { tip = TIPS.keys })
+end
+
+function X.toggleAutoKey()
+  S.autoKey = not S.autoKey
+  prefs.autoKey = S.autoKey
+  say(S.autoKey and "Auto-key: every move, rotate or scale in Object Mode makes a key on the current frame"
+    or "Auto-key off: objects without keys move on every frame")
 end
 
 function X.drawAdjust(gc, vx, vy)
@@ -6736,7 +7763,7 @@ function X.drawAdjust(gc, vx, vy)
   for _, sp in ipairs(specs) do w = max(w, textW(gc, sp[2]) + 78) end
   local h = 20 + #specs * ADJ_ROW + 4
   local x = vx + 6
-  local y = max(vy + 2, S.ch - STATUS_H - h - 6)
+  local y = max(vy + 2, S.ch - STATUS_H - (S.stripH or 0) - h - 6)
   S.cornerBox = { y = y, r = x + w }
   hit(x, y, w, h, function() end)   -- clicks between the buttons stay here
   gc.color = T.border
@@ -6776,6 +7803,7 @@ local function onPaint(ev)
   S.cw, S.ch = gc.width, gc.height
   S.hits = {}
   S.cornerBox = nil
+  S.stripH = X.stripHeight()
 
   local vx, vy, vw, vh = viewport()
   if S.sprite and S.mesh and S.mode == "uvedit" then
@@ -6788,8 +7816,8 @@ local function onPaint(ev)
     gc:drawImage(S.display, vx, vy)
     X.drawRefs(gc, vx, vy, vw, vh, true)
     drawOverlay(gc, vx, vy)
+    X.drawPivots(gc, vx, vy)
     X.drawAdjust(gc, vx, vy)
-    X.drawFrameInfo(gc, vx, vy)
     drawBrushPreview(gc, vx, vy)
     if #S.mesh.objects == 0 then
       X.drawChoices(gc, "This model is empty", {
@@ -6810,6 +7838,7 @@ local function onPaint(ev)
     gc:fillRect(Rectangle(vx, vy, vw, vh))
     X.drawEmpty(gc)
   end
+  X.drawStrip(gc)
   drawShelf(gc)
   drawHeader(gc)
   X.findDraw(gc)
@@ -7024,6 +8053,7 @@ local function onMouseMove(ev)
     return
   end
 
+  if d and d.kind == "strip" then X.stripMove(ev.x); return end
   if S.menu then X.menuMove(ev); requestPaint(); return end
   if S.help then requestPaint(); return end
   if S.find then
@@ -7116,6 +8146,7 @@ local function onMouseUp(ev)
   local d = S.drag
   S.drag = nil
   if S.modal and S.modal.drag then confirmModal() return end
+  if d and d.kind == "strip" then X.stripUp(d); requestPaint(); return end
   if d and d.click then X.openContext(d.click.x, d.click.y); return end
   if d and d.kind:match("^uv") then S.drag = d; X.uvUp(ev); return end
   if not d then return end
@@ -7169,6 +8200,7 @@ local function onWheel(ev)
     elseif dy ~= 0 then X.uvWheel(dy) end
     return
   end
+  if (S.stripH or 0) > 0 and ev.y >= S.ch - STATUS_H - S.stripH and ev.y < S.ch - STATUS_H then X.stepFrame(dy > 0 and 1 or -1); return end
   if not S.mesh then return end
   if S.adjust then
     local h = hitAt(ev.x, ev.y)
@@ -7231,6 +8263,25 @@ function X.viewKey(k)
   return true
 end
 
+function X.animKey(k, shift, ctrl, alt)
+  if k == "c" and ctrl and shift and alt then
+    X.openPivotMenu()
+    return true
+  end
+  if S.mode ~= "object" then return false end
+  if k == "p" and ctrl then X.setParent()
+  elseif k == "p" and alt then X.clearParent()
+  elseif k == "c" and ctrl and shift then X.copyPose()
+  elseif k == "v" and ctrl and shift then X.pastePose(false)
+  elseif k == "v" and alt and shift then X.pastePose(true)
+  elseif k == "g" and alt then X.clearPose("t")
+  elseif k == "r" and alt then X.clearPose("q")
+  elseif k == "s" and alt then X.clearPose("s")
+  elseif k == "bracketright" then X.selectChildren()
+  else return false end
+  return true
+end
+
 local function onKeyDown(ev)
   local k = keyName(ev)
   local ctrl = ev.ctrlKey or ev.metaKey
@@ -7285,7 +8336,8 @@ local function onKeyDown(ev)
     else handled = false end
   else
     -- object and edit mode share most keys
-    if k == "g" then startModal("grab", { label = "Move" })
+    if X.animKey(k, shift, ctrl, alt) then -- parents, pivots, poses
+    elseif k == "g" then startModal("grab", { label = "Move" })
     elseif k == "r" and ctrl and S.mode == "edit" then X.armLoopCut()
     elseif k == "r" then startModal("rotate", { label = "Rotate" })
     elseif k == "s" then startModal("scale", { label = "Scale" })
@@ -7347,6 +8399,7 @@ local function cleanup(st)
   pcall(function() if st.sprite and st.spriteListener then st.sprite.events:off(st.spriteListener) end end)
   pcall(function() if st.timer then st.timer:stop() end end)
   pcall(function() if st.playTimer then st.playTimer:stop() end end)
+  pcall(function() if st.deferTimer then st.deferTimer:stop() end end)
   pcall(function() if st.tipTimer then st.tipTimer:stop() end end)
   pcall(function() if st.layerTimer then st.layerTimer:stop() end end)
 end
@@ -7374,7 +8427,7 @@ function Panel.open()
     shading = true, xray = false, grid = true, snap = true, paintWire = false,
     primSize = 16, gap = prefs.uvGap or 1, outlinerOpen = true, outScroll = 0, gridStep = 1, mirror = false,
     cam = R.newCamera(), sel = emptySel("vert"), objSel = {},
-    sceneDirty = true, texDirty = true, cw = 640, ch = 480, hits = {},
+    autoKey = prefs.autoKey == true, sceneDirty = true, texDirty = true, cw = 640, ch = 480, hits = {},
   }
   local dlg = Dialog {
     title = "Pixel 3D",

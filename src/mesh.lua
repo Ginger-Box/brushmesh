@@ -40,7 +40,10 @@ function M.copy(mesh)
     end
     m.faces[i] = nf
   end
-  for i, o in ipairs(mesh.objects or {}) do m.objects[i] = { name = o.name, hidden = o.hidden, uid = o.uid } end
+  for i, o in ipairs(mesh.objects or {}) do
+    m.objects[i] = { name = o.name, hidden = o.hidden, uid = o.uid, parent = o.parent,
+                     pivot = o.pivot and { o.pivot[1], o.pivot[2], o.pivot[3] } or nil }
+  end
   m.nextUid = mesh.nextUid
   return m
 end
@@ -648,21 +651,36 @@ function M.posePoint(pose, c, p)
   return { c[1] + pose.t[1] + r[1], c[2] + pose.t[2] + r[2], c[3] + pose.t[3] + r[3] }
 end
 
--- keys = { {f = frame, t, q, s}, ... } sorted by frame; smooth = ease in/out
-function M.poseAt(keys, frame, smooth)
+-- keys = { {f = frame, t, q, s}, ... } sorted by frame
+-- mode: false = straight, true = ease in/out, "step" = hold until the next key
+-- clip (optional) = { from, to, loop }: only the keys inside it count, and
+-- with loop the last one flows back into the first
+function M.poseAt(keys, frame, mode, clip)
   if not keys or #keys == 0 then return nil end
-  if frame <= keys[1].f then return keys[1] end
-  if frame >= keys[#keys].f then return keys[#keys] end
-  for i = 1, #keys - 1 do
-    local a, b = keys[i], keys[i + 1]
-    if frame >= a.f and frame <= b.f then
-      local t = (frame - a.f) / (b.f - a.f)
-      if smooth then t = t * t * (3 - 2 * t) end
-      local function lerp3(u, v) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t, u[3] + (v[3]-u[3])*t } end
-      return { t = lerp3(a.t, b.t), q = Q.slerp(a.q, b.q, t), s = lerp3(a.s, b.s) }
+  local i0, i1 = 1, #keys
+  if clip then
+    while i0 <= #keys and keys[i0].f < clip.from do i0 = i0 + 1 end
+    while i1 >= 1 and keys[i1].f > clip.to do i1 = i1 - 1 end
+    if i0 > i1 then i0, i1, clip = 1, #keys, nil end   -- no key in the clip
+  end
+  local first, last = keys[i0], keys[i1]
+  local a, b, fa, fb
+  if frame < first.f or frame > last.f then
+    if not (clip and clip.loop) or i0 == i1 then return frame < first.f and first or last end
+    local n = clip.to - clip.from + 1
+    a, b, fa, fb = last, first, last.f, first.f + n
+    if frame < first.f then frame = frame + n end
+  else
+    for i = i0, i1 do
+      if keys[i].f == frame then return keys[i] end
+      if keys[i].f > frame then a, b = keys[i - 1], keys[i]; fa, fb = a.f, b.f break end
     end
   end
-  return keys[#keys]
+  if mode == "step" then return a end
+  local t = (frame - fa) / (fb - fa)
+  if mode then t = t * t * (3 - 2 * t) end
+  local function lerp3(u, v) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t, u[3] + (v[3]-u[3])*t } end
+  return { t = lerp3(a.t, b.t), q = Q.slerp(a.q, b.q, t), s = lerp3(a.s, b.s) }
 end
 
 -- after transforming the posed object around center `q`:
@@ -683,7 +701,6 @@ function M.poseCompose(pose, c, op)
     local d = sub(cur, op.center)
     P.t = sub(add(op.center, { d[1] * op.s[1], d[2] * op.s[2], d[3] * op.s[3] }), c)
     -- in the object's own axes (exact when it is not rotated)
-    local inv = { P.q[1], -P.q[2], -P.q[3], -P.q[4] }
     for k = 1, 3 do
       local ax = { 0, 0, 0 }; ax[k] = 1
       local w = Q.rotate(P.q, ax)   -- local axis k in world
@@ -691,9 +708,254 @@ function M.poseCompose(pose, c, op)
       local tot = math.abs(w[1]) + math.abs(w[2]) + math.abs(w[3])
       P.s[k] = P.s[k] * (tot > 0 and f / tot or 1)
     end
-    local _ = inv
   end
   return P
+end
+
+-------------------------------------------------------------------------------
+-- parents. object.parent = uid of another object; object.pivot = the point it
+-- turns around (rest space). A pose is relative to the parent: an object's
+-- world matrix is parent's world * its own pose, both in rest coordinates, so
+-- an object without keys simply follows its parent.
+-- matrix = { 9 numbers row by row, then the translation }
+-------------------------------------------------------------------------------
+M.xf = {}
+local XF = M.xf
+function XF.mul(A, B)
+  local o = {}
+  for r = 0, 2 do
+    local a1, a2, a3 = A[r*3+1], A[r*3+2], A[r*3+3]
+    for c = 1, 3 do o[r*3+c] = a1 * B[c] + a2 * B[3+c] + a3 * B[6+c] end
+    o[10+r] = a1 * B[10] + a2 * B[11] + a3 * B[12] + A[10+r]
+  end
+  return o
+end
+function XF.apply(A, p)
+  local x, y, z = p[1], p[2], p[3]
+  return { A[1]*x + A[2]*y + A[3]*z + A[10], A[4]*x + A[5]*y + A[6]*z + A[11], A[7]*x + A[8]*y + A[9]*z + A[12] }
+end
+function XF.dir(A, p)
+  local x, y, z = p[1], p[2], p[3]
+  return { A[1]*x + A[2]*y + A[3]*z, A[4]*x + A[5]*y + A[6]*z, A[7]*x + A[8]*y + A[9]*z }
+end
+function XF.det(A)
+  return A[1]*(A[5]*A[9]-A[6]*A[8]) - A[2]*(A[4]*A[9]-A[6]*A[7]) + A[3]*(A[4]*A[8]-A[5]*A[7])
+end
+function XF.inverse(A)
+  local d = XF.det(A)
+  if math.abs(d) < 1e-12 then d = 1e-12 end
+  local o = { (A[5]*A[9]-A[6]*A[8])/d, (A[3]*A[8]-A[2]*A[9])/d, (A[2]*A[6]-A[3]*A[5])/d,
+              (A[6]*A[7]-A[4]*A[9])/d, (A[1]*A[9]-A[3]*A[7])/d, (A[3]*A[4]-A[1]*A[6])/d,
+              (A[4]*A[8]-A[5]*A[7])/d, (A[2]*A[7]-A[1]*A[8])/d, (A[1]*A[5]-A[2]*A[4])/d, 0, 0, 0 }
+  local t = XF.dir(o, { A[10], A[11], A[12] })
+  o[10], o[11], o[12] = -t[1], -t[2], -t[3]
+  return o
+end
+function XF.fromTRS(t, q, s, c)
+  local X, Y, Z = Q.rotate(q, { s[1], 0, 0 }), Q.rotate(q, { 0, s[2], 0 }), Q.rotate(q, { 0, 0, s[3] })
+  local o = { X[1], Y[1], Z[1], X[2], Y[2], Z[2], X[3], Y[3], Z[3], 0, 0, 0 }
+  local d = XF.dir(o, c)
+  o[10], o[11], o[12] = c[1] + t[1] - d[1], c[2] + t[2] - d[2], c[3] + t[3] - d[3]
+  return o
+end
+function M.poseMatrix(pose, c) return XF.fromTRS(pose.t, pose.q, pose.s, c) end
+
+function M.isIdentity(A)
+  if not A then return true end
+  for i = 1, 12 do
+    local want = (i == 1 or i == 5 or i == 9) and 1 or 0
+    if math.abs(A[i] - want) > 1e-6 then return false end
+  end
+  return true
+end
+
+-- the pose around pivot c that equals matrix A (a skew, which a pose can't
+-- hold, is dropped)
+function M.matrixPose(A, c)
+  local w = XF.apply(A, c)
+  local cx, cy = { A[1], A[4], A[7] }, { A[2], A[5], A[8] }
+  local cz = { A[3], A[6], A[9] }
+  local s = { len(cx), len(cy), len(cz) }
+  if XF.det(A) < 0 then s[1] = -s[1] end
+  local x = norm(scale(cx, 1 / (s[1] ~= 0 and s[1] or 1)))
+  local y = norm(sub(cy, scale(x, dot(x, cy))))
+  local z = cross(x, y)
+  -- rotation matrix (columns x y z) -> quaternion
+  local tr = x[1] + y[2] + z[3]
+  local q
+  if tr > 0 then
+    local k = math.sqrt(tr + 1) * 2
+    q = { k / 4, (y[3] - z[2]) / k, (z[1] - x[3]) / k, (x[2] - y[1]) / k }
+  elseif x[1] > y[2] and x[1] > z[3] then
+    local k = math.sqrt(1 + x[1] - y[2] - z[3]) * 2
+    q = { (y[3] - z[2]) / k, k / 4, (y[1] + x[2]) / k, (z[1] + x[3]) / k }
+  elseif y[2] > z[3] then
+    local k = math.sqrt(1 + y[2] - x[1] - z[3]) * 2
+    q = { (z[1] - x[3]) / k, (y[1] + x[2]) / k, k / 4, (z[2] + y[3]) / k }
+  else
+    local k = math.sqrt(1 + z[3] - x[1] - y[2]) * 2
+    q = { (x[2] - y[1]) / k, (z[1] + x[3]) / k, (z[2] + y[3]) / k, k / 4 }
+  end
+  return { t = sub(w, c), q = q, s = s }
+end
+
+-- where an object turns: its own pivot, or the middle of its vertices
+function M.pivotOf(mesh, oi)
+  local o = mesh.objects[oi]
+  if o and o.pivot then return o.pivot end
+  local set = M.objectVerts(mesh, { [oi] = true })
+  if next(set) == nil then return { 0, 0, 0 } end
+  return M.center(mesh, set)
+end
+
+function M.parentOf(mesh, oi)
+  local uid = mesh.objects[oi] and mesh.objects[oi].parent
+  if not uid then return nil end
+  for i, o in ipairs(mesh.objects) do if o.uid == uid then return i end end
+  return nil
+end
+
+function M.isAncestor(mesh, anc, oi)
+  local p, guard = M.parentOf(mesh, oi), 0
+  while p and guard < 999 do
+    if p == anc then return true end
+    p = M.parentOf(mesh, p); guard = guard + 1
+  end
+  return false
+end
+
+-- objs (set) plus everything below them
+function M.withChildren(mesh, objs)
+  local out = {}
+  for oi in pairs(objs) do out[oi] = true end
+  for oi in ipairs(mesh.objects) do
+    if not out[oi] then
+      for anc in pairs(objs) do if M.isAncestor(mesh, anc, oi) then out[oi] = true break end end
+    end
+  end
+  return out
+end
+
+-- list order for the outliner: { { oi, depth }, ... } children under parents
+function M.objectTree(mesh)
+  local byUid, kids, roots = {}, {}, {}
+  for i, o in ipairs(mesh.objects) do byUid[o.uid or -i] = i end
+  for i, o in ipairs(mesh.objects) do
+    local p = o.parent and byUid[o.parent]
+    if p then kids[p] = kids[p] or {}; table.insert(kids[p], i) else roots[#roots+1] = i end
+  end
+  local out = {}
+  local function add(i, d)
+    out[#out+1] = { i, d }
+    for _, k in ipairs(kids[i] or {}) do add(k, d + 1) end
+  end
+  for _, i in ipairs(roots) do add(i, 0) end
+  return out
+end
+
+-- world matrices from the poses ({ [oi] = pose }); nil = stays at rest
+function M.worldMatrices(mesh, poses)
+  local W, done, byUid = {}, {}, {}
+  for i, o in ipairs(mesh.objects) do byUid[o.uid or -i] = i end
+  local function calc(i)
+    if done[i] then return W[i] end
+    done[i] = true
+    local o = mesh.objects[i]
+    local p = o.parent and byUid[o.parent]
+    local up = p and calc(p) or nil
+    local own = poses[i] and M.poseMatrix(poses[i], M.pivotOf(mesh, i)) or nil
+    W[i] = (up and own) and XF.mul(up, own) or up or own
+    return W[i]
+  end
+  for i in ipairs(mesh.objects) do calc(i) end
+  return W
+end
+
+-- vertices of the model with every object moved by its world matrix
+function M.poseVerts(mesh, W)
+  local verts = {}
+  for i, v in ipairs(mesh.verts) do verts[i] = v end
+  if next(W) == nil then return verts end
+  local seen = {}
+  for _, f in ipairs(mesh.faces) do
+    local A = W[f.o]
+    if A then
+      for _, vi in ipairs(f.v) do
+        if not seen[vi] then seen[vi] = true; verts[vi] = XF.apply(A, mesh.verts[vi]) end
+      end
+    end
+  end
+  return verts
+end
+
+function M.opMatrix(op)
+  if op.kind == "grab" then return { 1,0,0, 0,1,0, 0,0,1, op.move[1], op.move[2], op.move[3] } end
+  if op.kind == "rotate" then
+    return XF.fromTRS({ 0, 0, 0 }, Q.axisAngle(op.axis, op.ang), { 1, 1, 1 }, op.center)
+  end
+  return XF.fromTRS({ 0, 0, 0 }, { 1, 0, 0, 0 }, op.s, op.center)
+end
+
+-- scale factors along the world axes, seen along the rotated axes of q
+local function axisFactors(q, s)
+  local out = {}
+  for k = 1, 3 do
+    local ax = { 0, 0, 0 }; ax[k] = 1
+    local w = Q.rotate(q, ax)
+    local a, b, c = math.abs(w[1]), math.abs(w[2]), math.abs(w[3])
+    out[k] = (a * s[1] + b * s[2] + c * s[3]) / (a + b + c)
+  end
+  return out
+end
+
+-- a world-space operation as seen by the children of an object with matrix W
+function M.opInside(op, W)
+  if M.isIdentity(W) then return op end
+  local inv = XF.inverse(W)
+  if op.kind == "grab" then return { kind = "grab", move = XF.dir(inv, op.move) } end
+  local center = XF.apply(inv, op.center)
+  local q = M.matrixPose(W, { 0, 0, 0 }).q
+  if op.kind == "rotate" then
+    return { kind = "rotate", axis = norm(Q.rotate({ q[1], -q[2], -q[3], -q[4] }, op.axis)), ang = op.ang, center = center }
+  end
+  return { kind = "scale", s = axisFactors(q, op.s), center = center }
+end
+
+-- moves the rest shape of the objects in `set` (their pivots too, and their
+-- keys, so the animation keeps its look). keysOf(oi) -> list of keys or nil
+function M.transformRest(mesh, set, op, keysOf)
+  local A = M.opMatrix(op)
+  for vi in pairs(M.objectVerts(mesh, set)) do
+    local p = XF.apply(A, mesh.verts[vi])
+    for k = 1, 3 do   -- quarter turns land exactly on whole pixels again
+      local r = math.floor(p[k] + 0.5)
+      if math.abs(p[k] - r) < 1e-9 then p[k] = r end
+    end
+    mesh.verts[vi] = p
+  end
+  for oi in pairs(set) do
+    local o = mesh.objects[oi]
+    if o.pivot then o.pivot = XF.apply(A, o.pivot) end
+    if op.kind ~= "grab" then
+      for _, k in ipairs(keysOf and keysOf(oi) or {}) do
+        k.t = XF.dir(A, k.t)
+        if op.kind == "rotate" then
+          local r = Q.axisAngle(op.axis, op.ang)
+          local ri = { r[1], -r[2], -r[3], -r[4] }
+          k.q = Q.mul(Q.mul(r, k.q), ri)
+          k.s = axisFactors(ri, k.s)
+        end
+      end
+    end
+  end
+end
+
+-- a pose seen in a mirror across axis 1 (x) or 3 (z)
+function M.mirrorPose(p, axis)
+  if axis == 3 then
+    return { t = { p.t[1], p.t[2], -p.t[3] }, q = { p.q[1], -p.q[2], -p.q[3], p.q[4] }, s = { p.s[1], p.s[2], p.s[3] } }
+  end
+  return { t = { -p.t[1], p.t[2], p.t[3] }, q = { p.q[1], p.q[2], -p.q[3], -p.q[4] }, s = { p.s[1], p.s[2], p.s[3] } }
 end
 
 -------------------------------------------------------------------------------
@@ -1650,6 +1912,10 @@ function M.normalize(mesh)
     if not o.uid then maxUid = maxUid + 1; o.uid = maxUid end
   end
   mesh.nextUid = math.max(mesh.nextUid or 1, maxUid + 1)
+  -- parents that are gone or form a loop are dropped
+  for i, o in ipairs(mesh.objects) do
+    if o.parent and (not M.parentOf(mesh, i) or M.isAncestor(mesh, i, i)) then o.parent = nil end
+  end
 end
 
 function M.objectVerts(mesh, objs)
@@ -1729,6 +1995,14 @@ function M.duplicateObjects(mesh, objs)
         faceMap[#mesh.faces] = fi
       end
     end
+  end
+  -- a copy hangs on the copy of its parent, or on the same parent
+  local copyOf = {}
+  for no, oi in pairs(srcOf) do copyOf[mesh.objects[oi].uid] = mesh.objects[no].uid end
+  for no, oi in pairs(srcOf) do
+    local o, n = mesh.objects[oi], mesh.objects[no]
+    n.parent = o.parent and (copyOf[o.parent] or o.parent) or nil
+    n.pivot = o.pivot and { o.pivot[1], o.pivot[2], o.pivot[3] } or nil
   end
   return newIds, faceMap, srcOf
 end
@@ -2380,10 +2654,15 @@ function M.serialize(mesh)
     a[#a+1] = f.o or 1
     faces[#faces+1] = a
   end
-  local names, hidden, uids = {}, {}, {}
-  for i, o in ipairs(mesh.objects or {}) do names[i] = o.name; hidden[i] = o.hidden and 1 or 0; uids[i] = o.uid or 0 end
+  local names, hidden, uids, parents, pivots = {}, {}, {}, {}, {}
+  for i, o in ipairs(mesh.objects or {}) do
+    names[i] = o.name; hidden[i] = o.hidden and 1 or 0; uids[i] = o.uid or 0
+    parents[i] = o.parent or 0
+    -- { 1, x, y, z } = own pivot, { 0 } = the middle of the vertices
+    pivots[i] = o.pivot and { 1, o.pivot[1], o.pivot[2], o.pivot[3] } or { 0 }
+  end
   return { version = 3, verts = verts, faces = faces, objects = names, hidden = hidden, uids = uids,
-           nextUid = mesh.nextUid or 1 }
+           parents = parents, pivots = pivots, nextUid = mesh.nextUid or 1 }
 end
 
 function M.deserialize(t)
@@ -2398,6 +2677,10 @@ function M.deserialize(t)
     for i, name in ipairs(t.objects) do
       mesh.objects[i] = { name = tostring(name), hidden = type(t.hidden) == "table" and t.hidden[i] == 1,
                           uid = type(t.uids) == "table" and tonumber(t.uids[i]) or nil }
+      local par = type(t.parents) == "table" and tonumber(t.parents[i]) or 0
+      if par > 0 then mesh.objects[i].parent = par end
+      local pv = type(t.pivots) == "table" and t.pivots[i]
+      if type(pv) == "table" and pv[1] == 1 and pv[2] and pv[3] and pv[4] then mesh.objects[i].pivot = { pv[2], pv[3], pv[4] } end
     end
   end
   mesh.nextUid = tonumber(t.nextUid) or 1
@@ -2536,120 +2819,154 @@ function M.base64(data)
   return table.concat(out)
 end
 
+local function jstr(s)
+  return '"' .. tostring(s):gsub('[%c"\\]', function(c) return string.format("\\u%04x", c:byte()) end) .. '"'
+end
+local function num(x)
+  if x ~= x or x == math.huge or x == -math.huge then x = 0 end
+  return (string.format("%.7g", x))
+end
+local function nums(t)
+  local o = {}
+  for i, x in ipairs(t) do o[i] = num(x) end
+  return "[" .. table.concat(o, ",") .. "]"
+end
+
 -- glTF 2.0, one file: buffers and the texture (PNG bytes) embedded as data
--- URIs; one node per object; nearest-neighbour sampling keeps pixels crisp
--- anim (optional) = { times = { seconds per frame start }, objs = { [oi] =
---   { pivot = {x,y,z}, poses = { {t,q,s} per frame } } } }: animated objects
--- become nodes placed at their pivot with a translation/rotation/scale track
+-- URIs; nearest-neighbour sampling keeps pixels crisp. One node per object,
+-- placed at its pivot and hung on its parent's node, so the parts can be
+-- posed further in the game engine.
+-- anim (optional) = { step = bool, clips = { { name, times = { seconds },
+--   poses = { { [oi] = pose }, ... one per time } } } }: one animation per clip
 function M.toGLTF(mesh, texW, texH, pngBytes, unitScale, anim)
   unitScale = unitScale or 1/16
-  local pivots
-  if anim then
-    pivots = {}
-    for oi, a in pairs(anim.objs) do pivots[oi] = a.pivot end
+  local pivots, parent, used = {}, {}, {}
+  for oi in ipairs(mesh.objects) do pivots[oi] = M.pivotOf(mesh, oi); parent[oi] = M.parentOf(mesh, oi) end
+  for _, f in ipairs(mesh.faces) do used[f.o or 1] = true end
+  -- a parent without visible faces still needs its node
+  for oi in ipairs(mesh.objects) do
+    if used[oi] then local p = parent[oi]; while p do used[p] = true; p = parent[p] end end
   end
   local tris = trianglesByObject(mesh, unitScale, texW, texH, pivots)
-  local bin = {}
-  local binLen = 0
+  local bin, binLen = {}, 0
   local bufferViews, accessors, meshes, nodes = {}, {}, {}, {}
-  local function addView(bytes, target)
+  -- one float array = one buffer view = one accessor; returns its index
+  local function addAccessor(list, size, kind, target, withRange)
+    local mn, mx, parts = {}, {}, {}
+    for k = 1, size do mn[k], mx[k] = math.huge, -math.huge end
+    for i, x in ipairs(list) do
+      parts[i] = string.pack("<f", x)
+      if withRange then
+        local v = string.unpack("<f", parts[i])   -- as stored: 32 bit
+        local k = (i - 1) % size + 1
+        if v < mn[k] then mn[k] = v end
+        if v > mx[k] then mx[k] = v end
+      end
+    end
+    local bytes = table.concat(parts)
     bin[#bin+1] = bytes
-    if target then
-      bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":%d}', binLen, #bytes, target)
-    else
-      bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d}', binLen, #bytes)
-    end
+    bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d%s}', binLen, #bytes,
+      target and (',"target":' .. target) or "")
     binLen = binLen + #bytes
-    return #bufferViews - 1
+    local range = ""
+    if withRange then
+      local a, b = {}, {}
+      for k = 1, size do a[k], b[k] = string.format("%.9g", mn[k]), string.format("%.9g", mx[k]) end
+      range = ',"min":[' .. table.concat(a, ",") .. '],"max":[' .. table.concat(b, ",") .. "]"
+    end
+    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"%s"%s}',
+      #bufferViews - 1, #list // size, kind, range)
+    return #accessors - 1
   end
-  local oids = {}
-  for oi in pairs(tris) do oids[#oids+1] = oi end
-  table.sort(oids)
+  local oids, nodeOf = {}, {}
+  for oi in ipairs(mesh.objects) do if used[oi] then nodeOf[oi] = #oids; oids[#oids+1] = oi end end
+  local function place(oi, pose)
+    local c, p = pivots[oi], parent[oi] and pivots[parent[oi]] or { 0, 0, 0 }
+    local t = pose and pose.t or { 0, 0, 0 }
+    return { (c[1] + t[1] - p[1]) * unitScale, (c[2] + t[2] - p[2]) * unitScale, (c[3] + t[3] - p[3]) * unitScale }
+  end
+  local first = anim and anim.clips[1] and anim.clips[1].poses[1] or {}
+  local roots = {}
   for _, oi in ipairs(oids) do
-    local pos, nrm, tex = {}, {}, {}
-    local mn, mx = { math.huge, math.huge, math.huge }, { -math.huge, -math.huge, -math.huge }
-    local count = 0
-    for _, t in ipairs(tris[oi]) do
-      for k = 1, 3 do
-        local p, u = t[k], t[k + 3]
-        pos[#pos+1] = string.pack("<fff", p[1], p[2], p[3])
-        nrm[#nrm+1] = string.pack("<fff", t[7][1], t[7][2], t[7][3])
-        tex[#tex+1] = string.pack("<ff", u[1], u[2])
-        for a = 1, 3 do mn[a] = math.min(mn[a], p[a]); mx[a] = math.max(mx[a], p[a]) end
-        count = count + 1
-      end
-    end
-    local vp = addView(table.concat(pos), 34962)
-    local vn = addView(table.concat(nrm), 34962)
-    local vt = addView(table.concat(tex), 34962)
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC3","min":[%.5f,%.5f,%.5f],"max":[%.5f,%.5f,%.5f]}',
-      vp, count, mn[1], mn[2], mn[3], mx[1], mx[2], mx[3])
-    local ap = #accessors - 1
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC3"}', vn, count)
-    local an = #accessors - 1
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"VEC2"}', vt, count)
-    local at = #accessors - 1
-    meshes[#meshes+1] = string.format('{"name":"%s","primitives":[{"attributes":{"POSITION":%d,"NORMAL":%d,"TEXCOORD_0":%d},"material":0}]}',
-      objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), ap, an, at)
-    local a = anim and anim.objs[oi]
-    if a then
-      local p0 = a.poses[1]
-      local c = a.pivot
-      nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d,"translation":[%.6f,%.6f,%.6f],"rotation":[%.6f,%.6f,%.6f,%.6f],"scale":[%.6f,%.6f,%.6f]}',
-        objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1,
-        (c[1] + p0.t[1]) * unitScale, (c[2] + p0.t[2]) * unitScale, (c[3] + p0.t[3]) * unitScale,
-        p0.q[2], p0.q[3], p0.q[4], p0.q[1], p0.s[1], p0.s[2], p0.s[3])
-      a.node = #nodes - 1
-    else
-      nodes[#nodes+1] = string.format('{"name":"%s","mesh":%d}', objName(mesh.objects[oi] and mesh.objects[oi].name or "Object"), #meshes - 1)
-    end
-  end
-  local animJson = ""
-  if anim and #anim.times > 1 then
-    local samplers, channels = {}, {}
-    local tb = {}
-    for _, t in ipairs(anim.times) do tb[#tb+1] = string.pack("<f", t) end
-    local vin = addView(table.concat(tb), nil)
-    accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"SCALAR","min":[%.6f],"max":[%.6f]}',
-      vin, #anim.times, anim.times[1], anim.times[#anim.times])
-    local ain = #accessors - 1
-    for _, oi in ipairs(oids) do
-      local a = anim.objs[oi]
-      if a and a.node then
-        local tr, ro, sc = {}, {}, {}
-        for _, p in ipairs(a.poses) do
-          tr[#tr+1] = string.pack("<fff", (a.pivot[1] + p.t[1]) * unitScale, (a.pivot[2] + p.t[2]) * unitScale, (a.pivot[3] + p.t[3]) * unitScale)
-          ro[#ro+1] = string.pack("<ffff", p.q[2], p.q[3], p.q[4], p.q[1])
-          sc[#sc+1] = string.pack("<fff", p.s[1], p.s[2], p.s[3])
-        end
-        for _, ch in ipairs({ { "translation", tr, "VEC3" }, { "rotation", ro, "VEC4" }, { "scale", sc, "VEC3" } }) do
-          local v = addView(table.concat(ch[2]), nil)
-          accessors[#accessors+1] = string.format('{"bufferView":%d,"componentType":5126,"count":%d,"type":"%s"}', v, #a.poses, ch[3])
-          samplers[#samplers+1] = string.format('{"input":%d,"output":%d,"interpolation":"LINEAR"}', ain, #accessors - 1)
-          channels[#channels+1] = string.format('{"sampler":%d,"target":{"node":%d,"path":"%s"}}', #samplers - 1, a.node, ch[1])
+    local name = jstr(objName(mesh.objects[oi].name or "Object"))
+    local meshRef = ""
+    if tris[oi] then
+      local pos, nrm, tex = {}, {}, {}
+      for _, t in ipairs(tris[oi]) do
+        local n = t[7]
+        if n[1]^2 + n[2]^2 + n[3]^2 < 0.5 then n = { 0, 1, 0 } end
+        for k = 1, 3 do
+          for a = 1, 3 do pos[#pos+1] = t[k][a]; nrm[#nrm+1] = n[a] end
+          tex[#tex+1] = t[k + 3][1]; tex[#tex+1] = t[k + 3][2]
         end
       end
+      local ap = addAccessor(pos, 3, "VEC3", 34962, true)
+      local an = addAccessor(nrm, 3, "VEC3", 34962)
+      local at = addAccessor(tex, 2, "VEC2", 34962)
+      meshes[#meshes+1] = string.format('{"name":%s,"primitives":[{"attributes":{"POSITION":%d,"NORMAL":%d,"TEXCOORD_0":%d},"material":0}]}',
+        name, ap, an, at)
+      meshRef = ',"mesh":' .. (#meshes - 1)
     end
-    if #channels > 0 then
-      animJson = '"animations":[{"name":"Animation","samplers":[' .. table.concat(samplers, ",") .. '],"channels":[' .. table.concat(channels, ",") .. ']}],'
+    local kids = {}
+    for _, k in ipairs(oids) do if parent[k] == oi then kids[#kids+1] = nodeOf[k] end end
+    if not parent[oi] then roots[#roots+1] = nodeOf[oi] end
+    local pose = first[oi]
+    local s = '{"name":' .. name .. meshRef .. ',"translation":' .. nums(place(oi, pose))
+    if pose then s = s .. ',"rotation":' .. nums({ pose.q[2], pose.q[3], pose.q[4], pose.q[1] }) .. ',"scale":' .. nums(pose.s) end
+    if #kids > 0 then s = s .. ',"children":[' .. table.concat(kids, ",") .. "]" end
+    nodes[#nodes+1] = s .. "}"
+  end
+  local animations = {}
+  for _, clip in ipairs(anim and anim.clips or {}) do
+    if #clip.times > 1 then
+      local samplers, channels = {}, {}
+      local ain = addAccessor(clip.times, 1, "SCALAR", nil, true)
+      for _, oi in ipairs(oids) do
+        local moves, scaled = false, false
+        for _, ps in ipairs(clip.poses) do
+          if ps[oi] then
+            moves = true
+            for k = 1, 3 do if math.abs(ps[oi].s[k] - 1) > 1e-6 then scaled = true end end
+          end
+        end
+        if moves then
+          local tr, ro, sc, last = {}, {}, {}, nil
+          for _, ps in ipairs(clip.poses) do
+            local p = ps[oi] or M.poseIdentity()
+            local at, q = place(oi, p), p.q
+            -- neighbouring rotations on the same side, so nothing spins the long way
+            if last and q[1]*last[1] + q[2]*last[2] + q[3]*last[3] + q[4]*last[4] < 0 then q = { -q[1], -q[2], -q[3], -q[4] } end
+            last = q
+            for k = 1, 3 do tr[#tr+1] = at[k]; sc[#sc+1] = p.s[k] end
+            ro[#ro+1] = q[2]; ro[#ro+1] = q[3]; ro[#ro+1] = q[4]; ro[#ro+1] = q[1]
+          end
+          for _, ch in ipairs({ { "translation", tr, 3, "VEC3" }, { "rotation", ro, 4, "VEC4" }, { "scale", sc, 3, "VEC3" } }) do
+            if ch[1] ~= "scale" or scaled then
+              samplers[#samplers+1] = string.format('{"input":%d,"output":%d,"interpolation":"%s"}', ain,
+                addAccessor(ch[2], ch[3], ch[4]), anim.step and "STEP" or "LINEAR")
+              channels[#channels+1] = string.format('{"sampler":%d,"target":{"node":%d,"path":"%s"}}', #samplers - 1, nodeOf[oi], ch[1])
+            end
+          end
+        end
+      end
+      if #channels > 0 then
+        animations[#animations+1] = '{"name":' .. jstr(clip.name) .. ',"samplers":[' .. table.concat(samplers, ",")
+          .. '],"channels":[' .. table.concat(channels, ",") .. "]}"
+      end
     end
   end
-  local nodeIdx = {}
-  for i = 0, #nodes - 1 do nodeIdx[#nodeIdx+1] = tostring(i) end
   local data = table.concat(bin)
-  local json = '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
-    .. '"scenes":[{"nodes":[' .. table.concat(nodeIdx, ",") .. ']}],'
-    .. '"nodes":[' .. table.concat(nodes, ",") .. '],'
-    .. '"meshes":[' .. table.concat(meshes, ",") .. '],'
+  -- empty lists are not allowed in glTF: leave them out
+  local function list(key, t) return #t > 0 and ('"' .. key .. '":[' .. table.concat(t, ",") .. '],') or "" end
+  return '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
+    .. '"scenes":[{' .. (#roots > 0 and '"nodes":[' .. table.concat(roots, ",") .. "]" or "") .. '}],'
+    .. list("nodes", nodes) .. list("meshes", meshes)
     .. '"materials":[{"name":"texture","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"alphaMode":"MASK","alphaCutoff":0.5,"doubleSided":false}],'
     .. '"textures":[{"sampler":0,"source":0}],'
     .. '"samplers":[{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}],'
-    .. '"images":[{"uri":"data:image/png;base64,' .. M.base64(pngBytes or "") .. '"}],'
-    .. animJson
-    .. '"accessors":[' .. table.concat(accessors, ",") .. '],'
-    .. '"bufferViews":[' .. table.concat(bufferViews, ",") .. '],'
-    .. '"buffers":[{"byteLength":' .. #data .. ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"}]}'
-  return json
+    .. list("animations", animations) .. list("accessors", accessors) .. list("bufferViews", bufferViews)
+    .. (#data > 0 and '"buffers":[{"byteLength":' .. #data .. ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"}],' or "")
+    .. '"images":[{"mimeType":"image/png","uri":"data:image/png;base64,' .. M.base64(pngBytes or "") .. '"}]}'
 end
 
 --[[
