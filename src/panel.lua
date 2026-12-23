@@ -390,7 +390,7 @@ local function safe(fn, isPaint)
     local ok, err = pcall(fn, ...)
     if not ok and S then
       -- the edit may be half done: the sprite still holds the last good model
-      Panel._recover()
+      Panel._recover(isPaint)
       say("Error: " .. tostring(err):gsub("^.-:%d+: ", ""), true)
       -- (a paint handler that asks for a paint after an error never stops)
       if not isPaint then pcall(requestPaint) end
@@ -721,16 +721,20 @@ local function loadMesh()
   local p = S.sprite.properties(KEY)
   S.mesh = M.deserialize(p.mesh)
   S.rev = tonumber(p.rev) or 0
+  S.layerSig = nil   -- names and eyes come from the layers again
   sanitizeSel()
 end
 
 -- after an error: back to the model the sprite holds
-Panel._recover = function()
+Panel._recover = function(isPaint)
   X.dropEdits()
   S.busy = false
   S.animCache = nil
   S.sceneDirty, S.texDirty = true, true
-  if S.mesh and spriteAlive(S.sprite) then pcall(loadMesh) end
+  if S.mesh and spriteAlive(S.sprite) then
+    pcall(loadMesh)
+    if not isPaint then pcall(X.pullLayers) end   -- (this asks for a paint)
+  end
 end
 
 -- forward: defined with the unwrap helpers below
@@ -785,10 +789,27 @@ function X.readPixels(img)
   return pix
 end
 
+-- the current frame of the model's sprite. Right after an undo that removed
+-- frames Aseprite can still name one that is gone, and even Image:resize()
+-- crashes then (it reads the palette of the active frame)
+function X.fixFrame()
+  local fr = app.frame
+  if S.sprite and app.sprite == S.sprite and fr and (fr.frameNumber < 1 or fr.frameNumber > #S.sprite.frames) then
+    app.frame = X.frameNow()
+  end
+end
+
+function X.frameNow()
+  local spr, fr = S.sprite, app.frame
+  if not fr or fr.sprite ~= spr then return spr.frames[1] end
+  local n = fr.frameNumber
+  if n >= 1 and n <= #spr.frames then return fr end
+  return spr.frames[max(1, min(#spr.frames, n))]
+end
+
 local function refreshTexture()
   local spr = S.sprite
-  local frame = app.frame
-  if not frame or frame.sprite ~= spr then frame = spr.frames[1] end
+  local frame = X.frameNow()
   local img = Image(spr.width, spr.height, ColorMode.RGB)
   img:drawSprite(spr, frame.frameNumber)
   S.tex = { w = spr.width, h = spr.height, pix = X.readPixels(img) }
@@ -915,7 +936,7 @@ local function attachSprite(spr, force)
     local oi = X.objectOfLayer(app.layer)
     if oi then S.active = oi; S.objSel = { [oi] = true } end
     S.lastLayer, S.syncedActive = app.layer, S.active
-    S.layerSig = X.layerSignature()
+    pcall(X.pullLayers)
     S.texDirty = true
     if Panel._applyScene then pcall(Panel._applyScene) end
     S.spriteListener = spr.events:on("change", safe(onSpriteChange))
@@ -1103,9 +1124,7 @@ end
 -- model itself (its rest shape).
 -------------------------------------------------------------------------------
 function X.curFrame()
-  local fr = app.frame
-  if S and S.sprite and fr and fr.sprite == S.sprite then return fr.frameNumber end
-  return 1
+  return S and S.sprite and X.frameNow().frameNumber or 1
 end
 
 -- read once per change: callers get their own copy to edit
@@ -1492,7 +1511,7 @@ end
 local function beginStroke()
   if app.sprite ~= S.sprite then error("switch to the model's tab first") end
   if S.sprite.colorMode ~= ColorMode.RGB then error("painting needs an RGB sprite") end
-  local frame = app.frame or S.sprite.frames[1]
+  local frame = X.frameNow()
   S.stroke = { frame = frame, layers = {}, changed = false, orig = {}, frames = {}, mirrors = {}, rects = {} }
 end
 
@@ -2345,7 +2364,7 @@ function X.copyObjects()
   if S.active then objs[S.active] = true end
   if next(objs) == nil then say("Select objects to copy"); return end
   local mesh = S.mesh
-  local frame = (app.frame and app.frame.sprite == S.sprite) and app.frame or S.sprite.frames[1]
+  local frame = X.frameNow()
   local map = X.layerMap()
   local clip = { objects = {}, verts = {}, faces = {} }
   local objIdx, vmap = {}, {}
@@ -3708,7 +3727,7 @@ local function exportOBJ()
   end
   local W, H = S.sprite.width, S.sprite.height
   local tex = Image(W, H, ColorMode.RGB)
-  tex:drawSprite(S.sprite, (app.frame and app.frame.sprite == S.sprite) and app.frame.frameNumber or 1)
+  tex:drawSprite(S.sprite, X.curFrame())
   local function write(p, text)
     local f = assert(io.open(p, "wb")); f:write(text); f:close()
   end
@@ -5006,7 +5025,7 @@ function X.uvDraw(gc, vx, vy, vw, vh)
   if S.sceneDirty or not S.uvImg then
     if S.texDirty then refreshTexture() end
     local img = Image(S.sprite.width, S.sprite.height, ColorMode.RGB)
-    local fr = (app.frame and app.frame.sprite == S.sprite) and app.frame.frameNumber or 1
+    local fr = X.curFrame()
     img:drawSprite(S.sprite, fr)
     S.uvImg = img
     S.sceneDirty = false
@@ -5393,6 +5412,7 @@ function X.drawAdjust(gc, vx, vy)
 end
 
 local function onPaint(ev)
+  pcall(X.fixFrame)
   pcall(X.pushActiveLayer)
   local gc = ev.context
   gc.antialias = false
