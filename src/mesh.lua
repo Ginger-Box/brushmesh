@@ -40,7 +40,10 @@ function M.copy(mesh)
     end
     m.faces[i] = nf
   end
-  for i, o in ipairs(mesh.objects or {}) do m.objects[i] = { name = o.name, hidden = o.hidden, uid = o.uid } end
+  for i, o in ipairs(mesh.objects or {}) do
+    m.objects[i] = { name = o.name, hidden = o.hidden, uid = o.uid, parent = o.parent,
+                     pivot = o.pivot and { o.pivot[1], o.pivot[2], o.pivot[3] } or nil }
+  end
   m.nextUid = mesh.nextUid
   return m
 end
@@ -648,21 +651,36 @@ function M.posePoint(pose, c, p)
   return { c[1] + pose.t[1] + r[1], c[2] + pose.t[2] + r[2], c[3] + pose.t[3] + r[3] }
 end
 
--- keys = { {f = frame, t, q, s}, ... } sorted by frame; smooth = ease in/out
-function M.poseAt(keys, frame, smooth)
+-- keys = { {f = frame, t, q, s}, ... } sorted by frame
+-- mode: false = straight, true = ease in/out, "step" = hold until the next key
+-- clip (optional) = { from, to, loop }: only the keys inside it count, and
+-- with loop the last one flows back into the first
+function M.poseAt(keys, frame, mode, clip)
   if not keys or #keys == 0 then return nil end
-  if frame <= keys[1].f then return keys[1] end
-  if frame >= keys[#keys].f then return keys[#keys] end
-  for i = 1, #keys - 1 do
-    local a, b = keys[i], keys[i + 1]
-    if frame >= a.f and frame <= b.f then
-      local t = (frame - a.f) / (b.f - a.f)
-      if smooth then t = t * t * (3 - 2 * t) end
-      local function lerp3(u, v) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t, u[3] + (v[3]-u[3])*t } end
-      return { t = lerp3(a.t, b.t), q = Q.slerp(a.q, b.q, t), s = lerp3(a.s, b.s) }
+  local i0, i1 = 1, #keys
+  if clip then
+    while i0 <= #keys and keys[i0].f < clip.from do i0 = i0 + 1 end
+    while i1 >= 1 and keys[i1].f > clip.to do i1 = i1 - 1 end
+    if i0 > i1 then i0, i1, clip = 1, #keys, nil end   -- no key in the clip
+  end
+  local first, last = keys[i0], keys[i1]
+  local a, b, fa, fb
+  if frame < first.f or frame > last.f then
+    if not (clip and clip.loop) or i0 == i1 then return frame < first.f and first or last end
+    local n = clip.to - clip.from + 1
+    a, b, fa, fb = last, first, last.f, first.f + n
+    if frame < first.f then frame = frame + n end
+  else
+    for i = i0, i1 do
+      if keys[i].f == frame then return keys[i] end
+      if keys[i].f > frame then a, b = keys[i - 1], keys[i]; fa, fb = a.f, b.f break end
     end
   end
-  return keys[#keys]
+  if mode == "step" then return a end
+  local t = (frame - fa) / (fb - fa)
+  if mode then t = t * t * (3 - 2 * t) end
+  local function lerp3(u, v) return { u[1] + (v[1]-u[1])*t, u[2] + (v[2]-u[2])*t, u[3] + (v[3]-u[3])*t } end
+  return { t = lerp3(a.t, b.t), q = Q.slerp(a.q, b.q, t), s = lerp3(a.s, b.s) }
 end
 
 -- after transforming the posed object around center `q`:
@@ -683,7 +701,6 @@ function M.poseCompose(pose, c, op)
     local d = sub(cur, op.center)
     P.t = sub(add(op.center, { d[1] * op.s[1], d[2] * op.s[2], d[3] * op.s[3] }), c)
     -- in the object's own axes (exact when it is not rotated)
-    local inv = { P.q[1], -P.q[2], -P.q[3], -P.q[4] }
     for k = 1, 3 do
       local ax = { 0, 0, 0 }; ax[k] = 1
       local w = Q.rotate(P.q, ax)   -- local axis k in world
@@ -691,9 +708,254 @@ function M.poseCompose(pose, c, op)
       local tot = math.abs(w[1]) + math.abs(w[2]) + math.abs(w[3])
       P.s[k] = P.s[k] * (tot > 0 and f / tot or 1)
     end
-    local _ = inv
   end
   return P
+end
+
+-------------------------------------------------------------------------------
+-- parents. object.parent = uid of another object; object.pivot = the point it
+-- turns around (rest space). A pose is relative to the parent: an object's
+-- world matrix is parent's world * its own pose, both in rest coordinates, so
+-- an object without keys simply follows its parent.
+-- matrix = { 9 numbers row by row, then the translation }
+-------------------------------------------------------------------------------
+M.xf = {}
+local XF = M.xf
+function XF.mul(A, B)
+  local o = {}
+  for r = 0, 2 do
+    local a1, a2, a3 = A[r*3+1], A[r*3+2], A[r*3+3]
+    for c = 1, 3 do o[r*3+c] = a1 * B[c] + a2 * B[3+c] + a3 * B[6+c] end
+    o[10+r] = a1 * B[10] + a2 * B[11] + a3 * B[12] + A[10+r]
+  end
+  return o
+end
+function XF.apply(A, p)
+  local x, y, z = p[1], p[2], p[3]
+  return { A[1]*x + A[2]*y + A[3]*z + A[10], A[4]*x + A[5]*y + A[6]*z + A[11], A[7]*x + A[8]*y + A[9]*z + A[12] }
+end
+function XF.dir(A, p)
+  local x, y, z = p[1], p[2], p[3]
+  return { A[1]*x + A[2]*y + A[3]*z, A[4]*x + A[5]*y + A[6]*z, A[7]*x + A[8]*y + A[9]*z }
+end
+function XF.det(A)
+  return A[1]*(A[5]*A[9]-A[6]*A[8]) - A[2]*(A[4]*A[9]-A[6]*A[7]) + A[3]*(A[4]*A[8]-A[5]*A[7])
+end
+function XF.inverse(A)
+  local d = XF.det(A)
+  if math.abs(d) < 1e-12 then d = 1e-12 end
+  local o = { (A[5]*A[9]-A[6]*A[8])/d, (A[3]*A[8]-A[2]*A[9])/d, (A[2]*A[6]-A[3]*A[5])/d,
+              (A[6]*A[7]-A[4]*A[9])/d, (A[1]*A[9]-A[3]*A[7])/d, (A[3]*A[4]-A[1]*A[6])/d,
+              (A[4]*A[8]-A[5]*A[7])/d, (A[2]*A[7]-A[1]*A[8])/d, (A[1]*A[5]-A[2]*A[4])/d, 0, 0, 0 }
+  local t = XF.dir(o, { A[10], A[11], A[12] })
+  o[10], o[11], o[12] = -t[1], -t[2], -t[3]
+  return o
+end
+function XF.fromTRS(t, q, s, c)
+  local X, Y, Z = Q.rotate(q, { s[1], 0, 0 }), Q.rotate(q, { 0, s[2], 0 }), Q.rotate(q, { 0, 0, s[3] })
+  local o = { X[1], Y[1], Z[1], X[2], Y[2], Z[2], X[3], Y[3], Z[3], 0, 0, 0 }
+  local d = XF.dir(o, c)
+  o[10], o[11], o[12] = c[1] + t[1] - d[1], c[2] + t[2] - d[2], c[3] + t[3] - d[3]
+  return o
+end
+function M.poseMatrix(pose, c) return XF.fromTRS(pose.t, pose.q, pose.s, c) end
+
+function M.isIdentity(A)
+  if not A then return true end
+  for i = 1, 12 do
+    local want = (i == 1 or i == 5 or i == 9) and 1 or 0
+    if math.abs(A[i] - want) > 1e-6 then return false end
+  end
+  return true
+end
+
+-- the pose around pivot c that equals matrix A (a skew, which a pose can't
+-- hold, is dropped)
+function M.matrixPose(A, c)
+  local w = XF.apply(A, c)
+  local cx, cy = { A[1], A[4], A[7] }, { A[2], A[5], A[8] }
+  local cz = { A[3], A[6], A[9] }
+  local s = { len(cx), len(cy), len(cz) }
+  if XF.det(A) < 0 then s[1] = -s[1] end
+  local x = norm(scale(cx, 1 / (s[1] ~= 0 and s[1] or 1)))
+  local y = norm(sub(cy, scale(x, dot(x, cy))))
+  local z = cross(x, y)
+  -- rotation matrix (columns x y z) -> quaternion
+  local tr = x[1] + y[2] + z[3]
+  local q
+  if tr > 0 then
+    local k = math.sqrt(tr + 1) * 2
+    q = { k / 4, (y[3] - z[2]) / k, (z[1] - x[3]) / k, (x[2] - y[1]) / k }
+  elseif x[1] > y[2] and x[1] > z[3] then
+    local k = math.sqrt(1 + x[1] - y[2] - z[3]) * 2
+    q = { (y[3] - z[2]) / k, k / 4, (y[1] + x[2]) / k, (z[1] + x[3]) / k }
+  elseif y[2] > z[3] then
+    local k = math.sqrt(1 + y[2] - x[1] - z[3]) * 2
+    q = { (z[1] - x[3]) / k, (y[1] + x[2]) / k, k / 4, (z[2] + y[3]) / k }
+  else
+    local k = math.sqrt(1 + z[3] - x[1] - y[2]) * 2
+    q = { (x[2] - y[1]) / k, (z[1] + x[3]) / k, (z[2] + y[3]) / k, k / 4 }
+  end
+  return { t = sub(w, c), q = q, s = s }
+end
+
+-- where an object turns: its own pivot, or the middle of its vertices
+function M.pivotOf(mesh, oi)
+  local o = mesh.objects[oi]
+  if o and o.pivot then return o.pivot end
+  local set = M.objectVerts(mesh, { [oi] = true })
+  if next(set) == nil then return { 0, 0, 0 } end
+  return M.center(mesh, set)
+end
+
+function M.parentOf(mesh, oi)
+  local uid = mesh.objects[oi] and mesh.objects[oi].parent
+  if not uid then return nil end
+  for i, o in ipairs(mesh.objects) do if o.uid == uid then return i end end
+  return nil
+end
+
+function M.isAncestor(mesh, anc, oi)
+  local p, guard = M.parentOf(mesh, oi), 0
+  while p and guard < 999 do
+    if p == anc then return true end
+    p = M.parentOf(mesh, p); guard = guard + 1
+  end
+  return false
+end
+
+-- objs (set) plus everything below them
+function M.withChildren(mesh, objs)
+  local out = {}
+  for oi in pairs(objs) do out[oi] = true end
+  for oi in ipairs(mesh.objects) do
+    if not out[oi] then
+      for anc in pairs(objs) do if M.isAncestor(mesh, anc, oi) then out[oi] = true break end end
+    end
+  end
+  return out
+end
+
+-- list order for the outliner: { { oi, depth }, ... } children under parents
+function M.objectTree(mesh)
+  local byUid, kids, roots = {}, {}, {}
+  for i, o in ipairs(mesh.objects) do byUid[o.uid or -i] = i end
+  for i, o in ipairs(mesh.objects) do
+    local p = o.parent and byUid[o.parent]
+    if p then kids[p] = kids[p] or {}; table.insert(kids[p], i) else roots[#roots+1] = i end
+  end
+  local out = {}
+  local function add(i, d)
+    out[#out+1] = { i, d }
+    for _, k in ipairs(kids[i] or {}) do add(k, d + 1) end
+  end
+  for _, i in ipairs(roots) do add(i, 0) end
+  return out
+end
+
+-- world matrices from the poses ({ [oi] = pose }); nil = stays at rest
+function M.worldMatrices(mesh, poses)
+  local W, done, byUid = {}, {}, {}
+  for i, o in ipairs(mesh.objects) do byUid[o.uid or -i] = i end
+  local function calc(i)
+    if done[i] then return W[i] end
+    done[i] = true
+    local o = mesh.objects[i]
+    local p = o.parent and byUid[o.parent]
+    local up = p and calc(p) or nil
+    local own = poses[i] and M.poseMatrix(poses[i], M.pivotOf(mesh, i)) or nil
+    W[i] = (up and own) and XF.mul(up, own) or up or own
+    return W[i]
+  end
+  for i in ipairs(mesh.objects) do calc(i) end
+  return W
+end
+
+-- vertices of the model with every object moved by its world matrix
+function M.poseVerts(mesh, W)
+  local verts = {}
+  for i, v in ipairs(mesh.verts) do verts[i] = v end
+  if next(W) == nil then return verts end
+  local seen = {}
+  for _, f in ipairs(mesh.faces) do
+    local A = W[f.o]
+    if A then
+      for _, vi in ipairs(f.v) do
+        if not seen[vi] then seen[vi] = true; verts[vi] = XF.apply(A, mesh.verts[vi]) end
+      end
+    end
+  end
+  return verts
+end
+
+function M.opMatrix(op)
+  if op.kind == "grab" then return { 1,0,0, 0,1,0, 0,0,1, op.move[1], op.move[2], op.move[3] } end
+  if op.kind == "rotate" then
+    return XF.fromTRS({ 0, 0, 0 }, Q.axisAngle(op.axis, op.ang), { 1, 1, 1 }, op.center)
+  end
+  return XF.fromTRS({ 0, 0, 0 }, { 1, 0, 0, 0 }, op.s, op.center)
+end
+
+-- scale factors along the world axes, seen along the rotated axes of q
+local function axisFactors(q, s)
+  local out = {}
+  for k = 1, 3 do
+    local ax = { 0, 0, 0 }; ax[k] = 1
+    local w = Q.rotate(q, ax)
+    local a, b, c = math.abs(w[1]), math.abs(w[2]), math.abs(w[3])
+    out[k] = (a * s[1] + b * s[2] + c * s[3]) / (a + b + c)
+  end
+  return out
+end
+
+-- a world-space operation as seen by the children of an object with matrix W
+function M.opInside(op, W)
+  if M.isIdentity(W) then return op end
+  local inv = XF.inverse(W)
+  if op.kind == "grab" then return { kind = "grab", move = XF.dir(inv, op.move) } end
+  local center = XF.apply(inv, op.center)
+  local q = M.matrixPose(W, { 0, 0, 0 }).q
+  if op.kind == "rotate" then
+    return { kind = "rotate", axis = norm(Q.rotate({ q[1], -q[2], -q[3], -q[4] }, op.axis)), ang = op.ang, center = center }
+  end
+  return { kind = "scale", s = axisFactors(q, op.s), center = center }
+end
+
+-- moves the rest shape of the objects in `set` (their pivots too, and their
+-- keys, so the animation keeps its look). keysOf(oi) -> list of keys or nil
+function M.transformRest(mesh, set, op, keysOf)
+  local A = M.opMatrix(op)
+  for vi in pairs(M.objectVerts(mesh, set)) do
+    local p = XF.apply(A, mesh.verts[vi])
+    for k = 1, 3 do   -- quarter turns land exactly on whole pixels again
+      local r = math.floor(p[k] + 0.5)
+      if math.abs(p[k] - r) < 1e-9 then p[k] = r end
+    end
+    mesh.verts[vi] = p
+  end
+  for oi in pairs(set) do
+    local o = mesh.objects[oi]
+    if o.pivot then o.pivot = XF.apply(A, o.pivot) end
+    if op.kind ~= "grab" then
+      for _, k in ipairs(keysOf and keysOf(oi) or {}) do
+        k.t = XF.dir(A, k.t)
+        if op.kind == "rotate" then
+          local r = Q.axisAngle(op.axis, op.ang)
+          local ri = { r[1], -r[2], -r[3], -r[4] }
+          k.q = Q.mul(Q.mul(r, k.q), ri)
+          k.s = axisFactors(ri, k.s)
+        end
+      end
+    end
+  end
+end
+
+-- a pose seen in a mirror across axis 1 (x) or 3 (z)
+function M.mirrorPose(p, axis)
+  if axis == 3 then
+    return { t = { p.t[1], p.t[2], -p.t[3] }, q = { p.q[1], -p.q[2], -p.q[3], p.q[4] }, s = { p.s[1], p.s[2], p.s[3] } }
+  end
+  return { t = { -p.t[1], p.t[2], p.t[3] }, q = { p.q[1], p.q[2], -p.q[3], -p.q[4] }, s = { p.s[1], p.s[2], p.s[3] } }
 end
 
 -------------------------------------------------------------------------------
@@ -1650,6 +1912,10 @@ function M.normalize(mesh)
     if not o.uid then maxUid = maxUid + 1; o.uid = maxUid end
   end
   mesh.nextUid = math.max(mesh.nextUid or 1, maxUid + 1)
+  -- parents that are gone or form a loop are dropped
+  for i, o in ipairs(mesh.objects) do
+    if o.parent and (not M.parentOf(mesh, i) or M.isAncestor(mesh, i, i)) then o.parent = nil end
+  end
 end
 
 function M.objectVerts(mesh, objs)
@@ -1729,6 +1995,14 @@ function M.duplicateObjects(mesh, objs)
         faceMap[#mesh.faces] = fi
       end
     end
+  end
+  -- a copy hangs on the copy of its parent, or on the same parent
+  local copyOf = {}
+  for no, oi in pairs(srcOf) do copyOf[mesh.objects[oi].uid] = mesh.objects[no].uid end
+  for no, oi in pairs(srcOf) do
+    local o, n = mesh.objects[oi], mesh.objects[no]
+    n.parent = o.parent and (copyOf[o.parent] or o.parent) or nil
+    n.pivot = o.pivot and { o.pivot[1], o.pivot[2], o.pivot[3] } or nil
   end
   return newIds, faceMap, srcOf
 end
@@ -2380,10 +2654,15 @@ function M.serialize(mesh)
     a[#a+1] = f.o or 1
     faces[#faces+1] = a
   end
-  local names, hidden, uids = {}, {}, {}
-  for i, o in ipairs(mesh.objects or {}) do names[i] = o.name; hidden[i] = o.hidden and 1 or 0; uids[i] = o.uid or 0 end
+  local names, hidden, uids, parents, pivots = {}, {}, {}, {}, {}
+  for i, o in ipairs(mesh.objects or {}) do
+    names[i] = o.name; hidden[i] = o.hidden and 1 or 0; uids[i] = o.uid or 0
+    parents[i] = o.parent or 0
+    -- { 1, x, y, z } = own pivot, { 0 } = the middle of the vertices
+    pivots[i] = o.pivot and { 1, o.pivot[1], o.pivot[2], o.pivot[3] } or { 0 }
+  end
   return { version = 3, verts = verts, faces = faces, objects = names, hidden = hidden, uids = uids,
-           nextUid = mesh.nextUid or 1 }
+           parents = parents, pivots = pivots, nextUid = mesh.nextUid or 1 }
 end
 
 function M.deserialize(t)
@@ -2398,6 +2677,10 @@ function M.deserialize(t)
     for i, name in ipairs(t.objects) do
       mesh.objects[i] = { name = tostring(name), hidden = type(t.hidden) == "table" and t.hidden[i] == 1,
                           uid = type(t.uids) == "table" and tonumber(t.uids[i]) or nil }
+      local par = type(t.parents) == "table" and tonumber(t.parents[i]) or 0
+      if par > 0 then mesh.objects[i].parent = par end
+      local pv = type(t.pivots) == "table" and t.pivots[i]
+      if type(pv) == "table" and pv[1] == 1 and pv[2] and pv[3] and pv[4] then mesh.objects[i].pivot = { pv[2], pv[3], pv[4] } end
     end
   end
   mesh.nextUid = tonumber(t.nextUid) or 1
