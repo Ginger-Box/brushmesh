@@ -1,7 +1,7 @@
 -- random input: keys, clicks, drags, menus, undo, timeline changes, tab
 -- switches. After every step: no Lua error, and (when no edit is running) the
 -- model in memory equals the model in the sprite.
--- longer run: FUZZ_STEPS / FUZZ_SEED as script params or edit below
+-- (longer run: script params seeds, steps, seed; verbose prints every step)
 local SRC = app.params.src .. "/"
 local SEEDS, STEPS = tonumber(app.params.seeds) or 6, tonumber(app.params.steps) or 160
 local SEED0 = tonumber(app.params.seed) or 1
