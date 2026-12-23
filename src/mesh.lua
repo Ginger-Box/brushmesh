@@ -1068,9 +1068,24 @@ function M.cover(pts)
   return runs
 end
 
+-- (remembered per face; the result is shared: do not change it)
+local coverCache = setmetatable({}, { __mode = "k" })
 function M.faceCover(f)
-  if not f.uv then return {} end
-  return M.cover(f.uv)
+  local uv = f.uv
+  if not uv then return {} end
+  local c = coverCache[uv]
+  local n = #uv
+  if c and #c.key == 2 * n then
+    local key, same = c.key, true
+    for k = 1, n do
+      if key[2 * k - 1] ~= uv[k][1] or key[2 * k] ~= uv[k][2] then same = false break end
+    end
+    if same then return c.runs end
+  end
+  c = { key = {}, runs = M.cover(uv) }
+  for k = 1, n do c.key[2 * k - 1], c.key[2 * k] = uv[k][1], uv[k][2] end
+  coverCache[uv] = c
+  return c.runs
 end
 
 -- the 2D transform that puts edge (a2 -> b2) of a new face onto (a1 -> b1);
@@ -1843,8 +1858,12 @@ local function newJob(mesh, inW, inH, gap, mode, opts)
       job.keepW, job.keepH = math.max(job.keepW, r.x + r.w), math.max(job.keepH, r.y + 1)
     end
   end
-  keepRuns = mergeRuns(keepRuns)
   for _, r in ipairs(keepRuns) do job.area = job.area + r.w end
+  if job.area > inW * inH then
+    -- (faces lying on the same pixels count once)
+    keepRuns, job.area = mergeRuns(keepRuns), 0
+    for _, r in ipairs(keepRuns) do job.area = job.area + r.w end
+  end
 
   -- stacked faces: equal faces of an object share one spot
   local twins = {}
@@ -1927,12 +1946,30 @@ local function newJob(mesh, inW, inH, gap, mode, opts)
     end
   end
 
-  local bases = {}
+  local bases, basePad = {}, nil
   local function baseGrid(w, h)
     local key = w * 8192 + h
     if not bases[key] then
       local g = newGrid(w, h)
-      gridMarkRuns(g, padded(keepRuns, gap), 0, 0)
+      -- whole rows at once, from the right (runs are sorted)
+      basePad = basePad or (gap > 0 and padded(keepRuns, gap) or mergeRuns(keepRuns))
+      local i = #basePad
+      while i > 0 do
+        local y = basePad[i].y
+        local row, x = {}, w - 1
+        local free = 1
+        while i > 0 and basePad[i].y == y do
+          local a = math.max(0, basePad[i].x)
+          local b = math.min(w - 1, basePad[i].x + basePad[i].w - 1)
+          while x > b do row[x] = free; free = free + 1; x = x - 1 end
+          local c = 0
+          while x >= a do row[x] = c; c = c - 1; x = x - 1 end
+          if b >= a then free = 1 end
+          i = i - 1
+        end
+        while x >= 0 do row[x] = free; free = free + 1; x = x - 1 end
+        if y >= 0 and y < h then g.rows[y] = row end
+      end
       bases[key] = g
     end
     return bases[key]
@@ -2101,7 +2138,7 @@ function M.unwrap(mesh, texW, texH, gap, mode, opts)
     local w, h = math.max(out.w, job.keepW), math.max(out.h, job.keepH)
     return w * h + 0.2 * math.max(w, h) ^ 2 + 0.05 * w * out.sumY / job.nTodo
   end
-  local deadline = os.clock() + (opts.budget or opts.canGrow and 0.009 or 0.01)
+  local deadline = os.clock() + (opts.budget or 0.012)
   local best
   if job.area <= texW * texH then
     best = bestLayout(job, texW, texH, opts, score, nil, deadline)
@@ -2147,7 +2184,7 @@ function M.unwrapSized(mesh, minW, minH, step, gap, mode, opts)
     for j in ipairs(order) do tries[#tries+1] = { i, j, (i - 1) * 2 + j } end
   end
   table.sort(tries, function(a, b) if a[3] ~= b[3] then return a[3] < b[3] end return a[1] < b[1] end)
-  local deadline = os.clock() + (opts.budget or 0.009)
+  local deadline = os.clock() + (opts.budget or 0.01)
   local best
   for _, t in ipairs(tries) do
     if best and os.clock() > deadline then break end
