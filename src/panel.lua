@@ -84,6 +84,7 @@ local function loadTheme()
   T.outlineActive = Color { r = 255, g = 200, b = 90 }
   T.grid = Color { r = 255, g = 255, b = 255, a = 34 }
   T.gridFar = Color { r = 255, g = 255, b = 255, a = 16 }
+  T.gridFade = Color { r = 255, g = 255, b = 255, a = 8 }
   T.axisX = Color { r = 235, g = 80, b = 95, a = 210 }
   T.axisZ = Color { r = 80, g = 135, b = 245, a = 210 }
   T.x = Color { r = 230, g = 70, b = 90 }
@@ -3559,9 +3560,8 @@ local function snapshot()
   ensureBuffers()
   renderScene { clean = true }
   local B = S.B
-  for i = 1, B.w * B.h do if B.face[i] == 0 then B.color[i] = 0 end end
   local img = Image(B.w, B.h, ColorMode.RGB)
-  R.toImage(B, img)
+  R.toImage(B, img, 0)   -- transparent where there is no model
   S.sceneDirty = true
   local spr = Sprite(B.w, B.h, ColorMode.RGB)
   spr.cels[1].image = img
@@ -4610,9 +4610,16 @@ local function strokeSegs(gc, segs, color, width, ox, oy)
   gc.color = color
   gc.strokeWidth = width or 1
   gc:beginPath()
-  for _, s in ipairs(segs) do
-    gc:moveTo(ox + s[1], oy + s[2])
-    gc:lineTo(ox + s[3], oy + s[4])
+  if type(segs[1]) == "number" then   -- flat list from R.overlay
+    for i = 1, #segs, 4 do
+      gc:moveTo(ox + segs[i], oy + segs[i + 1])
+      gc:lineTo(ox + segs[i + 2], oy + segs[i + 3])
+    end
+  else
+    for _, s in ipairs(segs) do
+      gc:moveTo(ox + s[1], oy + s[2])
+      gc:lineTo(ox + s[3], oy + s[4])
+    end
   end
   gc:stroke()
   gc.strokeWidth = 1
@@ -4642,6 +4649,7 @@ local function drawOverlay(gc, vx, vy)
     gc:rect(Rectangle(vx, vy, S.cw - vx, S.ch - vy - STATUS_H))
     gc:clip()
   end)
+  strokeSegs(gc, O.gridFade, T.gridFade, 1, vx, vy)
   strokeSegs(gc, O.gridFar, T.gridFar, 1, vx, vy)
   strokeSegs(gc, O.grid, T.grid, 1, vx, vy)
   strokeSegs(gc, O.axisX, T.axisX, 1, vx, vy)
