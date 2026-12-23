@@ -2392,7 +2392,7 @@ function M.deserialize(t)
     return mesh
   end
   for i = 1, #t.verts, 3 do
-    mesh.verts[#mesh.verts+1] = { t.verts[i] or 0, t.verts[i+1] or 0, t.verts[i+2] or 0 }
+    mesh.verts[#mesh.verts+1] = { tonumber(t.verts[i]) or 0, tonumber(t.verts[i+1]) or 0, tonumber(t.verts[i+2]) or 0 }
   end
   if type(t.objects) == "table" then
     for i, name in ipairs(t.objects) do
@@ -2403,6 +2403,7 @@ function M.deserialize(t)
   mesh.nextUid = tonumber(t.nextUid) or 1
   local nv = #mesh.verts
   for _, a in ipairs(t.faces) do
+    if type(a) ~= "table" then a = {} end
     local n, hasUV = a[1], a[2] == 1
     local f = { v = {} }
     local ok = type(n) == "number" and n >= 3

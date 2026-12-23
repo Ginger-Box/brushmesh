@@ -384,15 +384,16 @@ local function sceneChanged()
   if S then S.sceneDirty = true; requestPaint() end
 end
 
-local function safe(fn)
+local function safe(fn, isPaint)
   return function(...)
+    if not S then return end   -- a late event after the panel was closed
     local ok, err = pcall(fn, ...)
     if not ok and S then
-      S.stroke, S.modal, S.drag = nil, nil, nil
-      S.busy = false
+      -- the edit may be half done: the sprite still holds the last good model
+      Panel._recover()
       say("Error: " .. tostring(err):gsub("^.-:%d+: ", ""), true)
-      S.sceneDirty = true
-      pcall(requestPaint)
+      -- (a paint handler that asks for a paint after an error never stops)
+      if not isPaint then pcall(requestPaint) end
     end
   end
 end
@@ -471,7 +472,27 @@ function X.celImage(layer, frame)
   return img
 end
 
+-- the layer's image on every frame, read before anything is written: linked
+-- cels share one picture, so writing one frame changes the others too.
+-- Linked frames get the same Image object; copy it before drawing on it.
+function X.celImages(layer)
+  local out, byId = {}, {}
+  for i, fr in ipairs(S.sprite.frames) do
+    local cel = layer:cel(fr)
+    local id = cel and cel.image.id
+    local img = id and byId[id] or X.celImage(layer, fr)
+    if id then byId[id] = img end
+    out[i] = img
+  end
+  return out
+end
+
 function X.setCelImage(layer, frame, img)
+  -- an RGB image inside an indexed sprite or a tilemap would break the file
+  if S.sprite.colorMode ~= ColorMode.RGB then
+    error("the texture must be RGB: Sprite > Color Mode > RGB Color", 0)
+  end
+  if layer.isTilemap then error("layer \"" .. layer.name .. "\" is a tilemap, the texture needs a normal layer", 0) end
   local cel = layer:cel(frame)
   if cel then
     cel.image = img
@@ -524,8 +545,11 @@ function X.remapPixels(remap)
   local map = X.layerMap()
   for oi, list in pairs(byObj) do
     local layer = X.ensureObjLayer(oi, map)
-    for _, fr in ipairs(S.sprite.frames) do
-      local src = X.celImage(layer, fr)
+    local srcs, linked = X.celImages(layer), {}
+    for fri, fr in ipairs(S.sprite.frames) do
+     local src = srcs[fri]
+     if not linked[src] then
+      linked[src] = true
       local out = Image(src)
       local W, H = src.width, src.height
       -- the old spots are emptied first
@@ -549,6 +573,7 @@ function X.remapPixels(remap)
         M.faceTexels(e.f, function(x, y) copy(e, x, y) end)
       end
       X.setCelImage(layer, fr, out)
+     end
     end
   end
 end
@@ -579,10 +604,12 @@ end
 -- (inside a transaction) copy rectangles of pixels between layers:
 -- pairs = { {from=rect, to=rect}, ... }; clear = also erase the source rects
 function X.copyRects(src, dst, rectPairs, clear, keepClear)
-  for _, fr in ipairs(S.sprite.frames) do
-    local a = X.celImage(src, fr)
-    local b = (dst == src) and a or X.celImage(dst, fr)
-    local orig = Image(a)
+  local srcs = X.celImages(src)
+  local dsts = dst ~= src and X.celImages(dst) or nil
+  for fri, fr in ipairs(S.sprite.frames) do
+    local orig = srcs[fri]
+    local a = Image(orig)
+    local b = dsts and Image(dsts[fri]) or a
     for _, pr in ipairs(rectPairs) do
       local f, t = pr.from, pr.to or pr.from
       for y = 0, f.h - 1 do
@@ -675,16 +702,35 @@ local function sanitizeSel()
   for oi in pairs(S.objSel) do if not mesh.objects[oi] then S.objSel[oi] = nil end end
   if S.active and not mesh.objects[S.active] then S.active = nil end
   if not S.active and #mesh.objects > 0 then S.active = next(S.objSel) or 1 end
+  for fi in pairs(S.uvSel or {}) do
+    local f = mesh.faces[fi]
+    if not f or not f.uv or f.o ~= S.active then S.uvSel[fi] = nil end
+  end
 end
 
 -------------------------------------------------------------------------------
 -- model <-> sprite
 -------------------------------------------------------------------------------
+-- forgets every edit that is still running (nothing of it was saved yet)
+function X.dropEdits()
+  S.modal, S.stroke, S.drag, S.slide, S.loopCut = nil, nil, nil, nil, nil
+  S.afterCommit, S.modalInfo = nil, nil
+end
+
 local function loadMesh()
   local p = S.sprite.properties(KEY)
   S.mesh = M.deserialize(p.mesh)
-  S.rev = p.rev or 0
+  S.rev = tonumber(p.rev) or 0
   sanitizeSel()
+end
+
+-- after an error: back to the model the sprite holds
+Panel._recover = function()
+  X.dropEdits()
+  S.busy = false
+  S.animCache = nil
+  S.sceneDirty, S.texDirty = true, true
+  if S.mesh and spriteAlive(S.sprite) then pcall(loadMesh) end
 end
 
 -- forward: defined with the unwrap helpers below
@@ -695,7 +741,7 @@ local setMode
 -- texture first (the canvas grows when needed) and are filled with the base
 -- color on their object's layer. Returns ok, info, newW, newH of that unwrap.
 local function commitMesh(label, extra, unwrapMode, size)
-  if app.sprite ~= S.sprite then error("switch to the model's tab first") end
+  if app.sprite ~= S.sprite then Panel._recover(); error("switch to the model's tab first", 0) end
   local uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, unwrapMode or "new", size)
   local shrink = nw and (nw < S.sprite.width or nh < S.sprite.height)
   S.busy = true
@@ -712,13 +758,13 @@ local function commitMesh(label, extra, unwrapMode, size)
       if l and l.name ~= o.name then l.name = o.name end
     end
     local p = S.sprite.properties(KEY)
-    S.rev = (p.rev or 0) + 1
+    S.rev = (tonumber(p.rev) or 0) + 1
     p.mesh = M.serialize(S.mesh)
     p.rev = S.rev
     if shrink then growCanvas(S.sprite, nw, nh) end
   end)
   S.busy = false
-  if not ok then error(err) end
+  if not ok then Panel._recover(); error(err, 0) end
   if nw then pcall(app.refresh) end
   S.texDirty = true
   sceneChanged()
@@ -772,18 +818,24 @@ local function detachSprite()
     pcall(function() S.sprite.events:off(S.spriteListener) end)
   end
   S.sprite, S.spriteListener, S.mesh, S.tex = nil, nil, nil, nil
-  S.modal, S.stroke, S.drag = nil, nil, nil
+  -- nothing of this model may reach the next one
+  X.dropEdits()
+  S.adjust, S.uvSel, S.uvView, S.uvImg, S.lastPaint, S.animCache = nil, nil, nil, nil, nil, nil
+  if S.playTimer then pcall(function() S.playTimer:stop() end); S.playTimer = nil end
 end
 
-local function onSpriteChange()
+local function onSpriteChange(ev)
   if S then S.animCache = nil end
   if not S or S.busy or not S.sprite then return end
   local p = S.sprite.properties(KEY)
   if p.mesh == nil then
     S.mesh = M.new(); S.rev = 0
-  elseif (p.rev or 0) ~= S.rev then
+    X.dropEdits(); sanitizeSel()
+  elseif (tonumber(p.rev) or 0) ~= S.rev or (type(ev) == "table" and ev.fromUndo) then
+    X.dropEdits()
     loadMesh()
-    S.modal = nil
+  elseif S.stroke and S.tex and (S.tex.w ~= S.sprite.width or S.tex.h ~= S.sprite.height) then
+    S.stroke, S.drag = nil, nil   -- the canvas changed its size under the brush
   end
   S.texDirty = true
   pcall(X.pullLayers)
@@ -822,7 +874,7 @@ function X.linkLayers()
   local base
   if next(map) == nil then
     for _, l in ipairs(X.allLayers(S.sprite)) do
-      if l.isImage and not X.layerUid(l) then base = l end  -- topmost plain image layer
+      if l.isImage and not l.isTilemap and not X.layerUid(l) then base = l end  -- topmost plain image layer
     end
   end
   S.busy = true
@@ -883,6 +935,7 @@ function X.followLayer()
   if S.mode == "edit" then
     S.sel = emptySel(S.sel.mode); S.sel.obj = oi
   end
+  S.uvSel = nil
   S.objSel = { [oi] = true }
 end
 
@@ -1080,6 +1133,16 @@ function X.animData(readOnly)
   return readOnly and data or copyAnim(data)
 end
 
+-- a key read from the file: all its numbers are there
+function X.goodKey(k)
+  if type(k) ~= "table" or type(k.f) ~= "number" then return false end
+  for name, n in pairs({ t = 3, q = 4, s = 3 }) do
+    if type(k[name]) ~= "table" then return false end
+    for i = 1, n do if type(k[name][i]) ~= "number" then return false end end
+  end
+  return true
+end
+
 function X.readAnim()
   local out = { smooth = false, objs = {} }
   if not (S and S.sprite) then return out end
@@ -1088,8 +1151,8 @@ function X.readAnim()
   out.smooth = t.smooth == true
   for uid, keys in pairs(type(t.objs) == "table" and t.objs or {}) do
     local list = {}
-    for _, k in ipairs(keys) do
-      if type(k) == "table" and k.f then
+    for _, k in ipairs(type(keys) == "table" and keys or {}) do
+      if X.goodKey(k) then
         list[#list+1] = { f = k.f, t = { k.t[1], k.t[2], k.t[3] }, q = { k.q[1], k.q[2], k.q[3], k.q[4] }, s = { k.s[1], k.s[2], k.s[3] } }
       end
     end
@@ -1108,15 +1171,20 @@ end
 
 function X.animWrite(data, label)
   S.busy = true
-  pcall(app.transaction, label or "Animation", function() X.animStore(data) end)
+  local ok, err = pcall(app.transaction, label or "Animation", function() X.animStore(data) end)
   S.busy = false
   S.animCache = nil
+  if not ok then error(err, 0) end
   sceneChanged()
 end
 
 function X.hasAnim(data)
   data = data or X.animData(true)
-  return next(data.objs) ~= nil
+  -- (keys of deleted objects stay in the file, so undo can bring them back)
+  for _, o in ipairs(S.mesh and S.mesh.objects or {}) do
+    if data.objs[tostring(o.uid)] then return true end
+  end
+  return false
 end
 
 function X.objPivot(mesh, oi)
@@ -1230,7 +1298,7 @@ function X.finishAnimModal(m)
   local data = X.animData()
   for uid, keys in pairs(m.anim.dupKeys or {}) do data.objs[uid] = keys end
   if not m.op and not m.anim.commit then return end
-  local fr = X.curFrame()
+  local fr = m.anim.frame or X.curFrame()   -- the frame whose pose was moved
   local keyed, restMoved = m.anim.dupKeys ~= nil, m.anim.commit
   if m.op then
     for _, oi in ipairs(X.selectedObjects()) do
@@ -1274,15 +1342,15 @@ function X.togglePlay()
   end
   if not S.sprite or #S.sprite.frames < 2 then say("Add frames in Aseprite's timeline first (Alt+N)"); return end
   local spr = S.sprite
-  S.playTimer = Timer { interval = app.frame and app.frame.duration or 0.1, ontick = function()
+  S.playTimer = Timer { interval = app.frame and app.frame.duration or 0.1, ontick = safe(function()
     if not S or not S.playTimer or app.sprite ~= spr then
       if S and S.playTimer then pcall(function() S.playTimer:stop() end); S.playTimer = nil end
       return
     end
     local n = X.curFrame() % #spr.frames + 1
     app.frame = spr.frames[n]
-    S.playTimer.interval = spr.frames[n].duration
-  end }
+    if S and S.playTimer then S.playTimer.interval = max(0.01, spr.frames[n].duration) end
+  end) }
   S.playTimer:start()
   say("Playing - Alt+A stops")
 end
@@ -1701,7 +1769,7 @@ local function endStroke()
     for layer, e in pairs(st.layers) do X.setCelImage(layer, st.frame, e.img) end
   end)
   S.busy = false
-  if not ok then error(err) end
+  if not ok then error(err, 0) end
   S.texDirty = true
   app.refresh()
   sceneChanged()
@@ -1991,7 +2059,7 @@ local function startModal(kind, opts)
   -- with animation, Object Mode moves the posed objects (keys follow)
   local anim
   if S.mode == "object" and (S.autoKey or X.hasAnim() or opts.dupKeys) then
-    anim = { rest = S.mesh, dupKeys = opts.dupKeys, commit = opts.backup ~= nil }
+    anim = { rest = S.mesh, dupKeys = opts.dupKeys, commit = opts.backup ~= nil, frame = X.curFrame() }
     local posed = X.posedMesh(X.curFrame(), nil, opts.dupKeys)
     local verts = {}
     for i, v in ipairs(posed.verts) do verts[i] = v end
@@ -1999,7 +2067,11 @@ local function startModal(kind, opts)
   end
   local set = transformSet()
   if next(set) == nil and anim then S.mesh = anim.rest end
-  if next(set) == nil then say(S.mode == "object" and "Select an object first" or "Select something first"); return false end
+  if next(set) == nil then
+    if opts.backup then Panel._recover() end   -- the copy / extrusion was not saved yet
+    say(S.mode == "object" and "Select an object first" or "Select something first")
+    return false
+  end
   local orig = {}
   for vi in pairs(set) do local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
   local center = M.center(S.mesh, set)
@@ -2174,6 +2246,7 @@ end
 local function needModel()
   if not S.mesh then say("Open or create a 3D model first (menu > New 3D Model)"); return false end
   if S.modal then confirmModal() end
+  if S.slide then X.slideEnd(true) end
   return true
 end
 
@@ -2410,7 +2483,7 @@ local function opAddPrimitive(kind, params, place)
   end
   -- the settings box (bottom left) can still change it, until anything else happens
   if ok then
-    S.adjust = { kind = kind, params = params, place = place, rev = S.rev, mode = S.mode, name = mesh.objects[oi].name }
+    S.adjust = { kind = kind, params = params, place = place, rev = S.rev, steps = X.undoSteps(), mode = S.mode, name = mesh.objects[oi].name }
   end
 end
 
@@ -2560,10 +2633,17 @@ function X.latheDialog(given)
   opAddPrimitive("lathe", { seg = seg, wpct = 100, hpct = 100, profile = pr })
 end
 
+-- steps in Aseprite's undo history: tells whether something else (painting,
+-- a selection...) happened since the shape was added
+function X.undoSteps()
+  local ok, n = pcall(function() return S.sprite.undoHistory.undoSteps end)
+  return ok and n or nil
+end
+
 -- re-makes the last added shape with new settings: undo the add, add again
 function X.adjustShape(key, delta)
   local a = S.adjust
-  if not a or a.rev ~= S.rev or app.sprite ~= S.sprite then S.adjust = nil; sceneChanged(); return end
+  if not a or a.rev ~= S.rev or app.sprite ~= S.sprite or a.steps ~= X.undoSteps() then S.adjust = nil; sceneChanged(); return end
   local spec
   for _, sp in ipairs(a.specs or M.PRIM_PARAMS[a.kind] or {}) do if sp[1] == key then spec = sp end end
   if not spec then return end
@@ -2579,7 +2659,13 @@ function X.adjustShape(key, delta)
   pcall(X.pullLayers)
   S.texDirty = true
   if S.mode ~= a.mode then S.mode = a.mode end
-  if a.redo then a.redo(params) else opAddPrimitive(a.kind, params, a.place) end
+  local ok, err = pcall(function()
+    if a.redo then a.redo(params) else opAddPrimitive(a.kind, params, a.place) end
+  end)
+  if not ok then
+    app.command.Redo()   -- the shape as it was
+    error(err, 0)
+  end
 end
 
 
@@ -2925,7 +3011,7 @@ function X.opFillEmpty()
     end
   end)
   S.busy = false
-  if not ok then error(err) end
+  if not ok then error(err, 0) end
   S.texDirty = true
   app.refresh()
   sceneChanged()
@@ -2961,7 +3047,9 @@ function X.sceneProps()
   for k, v in pairs(X.SCENE_DEFAULT) do sc[k] = v end
   if S and S.sprite then
     local t = S.sprite.properties(KEY).scene
-    if type(t) == "table" then for k, v in pairs(t) do sc[k] = v end end
+    if type(t) == "table" then
+      for k, v in pairs(t) do if type(v) == (k == "light" and "string" or "number") then sc[k] = v end end
+    end
   end
   return sc
 end
@@ -3380,6 +3468,14 @@ function X.slideEnd(keep)
   say("Loop cut - painted pixels stay where they were")
 end
 
+function X.slideCancel()
+  S.mesh = S.slide.backup
+  S.slide, S.modalInfo = nil, nil
+  S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
+  say("Cancelled")
+  sceneChanged()
+end
+
 -- the faces an edit operation works on (face mode: selected; else faces whose
 -- vertices are all selected)
 function X.selectedFaces()
@@ -3447,7 +3543,7 @@ function X.opBevel(width, selCopy)
   local ok = commitMesh("Bevel")
   if ok then
     S.adjust = { title = "Adjust Bevel", specs = { { "w", "Width (px)", 0.5, 64, 0.5 } }, params = { w = width },
-      rev = S.rev, mode = "edit", redo = function(params) X.opBevel(params.w, saved) end }
+      rev = S.rev, steps = X.undoSteps(), mode = "edit", redo = function(params) X.opBevel(params.w, saved) end }
     if used and used < width - 1e-6 then
       say(string.format("Bevel %.1f px (limited by short edges)", used))
     else
@@ -3504,6 +3600,7 @@ end
 
 function setMode(mode)
   if S.modal then confirmModal() end
+  S.loopCut = nil
   if mode == "edit" then
     if not activeObj() then
       local first = next(S.objSel)
@@ -3531,6 +3628,7 @@ end
 local function undo()
   if app.sprite ~= S.sprite then return end
   if S.modal then cancelModal() return end
+  if S.slide then X.slideCancel() return end
   app.command.Undo()
 end
 
@@ -3661,6 +3759,7 @@ local function buildModel(spr, shape, size, fillColor)
   local ok = M.unwrap(mesh, spr.width, spr.height, prefs.uvGap or 1, "smart", { style = prefs.uvStyle, rotate = prefs.uvRotate })
   app.transaction("Create 3D model", function()
     local layer = spr.layers[1]
+    if layer and layer.isTilemap then layer = nil end
     if fillColor then
       local cel = spr.cels[1]
       if cel and cel.layer.isImage then
@@ -4701,11 +4800,13 @@ function X.uvFit()
 end
 
 function X.uvToScreen(u, v)
+  if not S.uvView then X.uvFit() end
   local vw = S.uvView
   return vw.ox + u * vw.zoom, vw.oy + v * vw.zoom   -- viewport-local
 end
 
 function X.uvFromScreen(lx, ly)
+  if not S.uvView then X.uvFit() end
   local vw = S.uvView
   return (lx - vw.ox) / vw.zoom, (ly - vw.oy) / vw.zoom
 end
@@ -4850,8 +4951,11 @@ function X.uvApply(kind, a, b)
           local f = S.mesh.faces[fi]
           if f.o == oi then for _, r in ipairs(M.faceCover(f)) do dst[#dst+1] = r end end
         end
-        for _, fr in ipairs(S.sprite.frames) do
-          local src = X.celImage(layer, fr)
+        local srcs, linked = X.celImages(layer), {}
+        for fri, fr in ipairs(S.sprite.frames) do
+         local src = srcs[fri]
+         if not linked[src] then
+          linked[src] = true
           local out = Image(src)
           for _, r in ipairs(rects) do X.fillRect(out, r, 0) end
           for _, r in ipairs(dst) do
@@ -4864,6 +4968,7 @@ function X.uvApply(kind, a, b)
             end
           end
           X.setCelImage(layer, fr, out)
+         end
         end
       end
     end
@@ -4999,6 +5104,7 @@ function X.uvDown(ev)
   end
   if ev.button ~= MouseButton.LEFT then return end
   S.uvSel = S.uvSel or {}
+  if not S.uvView then X.uvFit() end
   -- a corner of a selected face: drag just that corner (and the same corner
   -- of neighbouring faces that share it)
   local vw = S.uvView
@@ -5052,7 +5158,7 @@ function X.uvMove(ev)
   local d = S.drag
   if not d then requestPaint(); return end
   local lx, ly = S.mouse.lx, S.mouse.ly
-  if d.kind == "uvpan" then
+  if d.kind == "uvpan" and S.uvView then
     S.uvView.ox = S.uvView.ox + (ev.x - d.x)
     S.uvView.oy = S.uvView.oy + (ev.y - d.y)
     d.x, d.y = ev.x, ev.y
@@ -5124,7 +5230,7 @@ function X.uvKey(k, shift, ctrl)
     if not any then for _, fi in ipairs(X.uvFaces()) do all[fi] = true end end
     S.uvSel = all
   elseif k == "l" then
-    local hov = X.uvFaceAt(S.mouse.lx, S.mouse.ly)
+    local hov = S.mouse and X.uvFaceAt(S.mouse.lx, S.mouse.ly)
     local start = hov or next(S.uvSel or {})
     if start then
       S.uvSel = S.uvSel or {}
@@ -5250,7 +5356,7 @@ end
 function X.drawAdjust(gc, vx, vy)
   local a = S.adjust
   if not a or S.mode == "uvedit" then return end
-  if a.rev ~= S.rev then S.adjust = nil; return end
+  if a.rev ~= S.rev or a.steps ~= X.undoSteps() then S.adjust = nil; return end
   local specs = a.specs or M.PRIM_PARAMS[a.kind] or {}
   local w = 150
   local h = 20 + #specs * ADJ_ROW + 4
@@ -5675,17 +5781,24 @@ local function onKeyDown(ev)
   local handled = true
   hideTip()
 
-  if S.slide and (k == "escape" or k == "enter" or k == "numpadenter") then
-    X.slideEnd(k ~= "escape")
+  -- while an edit runs, other keys do nothing (here or in Aseprite)
+  local modKey = k:match("^control") or k:match("^shift") or k:match("^alt") or k:match("^meta")
+  if S.slide then
+    if k == "escape" or k == "enter" or k == "numpadenter" then X.slideEnd(k ~= "escape")
+    elseif ctrl and k == "z" then X.slideCancel()
+    else handled = not modKey end
+  elseif S.stroke then
+    if k == "escape" then S.drag = nil; endStroke() else handled = not modKey end
   elseif k == "escape" then
     if S.menu then S.menu = nil elseif S.modal then cancelModal()
     elseif S.loopCut then S.loopCut = nil; say("Cancelled") end
   elseif S.menu then
     handled = false
   elseif S.modal then
-    if k == "x" or k == "y" or k == "z" then setModalAxis(k)
+    if ctrl and k == "z" then cancelModal()
+    elseif k == "x" or k == "y" or k == "z" then setModalAxis(k)
     elseif k == "enter" or k == "numpadenter" then confirmModal()
-    else handled = false end
+    else handled = not modKey and not ctrl end
   elseif ctrl and k == "z" then if shift then redo() else undo() end
   elseif ctrl and k == "y" then redo()
   elseif k == "tab" then
@@ -5817,7 +5930,7 @@ function Panel.open()
   S.dlg = dlg
   dlg:canvas {
     id = "view", width = 320, height = 240, hexpand = true, vexpand = true, autoscaling = true,
-    onpaint = safe(onPaint),
+    onpaint = safe(onPaint, true),
     onmousedown = safe(onMouseDown),
     onmousemove = safe(onMouseMove),
     onmouseup = safe(onMouseUp),
@@ -5845,7 +5958,7 @@ function Panel.open()
       if S.sprite and S.sprite == app.sprite then X.pullLayers() end
       -- a newer build in the extension folder: reload while open
       S.updTick = (S.updTick or 0) + 1
-      if S.updTick % 4 == 0 and Panel._host and Panel._host.checkUpdate and not S.modal and not S.stroke and not S.drag then
+      if S.updTick % 4 == 0 and Panel._host and Panel._host.checkUpdate and not S.modal and not S.stroke and not S.drag and not S.slide and not S.menu then
         Panel._host.checkUpdate()
       end
     end) }
