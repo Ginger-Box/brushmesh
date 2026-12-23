@@ -116,3 +116,22 @@ for _, variant in ipairs({ { "", {} }, { "_isl", { uvStyle = "islands" } }, M.pa
   print(string.format("  average fill %.1f%%", sumF/nF*100))
   sheet:saveAs(OUT .. "/uv_gallery" .. variant[1] .. ".png")
 end
+-- big models
+prefs.uvStyle = nil
+print("== speed on big models")
+for _, n in ipairs({ 5, 20, 60 }) do
+  local m, W, H, worst, sum = M.new(), 64, 64, 0, 0
+  for i = 1, n do
+    prim(mixed[(i - 1) % #mixed + 1], 16)(m, { i * 20, 0, 0 })
+    local t0 = os.clock()
+    local ok, info, nw, nh = T.fitUnwrap(m, { width = W, height = H }, 1, "new")
+    local dt = (os.clock() - t0) * 1000
+    if nw then W, H = nw, nh end
+    worst, sum = math.max(worst, dt), sum + dt
+  end
+  local f1 = fill(m, W, H)
+  local t0 = os.clock(); local ok, _, w, h = M.packTight(m, 1, "all"); local t1 = os.clock()
+  local ok2, _, w2, h2 = M.packTight(m, 1, "fresh"); local t2 = os.clock()
+  print(string.format("  %2d objects %5d faces: add avg %.1f worst %.1f ms, %dx%d fill %.0f%% | pack tight %.0f ms %dx%d | unfold again tight %.0f ms %dx%d fill %.0f%%",
+    n, #m.faces, sum / n, worst, W, H, f1 * 100, (t1 - t0) * 1000, w, h, (t2 - t1) * 1000, w2, h2, fill(m, w2, h2) * 100))
+end

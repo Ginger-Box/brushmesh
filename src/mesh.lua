@@ -971,11 +971,12 @@ function M.projectFace(mesh, f)
   if area > 0 then
     for _, p in ipairs(pts) do p[1] = -p[1] end
     minu, maxu = -maxu, -minu
+    ua = scale(ua, -1)
   end
   for _, p in ipairs(pts) do p[1] = p[1] - minu; p[2] = p[2] - minv end
   local w = math.max(1, math.ceil(maxu - minu - 1e-4))
   local h = math.max(1, math.ceil(maxv - minv - 1e-4))
-  return pts, w, h
+  return pts, w, h, ua, va
 end
 
 -- integer bounds of the UVs a face already has
@@ -1100,6 +1101,39 @@ end
 function M.snapFace(mesh, f)
   local raw = M.projectFace(mesh, f)
   local n = #raw
+  -- points in the middle of a straight edge (left by cuts next door) are not
+  -- rounded: they stay in proportion between the corners
+  if n > 3 then
+    local corner, count = {}, 0
+    for k = 1, n do
+      local a, b, c = raw[(k - 2) % n + 1], raw[k], raw[k % n + 1]
+      local ux, uy, wx, wy = b[1] - a[1], b[2] - a[2], c[1] - b[1], c[2] - b[2]
+      local cr = ux * wy - uy * wx
+      corner[k] = abs(cr) > 1e-3 * math.sqrt((ux * ux + uy * uy) * (wx * wx + wy * wy)) or ux * wx + uy * wy < 0
+      if corner[k] then count = count + 1 end
+    end
+    if count < n and count >= 3 then
+      local g, at = { v = {} }, {}
+      for k = 1, n do if corner[k] then g.v[#g.v+1] = f.v[k]; at[#at+1] = k end end
+      -- (the reduced polygon has the same plane, so the same axes)
+      local pts, w, h = M.snapFace(mesh, g)
+      local out = {}
+      for i, k in ipairs(at) do
+        local k2 = at[i % #at + 1]
+        out[k] = pts[i]
+        local P, Q = pts[i], pts[i % #at + 1]
+        local dx, dy = raw[k2][1] - raw[k][1], raw[k2][2] - raw[k][2]
+        local ll = dx * dx + dy * dy
+        local j = k % n + 1
+        while j ~= k2 do
+          local t = ((raw[j][1] - raw[k][1]) * dx + (raw[j][2] - raw[k][2]) * dy) / ll
+          out[j] = { P[1] + (Q[1] - P[1]) * t, P[2] + (Q[2] - P[2]) * t }
+          j = j % n + 1
+        end
+      end
+      return out, w, h
+    end
+  end
   local out = {}
   for k = 1, n do out[k] = {} end
   for ax = 1, 2 do
@@ -1162,12 +1196,15 @@ end
 
 -- do the UVs still show the face at 1 pixel per unit? (edge and diagonal
 -- lengths, give or take the rounding to whole pixels)
-function M.uvFits(mesh, f)
+-- pos: other positions for some vertices ({ [vi] = {x, y, z} })
+function M.uvFits(mesh, f, pos)
   local n = #f.v
+  pos = pos or {}
   if not f.uv or #f.uv ~= n then return false end
   for i = 1, n - 1 do
     for j = i + 1, n do
-      local p, q = mesh.verts[f.v[i]], mesh.verts[f.v[j]]
+      local a, b = f.v[i], f.v[j]
+      local p, q = pos[a] or mesh.verts[a], pos[b] or mesh.verts[b]
       local l3 = len(sub(p, q))
       local du, dv = f.uv[j][1] - f.uv[i][1], f.uv[j][2] - f.uv[i][2]
       local e = abs(math.sqrt(du * du + dv * dv) - l3)
@@ -1257,7 +1294,12 @@ local function buildIslands(mesh, fis, maxSize, opt)
   local edgeFaces, edgeList = {}, {}
   for _, fi in ipairs(fis) do
     local f = mesh.faces[fi]
-    local pts, w, h = M.snapFace(mesh, f)
+    local pts, w, h
+    if opt.given and opt.given[fi] then
+      pts = opt.given[fi]
+      local r = ptsRect(pts)
+      w, h = r.w, r.h
+    else pts, w, h = M.snapFace(mesh, f) end
     local nrm = M.faceNormal(mesh, f)
     normal[fi] = nrm
     wall[fi] = abs(nrm[2]) < 0.3
@@ -1268,6 +1310,74 @@ local function buildIslands(mesh, fis, maxSize, opt)
       local l = edgeFaces[key]
       if not l then l = {}; edgeFaces[key] = l; edgeList[#edgeList+1] = l end
       l[#l+1] = fi; l[#l+1] = k
+    end
+  end
+
+  -- a flat surface cut into several faces (loop cuts, subdivide, triangles)
+  -- is laid out as one: its outline is whole pixels, the cuts fall where they
+  -- are, so no row or column of pixels is lost between the parts
+  if not opt.separate then
+    local plane = {}
+    for _, l in ipairs(edgeList) do
+      if #l == 4 and l[1] ~= l[3] and dot(normal[l[1]], normal[l[3]]) > 0.99999 then
+        for q = 1, 3, 2 do
+          local t = plane[l[q]]
+          if not t then t = {}; plane[l[q]] = t end
+          t[#t+1] = l[4 - q]
+        end
+      end
+    end
+    local done = {}
+    for _, root in ipairs(fis) do
+      if plane[root] and not done[root] and not opt.given then
+        local list, i = { root }, 1
+        done[root] = true
+        while list[i] do
+          for _, gi in ipairs(plane[list[i]] or {}) do
+            if not done[gi] then done[gi] = true; list[#list+1] = gi end
+          end
+          i = i + 1
+        end
+        -- the axes of the biggest part
+        local bestA, ua, va, sum = 0, nil, nil, 0
+        local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+        for _, fi in ipairs(list) do
+          local pts, _, _, u, v = M.projectFace(mesh, mesh.faces[fi])
+          local a = abs(signedArea(pts))
+          sum = sum + a
+          if a > bestA + 1e-6 then bestA, ua, va = a, u, v end
+        end
+        if ua then
+          local all = {}
+          for _, fi in ipairs(list) do
+            local pts = {}
+            for k, vi in ipairs(mesh.faces[fi].v) do
+              local p = mesh.verts[vi]
+              local x, y = dot(p, ua), dot(p, va)
+              pts[k] = { x, y }
+              x0, y0, x1, y1 = math.min(x0, x), math.min(y0, y), math.max(x1, x), math.max(y1, y)
+            end
+            all[fi] = pts
+          end
+          local w, h = x1 - x0, y1 - y0
+          -- (other flat shapes too, when their size is whole pixels anyway)
+          local whole = isInt(w) and isInt(h) and sum < w * h * 1.001
+          if w > 1e-3 and h > 1e-3 and (whole or abs(w * h - sum) < 0.004 * w * h)
+            and w <= maxSize and h <= maxSize then
+            local W = math.max(1, floor(w + 0.5 - 1e-3))
+            local H = math.max(1, floor(h + 0.5 - 1e-3))
+            local isl = { faces = list, pts = all, up = W * H * (1.01 - abs(normal[root][2])), flat = islOf[root].flat }
+            for _, pts in pairs(all) do
+              for _, p in ipairs(pts) do
+                p[1], p[2] = (p[1] - x0) * W / w, (p[2] - y0) * H / h
+                -- (float noise on the grid lines)
+                for ax = 1, 2 do if isInt(p[ax]) then p[ax] = floor(p[ax] + 0.5) end end
+              end
+            end
+            for _, fi in ipairs(list) do islOf[fi] = isl end
+          end
+        end
+      end
     end
   end
 
@@ -1540,6 +1650,16 @@ local function turned(isl, q)
     t.pts[fi] = pts
     for _, r in ipairs(M.cover(pts)) do runs[#runs+1] = r end
   end
+  -- (corners off the pixel grid may cover other pixels when turned)
+  local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+  for _, r in ipairs(runs) do
+    x0, y0, x1, y1 = math.min(x0, r.x), math.min(y0, r.y), math.max(x1, r.x + r.w), math.max(y1, r.y + 1)
+  end
+  if x0 ~= 0 or y0 ~= 0 then
+    for _, r in ipairs(runs) do r.x, r.y = r.x - x0, r.y - y0 end
+    for _, pts in pairs(t.pts) do for _, p in ipairs(pts) do p[1], p[2] = p[1] - x0, p[2] - y0 end end
+  end
+  t.w, t.h = x1 - x0, y1 - y0
   t.rects = mergeRuns(runs)
   isl.turns[q] = t
   return t
@@ -1605,13 +1725,13 @@ local function rowsOf(list, o, gap, width, flip)
     for c = cols - 1, math.max(1, math.ceil(cols * 0.6)), -1 do if n % c == 0 then cols = c break end end
   end
   local piece = { parts = {}, rects = {}, w = 0, h = 0, o = o, n = 0, first = isl.faces[1] }
-  local y, col, x = 0, 0, 0
+  local y, col, x, rowH = 0, 0, 0, math.max(a.h, b.h)
   for i, it in ipairs(list) do
-    if col == cols then col = 0; x = 0; y = y + isl.h + gap end
+    if col == cols then col = 0; x = 0; y = y + rowH + gap end
     local v = (flip and col % 2 == 1) and turned(it, 2) or it
     piece.parts[i] = { v, x, y }
     for _, r in ipairs(v.rects) do piece.rects[#piece.rects+1] = { x = r.x + x, y = r.y + y, w = r.w, h = 1 } end
-    piece.w = math.max(piece.w, x + isl.w); piece.h = y + isl.h
+    piece.w = math.max(piece.w, x + v.w); piece.h = math.max(piece.h, y + v.h)
     piece.n = piece.n + #it.faces
     x = x + (col % 2 == 0 and ab or ba)
     col = col + 1
@@ -1790,7 +1910,7 @@ local function newJob(mesh, inW, inH, gap, mode, opts)
     for _, isl in ipairs(fixed[o] or {}) do islands[#islands+1] = isl end
     local widest = 0
     local bo = { separate = style == "faces", minDot = style == "islands" and -0.5 or 0.45,
-      wallCap = style == "strips" and cap or nil }
+      wallCap = style == "strips" and cap or nil, given = opts.given }
     if #unfold[o] > 0 then
       for _, isl in ipairs(buildIslands(mesh, unfold[o], maxSize, bo)) do
         islands[#islands+1] = isl
@@ -1959,7 +2079,8 @@ end
 --[[
   Unwrap.
   mode "new":    only faces without UVs (or outside the texture) are unwrapped,
-                 plus opts.redo = { [fi] = true }.
+                 plus opts.redo = { [fi] = true } (opts.given = { [fi] = pts }
+                 their new shape, opts.home = { [fi] = {x, y} } where to stay).
   mode "smart":  also faces whose size changed.
   mode "all":    repack: islands that exist keep their shape but are packed
                  again tightly together with the new ones.
@@ -2100,6 +2221,126 @@ function M.uvAffine(newUV, oldUV)
     end
   end
   return nil
+end
+
+-- For a face that changed its size: fn(u, v) from the new UVs to the old ones
+-- that never scales. The corners listed in `anchors` did not move in 3D, so
+-- the painting stays put there; the rest is cut off or shows new space.
+function M.uvAnchored(newUV, oldUV, anchors)
+  local bestF, bestE
+  for q = 1, 4 do
+    local c, sn = QUARTER[q][1], QUARTER[q][2]
+    local tx, ty = 0, 0
+    for _, k in ipairs(anchors) do
+      local p = newUV[k]
+      tx = tx + oldUV[k][1] - (c * p[1] - sn * p[2])
+      ty = ty + oldUV[k][2] - (sn * p[1] + c * p[2])
+    end
+    tx, ty = floor(tx / #anchors + 0.5), floor(ty / #anchors + 0.5)
+    local e = 0
+    for k, p in ipairs(newUV) do
+      local dx = c * p[1] - sn * p[2] + tx - oldUV[k][1]
+      local dy = sn * p[1] + c * p[2] + ty - oldUV[k][2]
+      e = e + math.sqrt(dx * dx + dy * dy)
+    end
+    for _, k in ipairs(anchors) do
+      local p = newUV[k]
+      e = e + 20 * (abs(c * p[1] - sn * p[2] + tx - oldUV[k][1]) + abs(sn * p[1] + c * p[2] + ty - oldUV[k][2]))
+    end
+    if not bestE or e < bestE - 1e-6 then
+      bestE = e
+      bestF = function(u, v) return c * u - sn * v + tx, sn * u + c * v + ty end
+    end
+  end
+  return bestF
+end
+
+-- New UVs for a face that changed its size while some corners stayed: those
+-- keep their pixels exactly, the moved ones go to whole pixels. nil when the
+-- face has to be laid out from scratch. Returns pts (relative, as snapFace).
+function M.growFace(mesh, f, anchors)
+  if #anchors < 2 then return nil end
+  local raw = M.projectFace(mesh, f)
+  local old, n = f.uv, #raw
+  -- the turn that puts the projection onto the old UVs, from the two corners
+  -- furthest apart
+  local a, b, far = nil, nil, 0.5
+  for i = 1, #anchors - 1 do
+    for j = i + 1, #anchors do
+      local p, q = raw[anchors[i]], raw[anchors[j]]
+      local d = (p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2
+      if d > far then a, b, far = anchors[i], anchors[j], d end
+    end
+  end
+  if not a then return nil end
+  local x1, y1 = raw[b][1] - raw[a][1], raw[b][2] - raw[a][2]
+  local x2, y2 = old[b][1] - old[a][1], old[b][2] - old[a][2]
+  local l1, l2 = math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2)
+  if l2 < 0.5 then return nil end
+  local c, sn = (x1 * x2 + y1 * y2) / (l1 * l2), (x1 * y2 - y1 * x2) / (l1 * l2)
+  local isAnchor, out = {}, {}
+  for _, k in ipairs(anchors) do isAnchor[k] = true end
+  for k = 1, n do
+    if isAnchor[k] then out[k] = { old[k][1], old[k][2] }
+    else
+      local dx, dy = raw[k][1] - raw[a][1], raw[k][2] - raw[a][2]
+      local p = { old[a][1] + c * dx - sn * dy, old[a][2] + sn * dx + c * dy }
+      for ax = 1, 2 do
+        -- on the same row / column as an old corner: stays on it
+        local v
+        for j = 1, n do if abs(old[j][ax] - p[ax]) < 0.02 then v = old[j][ax] break end end
+        if not v then
+          local kept = abs(old[k][ax] - p[ax]) < 0.5 and old[k][ax]
+          v = kept or floor(p[ax] + 0.5)
+        end
+        p[ax] = v
+      end
+      out[k] = p
+    end
+  end
+  if signedArea(out) > -0.5 then return nil end
+  local function turnsBack(pts)
+    for k = 1, n do
+      local p, q, r = pts[k], pts[k % n + 1], pts[(k + 1) % n + 1]
+      if (q[1] - p[1]) * (r[2] - q[2]) - (q[2] - p[2]) * (r[1] - q[1]) > 1e-6 then return true end
+    end
+    return false
+  end
+  if turnsBack(out) and not turnsBack(raw) then return nil end
+  return out
+end
+
+-- After M.inset with the inner corners moved in: the inner face and the ring
+-- each take the part of the old UVs they cover, so the painting stays put.
+-- rings = { { fi = inner face, outer = {vi...}, ring = {fi...} }, ... }
+function M.insetUVs(mesh, rings)
+  for _, e in ipairs(rings) do
+    local f = mesh.faces[e.fi]
+    local n = #f.v
+    if f.uv and #f.uv == n then
+      local c, cu = { 0, 0, 0 }, { 0, 0 }
+      for k = 1, n do
+        local p = mesh.verts[e.outer[k]]
+        for i = 1, 3 do c[i] = c[i] + p[i] / n end
+        cu[1], cu[2] = cu[1] + f.uv[k][1] / n, cu[2] + f.uv[k][2] / n
+      end
+      local inner, moved = {}, false
+      for k = 1, n do
+        local o, p = mesh.verts[e.outer[k]], mesh.verts[f.v[k]]
+        local full = len(sub(c, o))
+        local t = full > 1e-6 and len(sub(p, o)) / full or 0
+        if t > 1e-3 then moved = true end
+        inner[k] = { f.uv[k][1] + (cu[1] - f.uv[k][1]) * t, f.uv[k][2] + (cu[2] - f.uv[k][2]) * t }
+      end
+      if moved then
+        for k = 1, n do
+          local j = k % n + 1
+          mesh.faces[e.ring[k]].uv = { f.uv[k], f.uv[j], { inner[j][1], inner[j][2] }, { inner[k][1], inner[k][2] } }
+        end
+        f.uv = inner
+      end
+    end
+  end
 end
 
 -- texel centers of a face's UV polygon (rect texels whose center is inside
@@ -2723,7 +2964,7 @@ function M.inset(mesh, faceSet)
   local list = {}
   for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
   table.sort(list)
-  local inner, rig = {}, {}
+  local inner, rig, rings = {}, {}, {}
   for _, fi in ipairs(list) do
     local f = mesh.faces[fi]
     local c = M.faceCenter(mesh, f)
@@ -2735,14 +2976,17 @@ function M.inset(mesh, faceSet)
       iv[k] = #mesh.verts
       rig[iv[k]] = { outer = f.v[k], center = c }
     end
+    local ring = { fi = fi, outer = f.v, ring = {} }
+    rings[#rings+1] = ring
     for k = 1, n do
       local j = k % n + 1
       mesh.faces[#mesh.faces+1] = { v = { f.v[k], f.v[j], iv[j], iv[k] }, o = f.o }
+      ring.ring[k] = #mesh.faces
     end
     f.v = iv           -- the inner face keeps its UVs (and its painting)
     inner[fi] = true
   end
-  return inner, rig
+  return inner, rig, rings   -- rings: for M.insetUVs
 end
 
 -- vertex -> its mirror across x = 0 (only for vertices that have one)
