@@ -2193,53 +2193,35 @@ end
 local PRIM_NAMES = { lathe = "Lathe", cube = "Cube", plane = "Plane", cylinder = "Cylinder", sphere = "Sphere",
   cone = "Cone", pyramid = "Pyramid", torus = "Torus" }
 
+function X.uvOpts(spr, extra)
+  local o = { style = prefs.uvStyle, rotate = prefs.uvRotate, stack = prefs.uvStack or nil,
+    srcW = spr.width, srcH = spr.height }
+  for k, v in pairs(extra or {}) do o[k] = v end
+  return o
+end
+
 -- Unwrap new faces. When they do not fit, the texture canvas grows (bottom /
--- right, existing pixels stay where they are) until they do.
+-- right, existing pixels stay where they are) in 16 px steps to the smallest,
+-- squarest size that holds them.
+-- size: "tight" = the smallest texture there is.
 -- Returns ok, info, newW, newH (newW/newH only when the canvas size changes).
--- The canvas grows in small steps (16 px), the shorter side first, so the
--- texture stays compact instead of doubling.
-function fitUnwrap(mesh, spr, gap, mode, size)
+function fitUnwrap(mesh, spr, gap, mode, size, extra)
   mode = mode or "smart"
   gap = gap or 1
   local w, h = spr.width, spr.height
-  if size then w, h = size[1], size[2] end
-  local ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
-  if ok then
-    if w ~= spr.width or h ~= spr.height then return ok, info, w, h end
-    return ok, info
-  end
-  if prefs.autoGrow == false then return ok, info end
-  -- try bigger canvases from the smallest area up (16 px steps), so the
-  -- texture grows only as much as needed
-  local need = M.tightSize(mesh, gap, mode == "fresh" and "fresh" or "all")
-  local cands = {}
-  for dw = 0, 512, 16 do
-    for dh = 0, 512, 16 do
-      local cw, ch = w + dw, h + dh
-      if (dw > 0 or dh > 0) and cw <= 2048 and ch <= 2048 and cw * ch >= need * need * 0.9 then
-        cands[#cands+1] = { cw, ch }
-      end
+  local ok, info, nw, nh
+  if size == "tight" then
+    ok, info, nw, nh = M.packTight(mesh, gap, mode, X.uvOpts(spr, extra))
+  else
+    local o = X.uvOpts(spr, extra)
+    o.canGrow = prefs.autoGrow ~= false
+    ok, info = M.unwrap(mesh, w, h, gap, mode, o)
+    if not ok and o.canGrow then
+      o.job = info.job
+      ok, info, nw, nh = M.unwrapSized(mesh, w, h, 16, gap, mode, o)
     end
   end
-  -- small area, but not a long thin strip
-  local function score(c) return c[1] * c[2] * math.sqrt(max(c[1], c[2]) / min(c[1], c[2])) end
-  table.sort(cands, function(a, b)
-    local sa, sb = score(a), score(b)
-    if sa ~= sb then return sa < sb end
-    return a[1] < b[1]
-  end)
-  for i = 1, min(#cands, 60) do
-    local c = cands[i]
-    ok, info = M.unwrap(mesh, c[1], c[2], gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
-    if ok then return ok, info, c[1], c[2] end
-  end
-  -- far too small: grow in big steps
-  for _ = 1, 40 do
-    if h <= w then h = h + 64 else w = w + 64 end
-    if w > 2048 or h > 2048 then break end
-    ok, info = M.unwrap(mesh, w, h, gap, mode, { style = prefs.uvStyle, rotate = prefs.uvRotate, srcW = spr.width, srcH = spr.height })
-    if ok then return ok, info, w, h end
-  end
+  if ok and nw and (nw ~= w or nh ~= h) then return ok, info, nw, nh end
   return ok, info
 end
 
@@ -2867,20 +2849,11 @@ local function opUnwrap(mode)
   if mode == "tight" or mode == "tightFresh" then
     -- smallest square-ish texture that holds everything; pixels move along
     local um = mode == "tight" and "all" or "fresh"
-    local side = M.tightSize(S.mesh, S.gap, um)
-    local test = M.copy(S.mesh)
-    local w, h = side, side
-    local okFit = false
-    for _ = 1, 400 do
-      if M.unwrap(test, w, h, S.gap, um, { style = prefs.uvStyle, rotate = prefs.uvRotate, thorough = true }) then okFit = true break end
-      test = M.copy(S.mesh)
-      if h <= w then h = h + 8 else w = w + 8 end
-      if w > 2048 or h > 2048 then break end
-    end
-    if not okFit then say("Could not pack the texture", true); return end
     local ow, oh = S.sprite.width, S.sprite.height
-    local ok = commitMesh(mode == "tight" and "Pack UVs Tight" or "Unwrap Everything", nil, um, { w, h })
-    if ok then say("Packed: texture " .. ow .. "x" .. oh .. " -> " .. w .. "x" .. h .. " (painting kept)") end
+    local ok, _, nw, nh = commitMesh(mode == "tight" and "Pack UVs Tight" or "Unwrap Everything", nil, um, "tight")
+    if not ok then say("Could not pack the texture", true)
+    elseif nw then say("Packed: texture " .. ow .. "x" .. oh .. " -> " .. nw .. "x" .. nh .. " (painting kept)")
+    else say("Packed (painting kept) - " .. ow .. "x" .. oh .. " is already the smallest texture") end
   elseif mode == "all" then
     local ok, info, nw = commitMesh("Repack UVs", nil, "all")
     if ok and not nw then say("UVs repacked (painting kept)") end
@@ -5879,6 +5852,6 @@ Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onM
   join = opJoin, export = exportOBJ, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
   layerMap = X.layerMap, fillEmpty = X.opFillEmpty, armLoopCut = X.armLoopCut, doLoopCut = X.doLoopCut,
   turntable = X.renderTurntable, X = X, renderSprites = X.renderSprites, bake = X.bakeSprites, scene = X.sceneDialog, adjust = function(k, d) X.adjustShape(k, d) end, separateLoose = opSeparateLoose,
-  pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge } end
+  pullLayers = X.pullLayers, siteChange = onSiteChange, pickEdge = pickEdge, fitUnwrap = fitUnwrap, commit = commitMesh } end
 
 return Panel
