@@ -368,7 +368,12 @@ case("canvas cropped and resized by the user", function()
 end)
 case("a tiny sprite turned into a model", function()
   local spr = Sprite(8, 8); if not P.isOpen() then P.open() end; S = P._state(); T.siteChange()
-  T.buildModel(spr, "cube", 16, nil); T.attach(spr, true)
+  local size = 16
+  if T.buildModel(spr, "cube", size, nil) == false then
+    assert(spr.properties("pixel3d").mesh == nil, "a cube that does not fit leaves the sprite alone")
+    repeat size = size // 2 until size < 1 or T.buildModel(spr, "cube", size, nil)
+  end
+  T.attach(spr, true)
   paint(); check(S.mesh, "not a model"); check(not S.msgError, S.msg); agree()
   T.setMode("uvedit"); paint(); T.setMode("paint"); paint(); handlers.onmousedown(ev(450,300)); handlers.onmouseup(ev(450,300)); check(not S.msgError, S.msg)
   S.mode = "object"; moveModal(); handlers.onmousedown(ev(460,300)); paint(); check(not S.msgError, S.msg); agree("moved")

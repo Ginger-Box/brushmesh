@@ -5922,6 +5922,7 @@ local function buildModel(spr, shape, size, fillColor)
     M.addPrimitive(mesh, shape, size, oi)
   end
   local ok = M.unwrap(mesh, spr.width, spr.height, prefs.uvGap or 1, "smart", { style = prefs.uvStyle, rotate = prefs.uvRotate })
+  if not ok then return false end   -- nothing was written yet
   app.transaction("Create 3D model", function()
     local layer = spr.layers[1]
     if layer and layer.isTilemap then layer = nil end
@@ -5964,8 +5965,16 @@ function Panel.newModelDialog()
   local spr = Sprite(tw, tw, ColorMode.RGB)
   pcall(function() spr.layers[1].name = "Texture" end)
   local fill = d.data.fill and d.data.color.rgbaPixel or nil
-  if not buildModel(spr, d.data.shape, size, fill) then
-    app.alert("The shape did not fit into the texture. Pick a bigger texture or a smaller size.")
+  -- a shape that does not fit gets a bigger texture
+  local ok = buildModel(spr, d.data.shape, size, fill)
+  while not ok and spr.width < 1024 do
+    spr:crop(0, 0, spr.width * 2, spr.height * 2)
+    ok = buildModel(spr, d.data.shape, size, fill)
+  end
+  if not ok then
+    spr:close()
+    app.alert { title = "Pixel 3D", text = { "A shape of " .. size .. " px needs a texture bigger than 1024 px.", "Pick a smaller size." } }
+    return
   end
   Panel.open()
   if S then attachSprite(spr, true) end
@@ -6108,7 +6117,12 @@ local function convertSprite()
     buttons = { "Yes", "Cancel" } }
   if res ~= 1 then return end
   if not rgb then app.command.ChangePixelFormat { ui = false, format = "rgb" } end
-  buildModel(spr, "cube", S.primSize, nil)
+  -- a small sprite gets a smaller cube
+  local size = S.primSize
+  while not buildModel(spr, "cube", size, nil) do
+    size = size // 2
+    if size < 1 then say("This sprite is too small for a model: 4x3 px at least", true); return end
+  end
   attachSprite(spr, true)
 end
 
