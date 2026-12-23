@@ -11,6 +11,7 @@ local function edges(m, fn) local s = {} for _, k in ipairs(M.edgeList(m)) do lo
 local function faces(m, fn) local s = {} for fi, f in ipairs(m.faces) do if fn(M.faceNormal(m, f), M.faceCenter(m, f)) then s[fi] = true end end return s end
 local function sound(m, what, isClosed) local p = C.problem(m, true); check(not p, what .. ": sound " .. tostring(p or "")); if isClosed ~= false then local ok, why = closed(m); check(ok and volume(m) > 0, what .. ": closed, outward " .. tostring(why or "")) end end
 local function intUV(m) for fi, f in ipairs(m.faces) do if f.uv and M.isForeignUV(f) then return false, fi end end return true end
+local m
 -- the painting must not move: a texel's place in space is the same before and after
 local function paintStays(a, b, tol)
   local worst = 0
@@ -36,8 +37,10 @@ for _, k in ipairs({ "cube", "cylinder", "sphere", "cone", "pyramid", "torus", "
   end
 end
 
+m = prim("lathe", { seg = 8, wpct = 100, hpct = 100, profile = { { 5, 0 }, { 8, 0 }, { 8, 3 }, { 5, 3 }, { 5, 0 } } }); sound(m, "lathe: a closed outline is a ring"); check(#m.faces == 32, "ring: no caps")
+check(#M.addPrimitive(M.new(), "lathe", 16, 1, nil, { seg = 8, profile = { { 0, 0 }, { 0, 5 } } }) == 0, "lathe: a line on the axis makes nothing")
 -- extrude: one face, a region with an inner vertex, everything
-local m = cube(true)
+m = cube(true)
 local ns, d = M.extrude(m, { faces = faces(m, function(n) return n[2] > 0.9 end) })
 for vi in pairs(M.selectedVerts(m, { mode = "face", faces = ns })) do m.verts[vi][2] = m.verts[vi][2] + 4 end
 sound(m, "extrude top"); check(near(volume(m), 16 * 16 * 20) and d[2] == 1, "extrude volume")

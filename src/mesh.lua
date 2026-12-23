@@ -534,11 +534,16 @@ function M.addLathe(mesh, profile, segments, wk, hk)
     local last = pts[#pts]
     if not last or math.abs(last[1] - r) > 1e-6 or math.abs(last[2] - y) > 1e-6 then pts[#pts+1] = { r, y } end
   end
-  if #pts < 2 then return {} end
+  local off = false
+  for _, q in ipairs(pts) do if q[1] > 1e-6 then off = true end end
+  if #pts < 2 or not off then return {} end
+  -- an outline that ends where it starts is a ring: no caps
+  local round = #pts >= 4 and pts[1][1] > 1e-6 and math.abs(pts[1][1] - pts[#pts][1]) < 1e-6 and math.abs(pts[1][2] - pts[#pts][2]) < 1e-6
   local rings = {}
   for i, q in ipairs(pts) do
     local ring = {}
-    if q[1] < 1e-6 then
+    if round and i == #pts then ring = rings[1]
+    elseif q[1] < 1e-6 then
       mesh.verts[#mesh.verts+1] = { 0, q[2], 0 }
       for j = 1, segments do ring[j] = #mesh.verts end
       ring.pole = true
@@ -568,12 +573,12 @@ function M.addLathe(mesh, profile, segments, wk, hk)
   end
   local capFaces = {}
   local first, last = rings[1], rings[#rings]
-  if not first.pole then
+  if not first.pole and not round then
     local c = {}
     for j = segments, 1, -1 do c[#c+1] = first[j] end
     capFaces[#capFaces+1] = c
   end
-  if not last.pole then
+  if not last.pole and not round then
     local c = {}
     for j = 1, segments do c[#c+1] = last[j] end
     capFaces[#capFaces+1] = c
