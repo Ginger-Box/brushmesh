@@ -119,6 +119,10 @@ S.objSel = {[L]=true}; S.active = L
 key("KeyI", {altKey=true})
 check(#X.animData().objs[uid] == 1, "Alt+I deletes the key here")
 key("KeyZ", {ctrlKey=true})
+S.objSel = {[L]=true}; S.active = L
+key("KeyI", {shiftKey=true})
+check(#X.animData().objs[uid] == 1, "Shift+I deletes the key too (Alt+I never arrives on a Mac)")
+key("KeyZ", {ctrlKey=true})
 -- edit mode shows rest
 T.setMode("edit"); paint("p10_edit.png"); T.setMode("object"); paint("p10_obj.png")
 -- frame stepping

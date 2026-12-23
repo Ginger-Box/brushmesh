@@ -453,6 +453,16 @@ local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n 
 -- helpers added in v0.4 live in one table (Lua allows 200 locals per chunk)
 local X = {}
 
+-- shows a dialog with a canvas: what is painted before it is on screen gets
+-- lost, so it is painted once more right after
+function X.showWithCanvas(d)
+  local t
+  t = Timer { interval = 0.05, ontick = function() t:stop(); pcall(function() d:repaint() end) end }
+  t:start()
+  d:show()
+  t:stop()
+end
+
 -------------------------------------------------------------------------------
 -- objects <-> Aseprite layers. Every object owns one image layer (tagged with
 -- the object's uid in the layer's properties). The object's texture is that
@@ -2399,6 +2409,7 @@ local function beginStroke()
   if S.sprite.colorMode ~= ColorMode.RGB then error("painting needs an RGB sprite") end
   local frame = X.frameNow()
   S.stroke = { frame = frame, layers = {}, changed = false, orig = {}, frames = {}, mirrors = {}, rects = {} }
+  X.stepDone("paint")
 end
 
 -- full-canvas working image of a layer for the current stroke
@@ -4137,7 +4148,7 @@ function X.latheDialog(given)
     d:label { text = "Green = the axis it spins around. 1 square = 1 pixel." }
     d:button { id = "ok", text = "Create" }
     d:button { id = "cancel", text = "Cancel" }
-    d:show()
+    X.showWithCanvas(d)
     local data = d.data
     if not data or not data.ok then return end
     seg = max(3, min(64, floor(tonumber(data.seg) or 8)))
@@ -4881,6 +4892,40 @@ function X.bakeViews(o)
   return yaws, names
 end
 
+-- The palette option only stays when the user picked it: it recolors a model
+-- that was not painted with the palette.
+function X.bakeColorsDefault(saved)
+  if saved and (prefs.bakeColorsPicked or saved ~= X.BAKE_COLORS[1]) then return saved end
+  return X.paintedFromPalette() and X.BAKE_COLORS[1] or X.BAKE_COLORS[3]
+end
+
+-- is most of the painting made of colors the palette has?
+function X.paintedFromPalette()
+  local P = S.sprite.palettes[1]
+  if X.blankPalette(P) then return false end
+  local has = {}
+  for i = 0, #P - 1 do local c = P:getColor(i); has[c.rgbaPixel & 0xffffff] = true end
+  local img = Image(S.sprite.width, S.sprite.height, ColorMode.RGB)
+  img:drawSprite(S.sprite, X.frameNow().frameNumber)
+  local yes, no = 0, 0
+  for it in img:pixels() do
+    local v = it()
+    if v >> 24 > 0 then if has[v & 0xffffff] then yes = yes + 1 else no = no + 1 end end
+  end
+  return yes >= no
+end
+
+-- a palette without any choice of colors (new sprites made by a script)
+function X.blankPalette(P)
+  if not P or #P == 0 then return true end
+  local a = P:getColor(0)
+  for i = 1, #P - 1 do
+    local b = P:getColor(i)
+    if b.alpha > 0 and (b.red ~= a.red or b.green ~= a.green or b.blue ~= a.blue) then return false end
+  end
+  return true
+end
+
 function X.bakeSprites(o)
   local hid = hiddenSet()
   local data = X.animData(true)
@@ -4976,6 +5021,7 @@ function X.bakeSprites(o)
   if o.colors ~= X.BAKE_COLORS[2] and o.colors ~= X.BAKE_COLORS[3] then
     pal = {}
     local P, seen = S.sprite.palettes[1], {}
+    if X.blankPalette(P) then P = app.defaultPalette or P end
     for i = 0, #P - 1 do
       local col = P:getColor(i)
       local key = col.red * 65536 + col.green * 256 + col.blue
@@ -5105,7 +5151,7 @@ function X.bakeSprites(o)
   end
   return { images = images, names = names, tags = tags, durations = durations, w = W, h = H, k = k,
            pivot = { x = floor(ox) - cx, y = floor(oy + 0.5) - cy }, rows = #views,
-           pal = pal and S.sprite.palettes[1] or nil, animFrames = #shots,
+           pal = pal and (X.blankPalette(S.sprite.palettes[1]) and app.defaultPalette or S.sprite.palettes[1]) or nil, animFrames = #shots,
            previewName = o.previewOnly and names[views[1]] or nil }
 end
 
@@ -5114,6 +5160,7 @@ function X.renderSprites(preset)
   local last = {}
   for _, key in ipairs(X.BAKE_KEYS) do last[key] = prefs["bake_" .. key] end
   local o = preset
+  last.colors = X.bakeColorsDefault(last.colors)
   if not o then
     local d
     local pv = { view = 1, at = 1 }
@@ -5150,6 +5197,7 @@ function X.renderSprites(preset)
       onpaint = function(ev)
         local gc = ev.context
         gc.color = Color { r = 60, g = 60, b = 76 }
+        local PW, PH = gc.width or PW, gc.height or PH   -- the dialog may be wider
         gc:fillRect(Rectangle(0, 0, PW, PH))
         local imgs = pv.res and pv.res.images
         local img = imgs and imgs[(pv.at - 1) % #imgs + 1]
@@ -5188,7 +5236,8 @@ function X.renderSprites(preset)
     d:combobox { id = "light", label = "Light", options = X.BAKE_LIGHT, option = pick(X.BAKE_LIGHT, last.light), onchange = refresh }
     d:slider { id = "contrast", label = "Contrast", min = 0, max = 200, value = last.contrast or 100, onchange = refresh }
     d:check { id = "smooth", label = "", text = "round parts get gradients", selected = last.smooth ~= false, onclick = refresh }
-    d:combobox { id = "colors", label = "Colors", options = X.BAKE_COLORS, option = pick(X.BAKE_COLORS, last.colors), onchange = refresh }
+    d:combobox { id = "colors", label = "Colors", options = X.BAKE_COLORS, option = pick(X.BAKE_COLORS, last.colors),
+      onchange = function() pv.picked = true; refresh() end }
     d:combobox { id = "dither", label = "Dithering", options = X.BAKE_DITHER, option = pick(X.BAKE_DITHER, last.dither), onchange = refresh }
     d:combobox { id = "outline", label = "Outline", options = X.BAKE_OUTLINE, option = pick(X.BAKE_OUTLINE, last.outline), onchange = refresh }
     d:check { id = "corners", label = "", text = "outline corners too (thicker look)", selected = last.corners == true, onclick = refresh }
@@ -5215,12 +5264,15 @@ function X.renderSprites(preset)
       end }
       timer:start()
     end
-    d:show()
+    X.showWithCanvas(d)
     if timer then timer:stop() end
     local data = d.data
     if not data or not data.ok or not S or not S.mesh then return end
     o = gather()
-    for _, key in ipairs(X.BAKE_KEYS) do if o[key] ~= nil then prefs["bake_" .. key] = o[key] end end
+    if pv.picked then prefs.bakeColorsPicked = true end
+    for _, key in ipairs(X.BAKE_KEYS) do
+      if o[key] ~= nil and (key ~= "colors" or pv.picked) then prefs["bake_" .. key] = o[key] end
+    end
   end
   local given = o
   o = {}
@@ -5233,7 +5285,9 @@ function X.renderSprites(preset)
   local sheet = o.layout == X.BAKE_LAYOUT[2]
   local rows = (sheet and res.animFrames > 1) and res.rows or 1
   local cols = sheet and #res.images // rows or 1
-  local spr = Sprite(res.w * cols, res.h * rows, ColorMode.RGB)
+  local from = S.sprite.id
+  local spr = X.newSprite(res.w * cols, res.h * rows)
+  X.rendered = { id = spr.id, from = from }
   app.transaction("Render Sprites", function()
     if res.pal then spr:setPalette(res.pal) end
     spr.layers[1].name = name
@@ -5818,7 +5872,7 @@ local function snapshot()
   local img = Image(B.w, B.h, ColorMode.RGB)
   R.toImage(B, img, 0)   -- transparent where there is no model
   S.sceneDirty = true
-  local spr = Sprite(B.w, B.h, ColorMode.RGB)
+  local spr = X.newSprite(B.w, B.h)
   spr.cels[1].image = img
   app.refresh()
 end
@@ -5915,6 +5969,14 @@ local function exportOBJ()
   end
 end
 
+-- sprites made by a script get a palette of 256 blacks: use the user's
+-- default palette instead
+function X.newSprite(w, h)
+  local spr = Sprite(w, h, ColorMode.RGB)
+  if X.blankPalette(spr.palettes[1]) and app.defaultPalette then pcall(function() spr:setPalette(app.defaultPalette) end) end
+  return spr
+end
+
 local function buildModel(spr, shape, size, fillColor)
   local mesh = M.new()
   if shape ~= "empty" then
@@ -5962,7 +6024,7 @@ function Panel.newModelDialog()
   if not d.data.ok then return end
   local tw = tonumber(d.data.tex:match("^(%d+)")) or 64
   local size = max(1, floor(tonumber(d.data.size) or 16))
-  local spr = Sprite(tw, tw, ColorMode.RGB)
+  local spr = X.newSprite(tw, tw)
   pcall(function() spr.layers[1].name = "Texture" end)
   local fill = d.data.fill and d.data.color.rgbaPixel or nil
   -- a shape that does not fit gets a bigger texture
@@ -6044,7 +6106,7 @@ function Panel.importOBJ()
   if newSprite then
     local w, h = 64, 64
     if texImg then w, h = min(1024, texImg.width), min(1024, texImg.height) end
-    spr = Sprite(w, h, ColorMode.RGB)
+    spr = X.newSprite(w, h)
     app.transaction("New 3D model", function()
       local p = spr.properties(KEY)
       p.mesh = M.serialize(M.new())
@@ -6126,6 +6188,16 @@ local function convertSprite()
   attachSprite(spr, true)
 end
 
+-- Keys of Aseprite's own menus that have a modifier or are F-keys never reach
+-- a panel on macOS (the system hands them to the menu bar first, and the panel
+-- loses the keyboard), so these commands have a second, free key there.
+do
+  local ok, mac = pcall(function() return app.os.macos end)
+  X.MAC = ok and mac or false
+  X.K = X.MAC and { find = "/", mirror = "Shift+M", delkey = "Shift+I", reset = "Alt+Shift+G/R/S", rename = "Shift+F2" }
+    or { find = "F3", mirror = "Shift+X", delkey = "Alt+I", reset = "Alt+G/R/S", rename = "F2" }
+end
+
 -- the help sheet (F1): mouse and keyboard facts that are not menu items. Keys
 -- of menu items and tools are added from the menus themselves, see X.helpSections
 X.HELP = {
@@ -6137,7 +6209,7 @@ X.HELP = {
     { "` (under Esc)", "list of views at the mouse, no numpad needed" },
   },
   any = { title = "Everywhere",
-    { "F3 or Ctrl+F", "find any command by name" },
+    { X.MAC and "/" or "F3 or Ctrl+F", "find any command by name" },
     { "Right click", "menu with the actions that fit" },
     { "Tab", "Object Mode <-> Edit Mode" },
     { "Ctrl+Tab", "Texture Paint" },
@@ -6208,7 +6280,7 @@ local TIPS = {
   spray = { "Spray", "Shift+B", "Sprinkles random pixels of the foreground color around the cursor." },
   inset = { "Inset", "I", "Makes a smaller copy of each selected face inside it, with a ring of new faces around. Move the mouse or type the width in pixels, click to confirm. Painted pixels stay in place." },
   loopcut = { "Loop Cut", "Ctrl+R", "Hover an edge to see the cut, mouse wheel sets how many cuts, click to cut. A single cut then slides with the mouse (whole pixels, Ctrl = free); click again to place it. Painted pixels stay in place." },
-  mirror = { "Mirror X", "Shift+X", "Symmetry across the red X axis: moving vertices moves their mirror twins, painting paints both sides." },
+  mirror = { "Mirror X", X.K.mirror, "Symmetry across the red X axis: moving vertices moves their mirror twins, painting paints both sides." },
   magnet = { "Snap", "Ctrl inverts", "Moves snap to the grid step (- and = change it). Hold Ctrl to do the opposite of this button." },
   xray = { "X-Ray", "Z", "See through the model: lets you select vertices and edges on the back side." },
   shade = { "Shading", nil, "Simple lighting so the shape reads in 3D. Turn it off to see the texture's exact colors." },
@@ -6219,7 +6291,7 @@ local TIPS = {
   menus = { "Menu", nil, "Commands for the current mode, like Blender's header menus." },
   gizmo = { "View axis", nil, "Click an axis ball to look along it (click again = from the other side), drag to orbit." },
   persp = { "Perspective / Ortho", "Num 5", "P = perspective, O = flat (orthographic) projection. Views along an axis are flat until you turn away." },
-  find = { "Find a command", "F3", "Type a few letters of what you want: light, dither, mirror, export... Enter runs it. Works for commands of every mode." },
+  find = { "Find a command", X.K.find, "Type a few letters of what you want: light, dither, mirror, export... Enter runs it. Works for commands of every mode." },
   frame = { "Frame", "Home", "Zooms to show the whole model (. on the numpad frames the selection)." },
   grip = { "Resize panel", nil, "Drag this edge to fit the panel to your Aseprite layout. It is remembered." },
   brushMinus = { "Smaller brush", "[", nil },
@@ -6348,7 +6420,7 @@ local function menuItems(name)
     local data = X.animData()
     return {
       { text = "Insert Keyframe (selected objects)", key = "I", action = X.insertKey },
-      { text = "Delete Keyframe on this frame", key = "Alt+I", action = function() X.deleteKey(false) end },
+      { text = "Delete Keyframe on this frame", key = X.K.delkey, action = function() X.deleteKey(false) end },
       { text = "Clear Animation of selected", action = function() X.deleteKey(true) end },
       { text = "Auto Keying (moves always make keys)", check = function() return S.autoKey end, action = X.toggleAutoKey },
       "-",
@@ -6356,7 +6428,7 @@ local function menuItems(name)
       { text = "Paste Pose", key = "Ctrl+Shift+V", action = function() X.pastePose(false) end },
       { text = "Paste Pose Mirrored (left <-> right)", key = "Alt+Shift+V", action = function() X.pastePose(true) end },
       { text = "Walk Cycle: Mirror First Half into Second", action = X.mirrorCycle },
-      { text = "Reset Position / Rotation / Size here", key = "Alt+G/R/S",
+      { text = "Reset Position / Rotation / Size here", key = X.K.reset,
         action = function() X.clearPose("t"); X.clearPose("q"); X.clearPose("s") end },
       "-",
       { text = "Between keys: straight", check = function() return not data.smooth and not data.step end, action = function() X.setInterp("linear") end },
@@ -6407,7 +6479,7 @@ local function menuItems(name)
       { text = "Separate Loose Parts", action = opSeparateLoose },
       { text = "Array (repeat in a row)", action = function() X.opArray() end },
       { text = "Solidify (thickness)", action = function() X.opSolidify() end },
-      { text = "Rename", key = "F2", action = function() opRename() end },
+      { text = "Rename", key = X.K.rename, action = function() opRename() end },
       { text = "Flip Normals", key = "N", action = opFlip },
       "-",
       { text = "Hide", key = "H", action = function() opHide(false) end },
@@ -6431,7 +6503,7 @@ local function menuItems(name)
       { text = "Solidify (thickness)", action = function() X.opSolidify() end },
       { text = "Array (repeat in a row)", action = function() X.opArray() end },
       { text = "Symmetrize (+X to -X)", action = X.opSymmetrize },
-      { text = "Mirror X editing", key = "Shift+X", check = function() return S.mirror end, action = X.toggleMirror },
+      { text = "Mirror X editing", key = X.K.mirror, check = function() return S.mirror end, action = X.toggleMirror },
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
       { text = "Merge at Center", key = "M", action = opMerge },
       { text = "Make Face", key = "F", action = opMakeFace },
@@ -6516,7 +6588,7 @@ local function menuItems(name)
     for _, it in ipairs({ "-",
       { text = "Smaller Brush", key = "[", action = function() X.setBrushSize(S.brush - 1) end, keep = true },
       { text = "Bigger Brush", key = "]", action = function() X.setBrushSize(S.brush + 1) end, keep = true },
-      { text = "Mirror X Painting", key = "Shift+X", check = function() return S.mirror end, action = X.toggleMirror },
+      { text = "Mirror X Painting", key = X.K.mirror, check = function() return S.mirror end, action = X.toggleMirror },
       { text = "Paint only selected faces", key = "M", check = function() return S.paintMask end, action = function() X.togglePaintMask() end },
       { text = "Pixel-perfect strokes (1 px pencil)", check = function() return S.pixelPerfect end,
         action = function() S.pixelPerfect = not S.pixelPerfect; prefs.pixelPerfect = S.pixelPerfect end },
@@ -6539,7 +6611,7 @@ local function menuItems(name)
       { text = "Render Sprites...", key = "F12", action = function() X.renderSprites() end },
       { text = "Scene: Background & Light...", action = X.sceneDialog },
       "-",
-      { text = "Find a Command...", key = "F3", action = function() X.openFind() end },
+      { text = "Find a Command...", key = X.K.find, action = function() X.openFind() end },
       { text = "Split with texture", check = function() return (prefs.split or 0) > 0 end, action = toggleSplit },
       { text = "Panel Position...", action = positionDialog },
       { text = "Reset Panel Position", action = resetPosition },
@@ -6795,13 +6867,13 @@ end
 
 X.HINTS = {
   object = {
-    select = "Click selects, drag = box | Right click = menu | G R S move, rotate, scale | Tab = edit the shape | Shift+A add | F3 find",
+    select = "Click selects, drag = box | Right click = menu | G R S move, rotate, scale | Tab = edit the shape | Shift+A add | " .. X.K.find .. " find",
     move = "Drag moves the selection | X Y Z lock an axis | Ctrl = no snap | Right drag orbits",
     rotate = "Drag rotates the selection | X Y Z choose the axis | Ctrl = no snap | Right drag orbits",
     scale = "Drag scales the selection | X Y Z = one axis | Right drag orbits",
   },
   edit = {
-    select = "1 2 3 points, edges, faces | Click, Alt+click = loop | Right click = menu | G R S E | Tab = back to objects | F3 find",
+    select = "1 2 3 points, edges, faces | Click, Alt+click = loop | Right click = menu | G R S E | Tab = back to objects | " .. X.K.find .. " find",
     move = "Drag moves what is selected | X Y Z lock an axis | Ctrl = no snap | Right drag orbits",
     rotate = "Drag rotates what is selected | X Y Z choose the axis | Right drag orbits",
     scale = "Drag scales what is selected | X Y Z = one axis | Right drag orbits",
@@ -7410,7 +7482,10 @@ function X.menuRun(m, i)
   if it.sub then X.menuOpenSub(m, i); if m.child and m.child.idx == i then m.child.sel = m.child.sel or 1 end return end
   local root = S.menu
   if not it.keep then S.menu = nil end
-  if it.action then it.action() end
+  if it.action then
+    requestPaint()   -- the menu goes away before a dialog opens
+    it.action()
+  end
   if it.keep and S and S.menu == root then
     local k = root
     while k do k.items = menuItems(k.name); k = k.child end
@@ -7582,6 +7657,7 @@ function X.findRun(i)
   table.insert(X.recent, 1, c.text)
   X.recent[7] = nil
   if c.mode and c.mode ~= S.mode then setMode(c.mode) end
+  requestPaint()   -- the list goes away before a dialog opens
   c.action()
   if S then sceneChanged() end
 end
@@ -7884,6 +7960,19 @@ end
 
 function X.drawEmpty(gc)
   local spr = app.sprite
+  -- just rendered: the new sprite lies under the panel
+  local made = X.rendered
+  if made and spr and spr.id == made.id then
+    for _, other in ipairs(app.sprites) do
+      if other.id == made.from then
+        X.drawChoices(gc, "Your sprites are ready, in this new tab", {
+          { "Show Them", "closes the panel; Show / Hide 3D Panel opens it again", function() Panel.close() end },
+          { "Back to the Model", "the sprites stay open in their tab", function() app.sprite = other end },
+        })
+        return
+      end
+    end
+  end
   local rows = { { "New 3D Model...", "a new sprite with a shape on it, ready to model and paint", function() Panel.newModelDialog() end } }
   if spr then
     local name = app.fs.fileTitle(spr.filename or "")
@@ -7907,7 +7996,7 @@ X.STEPS = {
   { "edit", "Change its form in Edit Mode (Tab)", function() setMode("edit") end },
   { "paint", "Paint on it in Paint mode", function() setMode("paint") end },
   { "render", "Turn it into game sprites (F12)", function() X.renderSprites() end },
-  { "find", "Looking for something? F3 finds any command", function() X.openFind() end },
+  { "find", "Looking for something? " .. X.K.find .. " finds any command", function() X.openFind() end },
 }
 
 function X.drawSteps(gc)
@@ -7916,7 +8005,6 @@ function X.drawSteps(gc)
   S.stepObjects = S.stepObjects or #S.mesh.objects
   if #S.mesh.objects > S.stepObjects then X.stepDone("add") end
   if S.mode == "edit" then X.stepDone("edit") end
-  if S.stroke then X.stepDone("paint") end
   if prefs.bake_views then X.stepDone("render") end
   local done = prefs.steps or {}
   local left = 0
@@ -9485,7 +9573,7 @@ local function onKeyDown(ev)
       local kind = k == "g" and "grab" or k == "r" and "rotate" or "scale"
       if kind ~= m.kind then X.switchModal(kind) end
     else handled = not modKey and not ctrl end
-  elseif k == "f3" or (ctrl and k == "f") then X.openFind()
+  elseif k == "f3" or (ctrl and k == "f") or (k == "slash" and not ctrl) or k == "numpaddivide" then X.openFind()
   elseif k == "f1" then X.openHelp()
   elseif ctrl and k == "z" then if shift then redo() else undo() end
   elseif ctrl and k == "y" then redo()
@@ -9511,7 +9599,7 @@ local function onKeyDown(ev)
     elseif k == "u" then S.paintTool = shift and "ellipse" or "rect"
     elseif k == "r" then S.paintTool = "blur"
     elseif k == "b" and shift then S.paintTool = "spray"
-    elseif k == "x" and shift then X.toggleMirror()
+    elseif (k == "x" or k == "m") and shift then X.toggleMirror()
     elseif k == "m" then X.togglePaintMask()
     elseif k == "bracketleft" then X.setBrushSize(S.brush - 1)
     elseif k == "bracketright" then X.setBrushSize(S.brush + 1)
@@ -9526,8 +9614,8 @@ local function onKeyDown(ev)
     elseif k == "s" then startModal("scale", { label = "Scale" })
     elseif k == "w" then setTool("select")
     elseif k == "d" and (shift or ctrl) then opDuplicate()
-    elseif k == "x" and shift then X.toggleMirror()
-    elseif ctrl and S.mode == "edit" and (k == "equal" or k == "numpadadd" or ev.key == "+") then X.growSel()
+    elseif (k == "x" or k == "m") and shift then X.toggleMirror()
+    elseif ctrl and S.mode == "edit" and (k == "equal" or k == "numpadadd" or ev.key == "+" or ev.key == "=") then X.growSel()
     elseif ctrl and S.mode == "edit" and (k == "minus" or k == "numpadsubtract" or ev.key == "-") then X.growSel(true)
     elseif ctrl and S.mode == "edit" and (k == "x" or k == "delete" or k == "backspace") then X.opDissolve()
     elseif k == "minus" then X.setGrid(-1)
@@ -9541,7 +9629,7 @@ local function onKeyDown(ev)
     elseif k == "n" then opFlip()
     elseif k == "z" then S.xray = not S.xray; sceneChanged()
     elseif S.mode == "object" then
-      if k == "i" and alt then X.deleteKey(false)
+      if k == "i" and (alt or shift) then X.deleteKey(false)
       elseif k == "i" then X.insertKey()
       elseif k == "a" and alt then X.togglePlay()
       elseif k == "n" and alt then X.newFrame()
@@ -9574,6 +9662,9 @@ local function onKeyDown(ev)
     end
   end
   -- keys we use never reach Aseprite's own shortcuts (or close the panel)
+  -- nor do letters we do not use, outside Paint: Aseprite would switch its tool
+  -- and take the keyboard away from the panel
+  if not handled and S and S.mesh and S.mode ~= "paint" and not ctrl and k:match("^%w$") then handled = true end
   if handled then pcall(function() ev:stopPropagation() end) end
   if S then requestPaint() end
 end

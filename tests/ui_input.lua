@@ -98,6 +98,18 @@ key("F3"); check(S.find.list[1].c.text=="Spray", "last command comes first"); pa
 T.setMode("object"); key("F3"); key("KeyZ"); key("KeyQ"); key("KeyQ"); key("Enter"); check(S.find, "Enter with no match does nothing"); paint("in_find_none"); key("Escape")
 local other; for _, c in ipairs(T.X.commands()) do if c.text:find("Bevel",1,true) then other = c end end
 check(other and other.mode=="edit" and S.mode=="object", "commands know their mode; the mode is kept")
+-- keys that do arrive on a Mac
+key("Slash"); check(S.find, "/ opens the search"); key("Escape")
+for _, m in ipairs({ "object", "edit", "paint" }) do
+  T.setMode(m); local was = S.mirror
+  key("KeyM", {shiftKey=true}); check(S.mirror ~= was, "Shift+M toggles Mirror X in "..m); key("KeyM", {shiftKey=true})
+end
+T.setMode("object")
+do
+  local stopped = false
+  T.key({ code="KeyQ", stopPropagation=function() stopped = true end })
+  check(stopped, "a letter without a command does not reach Aseprite")
+end
 T.openMenu("view", 100, 22); key("KeyB"); check(S.find and S.find.q=="b" and not S.menu, "typing in a menu searches"); key("Escape")
 
 -- right click
