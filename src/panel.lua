@@ -3013,8 +3013,9 @@ local function clickSelect(lx, ly, shift)
   sceneChanged()
 end
 
--- Alt+click: edge loop (vertex / edge mode) or face loop (face mode)
-local function loopSelect(lx, ly, shift)
+-- Alt+click: edge loop (vertex / edge mode) or face loop (face mode);
+-- Ctrl+Alt+click: the ring of edges side by side
+local function loopSelect(lx, ly, shift, ring)
   local key = pickEdge(lx, ly, 14)
   if not key then return end
   local sel = S.sel
@@ -3024,7 +3025,7 @@ local function loopSelect(lx, ly, shift)
     local _, faces = M.edgeRing(S.mesh, key, filter)
     for fi in pairs(faces) do sel.faces[fi] = true end
   else
-    local loop = M.edgeLoop(S.mesh, key, filter)
+    local loop = ring and M.edgeRing(S.mesh, key, filter) or M.edgeLoop(S.mesh, key, filter)
     for k in pairs(loop) do
       if sel.mode == "edge" then sel.edges[k] = true
       else local a, b = M.edgeVerts(k); sel.verts[a] = true; sel.verts[b] = true end
@@ -3192,6 +3193,20 @@ local function transformSet()
   return M.selectedVerts(S.mesh, S.sel)
 end
 
+-- the average direction of the selected faces, or of the faces around the
+-- selected vertices (nil in Object Mode or when they cancel out)
+function X.selNormal()
+  if S.mode ~= "edit" then return nil end
+  local vs, s = M.selectedVerts(S.mesh, S.sel), { 0, 0, 0 }
+  for fi, f in ipairs(S.mesh.faces) do
+    local use = false
+    if S.sel.mode == "face" then use = S.sel.faces[fi]
+    elseif f.o == S.active then for _, vi in ipairs(f.v) do if vs[vi] then use = true break end end end
+    if use then s = V3.add(s, M.faceNormal(S.mesh, f)) end
+  end
+  return V3.len(s) > 1e-3 and V3.norm(s) or nil
+end
+
 local function startModal(kind, opts)
   opts = opts or {}
   if not S.mesh then return false end
@@ -3219,14 +3234,16 @@ local function startModal(kind, opts)
       if not set[vi] then set[vi] = true; local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
     end
   end
-  -- mirror X: the twins of moved vertices follow, mirrored
-  local twins
+  -- mirror X: the twins of moved vertices follow, mirrored (with both sides
+  -- selected the +X side leads); vertices in the middle stay in the middle
+  local twins, middle
   if S.mirror and S.mode == "edit" and S.active and kind ~= "inset" then
-    twins = {}
+    twins, middle = {}, {}
     local map = M.mirrorMap(S.mesh, M.objectVerts(S.mesh, { [S.active] = true }), 1)
     for vi in pairs(set) do
       local t = map[vi]
-      if t and t ~= vi and not set[t] then twins[vi] = t end
+      if t == vi then middle[vi] = true
+      elseif t and (not set[t] or orig[vi][1] > 0) then twins[vi] = t end
     end
   end
   local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
@@ -3238,7 +3255,8 @@ local function startModal(kind, opts)
     csx = (csx or S.B.w / 2) * ps, csy = (csy or S.B.h / 2) * ps, cz = cz or S.cam.dist,
     sx = mx, sy = my, -- all in viewport UI coordinates
     backup = opts.backup, label = opts.label or kind, drag = opts.drag,
-    axis = opts.axis, axisName = opts.axisName, twins = twins, anim = anim,
+    axis = opts.axis, axisName = opts.axisName, twins = twins, middle = middle, anim = anim,
+    normal = opts.axisName == "normal" and opts.axis or X.selNormal(),
   }
   if twins then
     for _, t in pairs(twins) do local v = S.mesh.verts[t]; S.modal.orig[t] = S.modal.orig[t] or { v[1], v[2], v[3] } end
@@ -3260,20 +3278,68 @@ local function rotateAround(p, c, k, ang)
   })
 end
 
+-- the vertex under the mouse that a move with vertex snap (V) jumps to
+function X.snapTarget(lx, ly)
+  local m, ps = S.modal, S.ps
+  local allow, hid = {}, hiddenSet()
+  for _, f in ipairs(S.mesh.faces) do
+    if not hid[f.o] then for _, vi in ipairs(f.v) do if not m.orig[vi] then allow[vi] = true end end end
+  end
+  local r = max(3, 14 / ps)
+  -- the moving part may cover the target, so a hidden vertex is the second choice
+  return R.pickVertex(S.B, S.V, S.mesh, lx / ps, ly / ps, r, false, allow)
+    or R.pickVertex(S.B, S.V, S.mesh, lx / ps, ly / ps, r, true, allow)
+end
+
+-- a number the way people write it: 5, 2.5, -3
+function X.numText(v)
+  local t = string.format("%.2f", v):gsub("0+$", ""):gsub("%.$", "")
+  return t == "-0" and "0" or t
+end
+
 local function updateModal(lx, ly, ctrl)
   local m = S.modal
   if not m then return end
-  local V = S.V
+  local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
   local ps = S.ps
+  m.ctrl = ctrl == true
   local snap = S.snap ~= (ctrl == true)
   local mesh = S.mesh
   local step = S.gridStep or 1
   local function snapv(x) return floor(x / step + 0.5) * step end
+  local typed = m.num and (tonumber(m.num) or 0) or nil
+  local where = m.plane and (m.plane == "x" and " in the YZ plane" or m.plane == "y" and " in the XZ plane (flat)" or " in the XY plane")
+    or m.axisName and (" along " .. (m.axisName == "normal" and "normal" or m.axisName:upper())) or ""
+  local function moves(vi) return not (m.twinOf and m.twinOf[vi]) end
+  m.target = nil
 
   if m.kind == "grab" then
     local dx, dy = (lx - m.sx) / ps, (ly - m.sy) / ps   -- buffer pixels
     local move
-    if m.axis then
+    local axis = m.axis
+    if typed then
+      -- without an axis a typed number goes along X, like in Blender
+      axis = axis or (m.plane == "x" and AXES.y or AXES.x)
+      if not m.axis then where = " along " .. (m.plane == "x" and "Y" or "X") end
+      move = V3.scale(axis, typed)
+    elseif m.vsnap then
+      local t = X.snapTarget(lx, ly)
+      if t then
+        -- the moved vertex that was closest to the target on screen at the start
+        if not m.from then
+          local bd = math.huge
+          for vi, o in pairs(m.orig) do
+            local sx, sy = R.project(V, o)
+            local d = sx and moves(vi) and (sx * ps - m.sx)^2 + (sy * ps - m.sy)^2 or math.huge
+            if d < bd or not m.from then m.from, bd = vi, d end
+          end
+        end
+        move = V3.sub(mesh.verts[t], m.orig[m.from])
+        if m.axis then move = V3.scale(m.axis, V3.dot(move, m.axis)) end
+        if m.plane then move = V3.sub(move, V3.scale(AXES[m.plane], V3.dot(move, AXES[m.plane]))) end
+        m.target = { mesh.verts[t][1], mesh.verts[t][2], mesh.verts[t][3] }
+      else move = { 0, 0, 0 } end
+    elseif m.axis then
       local p0x, p0y = R.project(V, m.center)
       local p1x, p1y = R.project(V, V3.add(m.center, m.axis))
       if not p0x or not p1x then return end
@@ -3282,41 +3348,78 @@ local function updateModal(lx, ly, ctrl)
       local t = l2 > 1e-6 and (dx*ax + dy*ay) / l2 or 0
       if snap then t = snapv(t) end
       move = V3.scale(m.axis, t)
+    elseif m.plane then
+      -- both directions of the plane at once: solve for the two distances
+      local A = m.plane == "x" and AXES.y or AXES.x
+      local B = m.plane == "z" and AXES.y or AXES.z
+      local p0x, p0y = R.project(V, m.center)
+      local ax, ay = R.project(V, V3.add(m.center, A))
+      local bx, by = R.project(V, V3.add(m.center, B))
+      if not p0x or not ax or not bx then return end
+      ax, ay, bx, by = ax - p0x, ay - p0y, bx - p0x, by - p0y
+      local det = ax * by - bx * ay
+      local a, b
+      if abs(det) > 0.02 * (ax*ax + ay*ay + bx*bx + by*by) then
+        a, b = (dx * by - bx * dy) / det, (ax * dy - dx * ay) / det
+      else -- seen from the side: only the direction that can be seen
+        local la, lb = ax*ax + ay*ay, bx*bx + by*by
+        a = la >= lb and la > 1e-6 and (dx*ax + dy*ay) / la or 0
+        b = lb > la and (dx*bx + dy*by) / lb or 0
+      end
+      if snap then a, b = snapv(a), snapv(b) end
+      move = V3.add(V3.scale(A, a), V3.scale(B, b))
     else
       local upp = R.unitsPerPixel(V, m.cz)
       move = V3.add(V3.scale(V.r, dx * upp), V3.scale(V.u, -dy * upp))
       if snap then move = { snapv(move[1]), snapv(move[2]), snapv(move[3]) } end
     end
-    for vi, o in pairs(m.orig) do if not (m.twinOf and m.twinOf[vi]) then mesh.verts[vi] = V3.add(o, move) end end
+    for vi, o in pairs(m.orig) do if moves(vi) then mesh.verts[vi] = V3.add(o, move) end end
     m.op = { kind = "grab", move = move }
-    m.info = string.format("D: %.1f  %.1f  %.1f", move[1], move[2], move[3])
+    if axis then m.info = "Move " .. X.numText(V3.dot(move, axis)) .. " px" .. where
+    else m.info = string.format("Move X %s  Y %s  Z %s", X.numText(move[1]), X.numText(move[2]), X.numText(move[3])) .. where end
+    if m.vsnap then m.info = m.info .. (m.target and "  > vertex" or "  > point at a vertex") end
 
   elseif m.kind == "rotate" then
     local ang = math.atan(ly - m.csy, lx - m.csx) - math.atan(m.sy - m.csy, m.sx - m.csx)
     local axis = m.axis or V.f
     if m.axis and V3.dot(axis, V.f) < 0 then ang = -ang end
     if snap then local st = math.rad(15); ang = floor(ang / st + 0.5) * st end
-    for vi, o in pairs(m.orig) do if not (m.twinOf and m.twinOf[vi]) then mesh.verts[vi] = rotateAround(o, m.center, axis, ang) end end
+    if ang > math.pi + 1e-6 then ang = ang - 2 * math.pi elseif ang < -math.pi - 1e-6 then ang = ang + 2 * math.pi end
+    if typed then ang = math.rad(typed) end
+    for vi, o in pairs(m.orig) do if moves(vi) then mesh.verts[vi] = rotateAround(o, m.center, axis, ang) end end
     m.op = { kind = "rotate", axis = axis, ang = ang, center = m.center }
-    m.info = string.format("Rotation: %d deg", floor(math.deg(ang) + 0.5))
+    m.info = "Rotate " .. X.numText(math.deg(ang)) .. " deg" .. where:gsub("along", "around")
 
   elseif m.kind == "scale" then
     local d0 = math.sqrt((m.sx - m.csx)^2 + (m.sy - m.csy)^2)
     local d1 = math.sqrt((lx - m.csx)^2 + (ly - m.csy)^2)
     local s = d0 > 2 and d1 / d0 or 1
-    if snap then s = floor(s * 4 + 0.5) / 4 end
+    -- the directions that change, and the biggest size along them
+    local dirs = m.axis and { m.axis } or {}
+    if not m.axis then for _, n in ipairs({ "x", "y", "z" }) do if n ~= m.plane then dirs[#dirs+1] = AXES[n] end end end
+    local size = 0
+    for _, d in ipairs(dirs) do
+      local lo, hi = math.huge, -math.huge
+      for vi in pairs(m.set) do local t = V3.dot(m.orig[vi], d); lo, hi = min(lo, t), max(hi, t) end
+      size = max(size, hi - lo)
+    end
+    if typed then s = typed
+    elseif snap then
+      -- so that the result is a whole number of pixels wide
+      if size > 1e-6 then s = max(size >= step and step or 0, snapv(s * size)) / size else s = floor(s * 4 + 0.5) / 4 end
+    end
     for vi, o in pairs(m.orig) do
-     if not (m.twinOf and m.twinOf[vi]) then
+     if moves(vi) then
+      local d = V3.sub(o, m.center)
       local p = { o[1], o[2], o[3] }
-      for k = 1, 3 do
-        if not (m.axis and m.axis[k] == 0) then p[k] = m.center[k] + (o[k] - m.center[k]) * s end
-      end
+      for _, a in ipairs(dirs) do p = V3.add(p, V3.scale(a, V3.dot(d, a) * (s - 1))) end
       mesh.verts[vi] = p
      end
     end
-    m.info = string.format("Scale: %.2f", s)
+    m.info = "Scale " .. X.numText(s) .. "  (" .. X.numText(size * abs(s)) .. " px)" .. where
     local sv = { s, s, s }
     if m.axis then for k = 1, 3 do if m.axis[k] == 0 then sv[k] = 1 end end end
+    if m.plane then for k = 1, 3 do if AXES[m.plane][k] ~= 0 then sv[k] = 1 end end end
     m.op = { kind = "scale", s = sv, center = m.center }
 
   elseif m.kind == "inset" then
@@ -3326,18 +3429,15 @@ local function updateModal(lx, ly, ctrl)
     local upp = R.unitsPerPixel(V, m.cz) / ps
     local amount = max(0, (d0 - d1) * upp)
     if snap then amount = snapv(amount) end
-    for vi, r in pairs(m.rig or {}) do
-      local o = mesh.verts[r.outer]
-      local dv = V3.sub(r.center, o)
-      local dl = V3.len(dv)
-      local t = dl > 1e-6 and min(0.95, amount / dl) or 0
-      mesh.verts[vi] = V3.add(o, V3.scale(dv, t))
-    end
-    m.info = string.format("Inset: %.1f px  (move toward the center)", amount)
+    if typed then amount = max(0, typed) end
+    m.amount = M.insetWidth(mesh, m.rig or {}, amount)
+    m.info = "Inset " .. X.numText(m.amount) .. " px" .. (typed and "" or "  (move toward the center)")
   end
   if m.anim and m.op then X.previewModal(m) end
+  if m.num then m.info = m.info .. "   typed: " .. m.num .. "_" end
   -- mirror twins follow
   if m.twins then
+    for vi in pairs(m.middle) do mesh.verts[vi][1] = m.orig[vi][1] end
     for vi, t in pairs(m.twins) do
       local p = mesh.verts[vi]
       mesh.verts[t] = { -p[1], p[2], p[3] }
@@ -3376,19 +3476,42 @@ function X.resizedFaces(m)
   return out
 end
 
-local function confirmModal()
+-- applies the current mouse / typed number again (after a key)
+function X.refreshModal()
   local m = S.modal
   if not m then return end
+  updateModal(S.mouse and S.mouse.lx or m.sx, S.mouse and S.mouse.ly or m.sy, m.ctrl)
+end
+
+-- typing a number during G / R / S / E / I / edge slide; returns true when used
+function X.typeNumber(m, k, key)
+  local c = k:match("^num(%d)$") or k:match("^(%d)$")
+  local n = m.num or ""
+  if c then n = n .. c
+  elseif k == "period" or k == "comma" or k == "numpaddecimal" or key == "." or key == "," then
+    if n:find("%.") then return true end
+    n = n .. "."
+  elseif k == "minus" or k == "numpadsubtract" or key == "-" then
+    n = n:sub(1, 1) == "-" and n:sub(2) or "-" .. n
+  elseif k == "backspace" then
+    if not m.num then return true end
+    n = n:sub(1, -2)
+  else return false end
+  m.num = n ~= "" and n or nil
+  return true
+end
+
+-- G, R or S pressed during another one: start over from where it began
+function X.switchModal(kind)
+  local m = S.modal
+  if m.kind == "inset" or m.drag then return end
+  if m.anim and kind == "slide" then return end
+  if m.anim then S.mesh = m.anim.rest
+  else for vi, o in pairs(m.orig) do S.mesh.verts[vi] = { o[1], o[2], o[3] } end end
   S.modal = nil
-  if m.anim then
-    X.finishAnimModal(m)
-    sceneChanged()
-    return
-  end
-  if m.rings then M.insetUVs(S.mesh, m.rings) end
-  S.refit = X.resizedFaces(m)
-  commitMesh(m.label)
-  say(nil)
+  if kind == "slide" then X.startSlide(); return end
+  local label = m.backup and m.label or ({ grab = "Move", rotate = "Rotate", scale = "Scale" })[kind]
+  if startModal(kind, { backup = m.backup, label = label, dupKeys = m.anim and m.anim.dupKeys }) then X.refreshModal() end
 end
 
 local function cancelModal()
@@ -3409,12 +3532,135 @@ local function cancelModal()
   sceneChanged()
 end
 
-local function setModalAxis(name)
+local function confirmModal()
   local m = S.modal
   if not m then return end
-  if m.axisName == name then m.axis, m.axisName = nil, nil
-  else m.axis, m.axisName = AXES[name], name end
-  if S.mouse then updateModal(S.mouse.lx, S.mouse.ly) end
+  if not m.anim then
+    -- nothing moved: no undo step, and no walls without height
+    local still = true
+    for vi, o in pairs(m.orig) do
+      local p = S.mesh.verts[vi]
+      if abs(p[1] - o[1]) + abs(p[2] - o[2]) + abs(p[3] - o[3]) > 1e-9 then still = false break end
+    end
+    if m.kind == "inset" then still = (m.amount or 0) <= 0 end
+    if still and (not m.backup or m.label == "Extrude" or m.label == "Inset") then
+      cancelModal()
+      say(m.backup and (m.label .. ": no distance, nothing added") or nil)
+      return
+    end
+  end
+  if m.anim and not m.anim.commit and m.op then
+    -- the same for a pose
+    local o, still = m.op, false
+    if o.kind == "grab" then still = V3.len(o.move) < 1e-9
+    elseif o.kind == "rotate" then still = abs(o.ang) < 1e-9
+    elseif o.kind == "scale" then still = abs(o.s[1] - 1) + abs(o.s[2] - 1) + abs(o.s[3] - 1) < 1e-9 end
+    if still then cancelModal(); say(nil); return end
+  end
+  S.modal = nil
+  if m.anim then
+    X.finishAnimModal(m)
+    sceneChanged()
+    return
+  end
+  if m.kind ~= "inset" then S.refit = X.resizedFaces(m) end
+  commitMesh(m.label)
+  say(nil)
+end
+
+-- X / Y / Z: along that axis; again: along the selection's normal (Edit Mode);
+-- again: free. With Shift: the plane without that axis.
+local function setModalAxis(name, plane)
+  local m = S.modal
+  if not m or m.kind == "inset" then return end
+  if plane and m.kind ~= "rotate" then
+    m.axis, m.axisName, m.lastAxis = nil, nil, nil
+    m.plane = m.plane ~= name and name or nil
+  else
+    m.plane = nil
+    if m.axisName == name and m.normal then
+      m.axis, m.axisName, m.lastAxis = m.normal, "normal", name
+    elseif m.axisName == name or (m.axisName == "normal" and m.lastAxis == name) then
+      m.axis, m.axisName, m.lastAxis = nil, nil, nil
+    else m.axis, m.axisName, m.lastAxis = AXES[name], name, nil end
+  end
+  X.refreshModal()
+end
+
+-------------------------------------------------------------------------------
+-- edge slide (G G): the selected edges move along their neighbours
+-------------------------------------------------------------------------------
+function X.startSlide()
+  if S.mode ~= "edit" or not S.active then return end
+  local keys = {}
+  if S.sel.mode == "edge" then for k in pairs(S.sel.edges) do keys[k] = true end
+  else
+    local vs = M.selectedVerts(S.mesh, S.sel)
+    for _, k in ipairs(M.edgeList(S.mesh, activeFilter())) do
+      local a, b = M.edgeVerts(k)
+      if vs[a] and vs[b] then keys[k] = true end
+    end
+  end
+  local rig, why = M.slideRig(S.mesh, keys, activeFilter())
+  if not rig then say("Edge Slide: " .. why); return end
+  -- the vertex closest to the mouse decides how far
+  local ps, V = S.ps, S.V or R.setup(S.cam, S.B.w, S.B.h)
+  local mx, my = S.mouse and S.mouse.lx or 0, S.mouse and S.mouse.ly or 0
+  local sl = { rig = rig, backup = M.copy(S.mesh), x0 = mx, y0 = my, t = 0, dirs = {} }
+  local bd = math.huge
+  for _, it in pairs(rig.items) do
+    local sx, sy = R.project(V, it.p)
+    if sx and (it[1] or it[2]) then
+      local d = (sx * ps - mx)^2 + (sy * ps - my)^2
+      if d < bd then
+        bd = d
+        sl.dirs = {}
+        for side = 1, 2 do
+          local g = it[side]
+          local gx, gy
+          if g then gx, gy = R.project(V, g.p) end
+          if gx then sl.dirs[side] = { (gx - sx) * ps, (gy - sy) * ps, V3.len(V3.sub(g.p, it.p)) } end
+        end
+      end
+    end
+  end
+  S.slide = sl
+  say("Edge Slide: move the mouse or type pixels, click to place it (Ctrl = free, Esc cancels)")
+  X.slideEdges(mx, my, false)
+end
+
+function X.slideEdges(lx, ly, ctrl)
+  local sl = S.slide
+  sl.ctrl = ctrl
+  local side, t, l = 1, 0, 0
+  if sl.num then
+    local v = tonumber(sl.num) or 0
+    side = v < 0 and 2 or 1
+    if not sl.rig.can[side] then side = 3 - side end
+    M.slideTo(S.mesh, sl.rig, side == 1 and 1 or -1, abs(v))
+    sl.t = v
+    S.modalInfo = "Edge Slide " .. X.numText(abs(v)) .. " px   typed: " .. sl.num .. "_"
+  else
+    for s = 1, 2 do
+      local d = sl.dirs[s]
+      local l2 = d and d[1]^2 + d[2]^2 or 0
+      if l2 > 1 then
+        local u = ((lx - sl.x0) * d[1] + (ly - sl.y0) * d[2]) / l2
+        if u > t then side, t, l = s, u, d[3] end
+      end
+    end
+    t = min(t, 0.98)
+    local px
+    if S.snap ~= (ctrl == true) and l > 0 then
+      local step = S.gridStep or 1
+      px = min(floor(t * l / step + 0.5) * step, max(0, ceil(l) - 1))
+      t = px / l
+    end
+    sl.t = t
+    M.slideTo(S.mesh, sl.rig, side == 1 and t or -t, px)
+    S.modalInfo = "Edge Slide " .. X.numText(t * l) .. " px"
+  end
+  sceneChanged()
 end
 
 -------------------------------------------------------------------------------
@@ -3632,6 +3878,11 @@ local function opAddPrimitive(kind, params, place)
   for _, q in ipairs(params.profile or {}) do lr = max(lr, q[1] * 2 * (params.wpct or 100) / 100) end
   place = place or newPlacement(max(params.w or 0, params.d or 0, (params.r or 0) * 2, ((params.R or 0) + (params.tube or 0)) * 2, lr, 1))
   local added = M.addPrimitive(mesh, kind, S.primSize, oi, place, params)
+  if #added == 0 then
+    if S.mode ~= "edit" or not S.mesh.objects[S.active] or oi ~= S.active then table.remove(mesh.objects, oi) end
+    say("Nothing to spin: the outline needs a point away from the axis")
+    return
+  end
   if S.mode == "edit" then
     S.active = oi
     S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
@@ -3848,7 +4099,7 @@ local function opExtrude(drag)
     local nsel, dir = M.extrude(S.mesh, sel)
     if not nsel then return end
     sel.faces = nsel
-    opts.backup, opts.axis, opts.axisName = backup, dir, "normal"
+    opts.backup, opts.axis, opts.axisName = backup, dir, dir and "normal" or nil
   else
     local keys = sel.mode == "edge" and sel.edges or edgesFromVerts(sel.verts)
     if next(keys) == nil then say("Select edges (or two connected vertices) to extrude"); return end
@@ -3966,9 +4217,9 @@ end
 local function opMakeFace()
   if not needActive() or S.mode ~= "edit" then return end
   local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
-  if M.makeFace(S.mesh, M.selectedVerts(S.mesh, S.sel), V.f, S.active) then
-    commitMesh("Make face")
-  else say("Select 3+ vertices (or 2 edges) to make a face") end
+  local ok, why = M.makeFace(S.mesh, M.selectedVerts(S.mesh, S.sel), V.f, S.active)
+  if ok then commitMesh("Make face")
+  else say(why or "Select 3+ vertices (or 2 edges) to make a face") end
 end
 
 local function opFlip()
@@ -4974,6 +5225,7 @@ end
 
 function X.slideMove(lx, ly, ctrl)
   local sl = S.slide
+  if sl.rig then X.slideEdges(lx, ly, ctrl); return end
   local d2 = sl.dx * sl.dx + sl.dy * sl.dy
   local t = 0.5
   if d2 > 1 then t = 0.5 + ((lx - sl.x0) * sl.dx + (ly - sl.y0) * sl.dy) / d2 end
@@ -4998,6 +5250,17 @@ function X.slideEnd(keep)
   local sl = S.slide
   S.slide = nil
   S.modalInfo = nil
+  if sl.rig then
+    if not keep or sl.t == 0 then
+      S.mesh = sl.backup
+      say(keep and "Edge Slide: not moved" or "Cancelled")
+      sceneChanged()
+      return
+    end
+    commitMesh("Edge slide")
+    say("Edge slide - painted pixels stay where they were")
+    return
+  end
   if not keep then
     S.mesh = M.copy(sl.backup)
     S.sel.edges = M.loopCut(S.mesh, sl.key, sl.filter, 1, 0.5) or {}
@@ -5031,16 +5294,16 @@ function X.opInset()
   local faces = X.selectedFaces()
   if next(faces) == nil then say("Select faces to inset"); return end
   local backup = M.copy(S.mesh)
-  local inner, rig, rings = M.inset(S.mesh, faces)
+  local inner, rig = M.inset(S.mesh, faces)
   setSelMode("face")
   S.sel.faces = inner
   startModal("inset", { backup = backup, label = "Inset" })
-  if S.modal then S.modal.rig, S.modal.rings = rig, rings end
+  if S.modal then S.modal.rig = rig; X.refreshModal() end
 end
 
 -- Bevel (Ctrl+B): selected edges (or the edges of selected faces / between
 -- selected vertices) get a flat strip; width changes in the box bottom left
-function X.opBevel(width, selCopy)
+function X.opBevel(width, selCopy, segs)
   if not needActive() then return end
   if S.mode ~= "edit" then say("Bevel works in Edit Mode (Tab)"); return end
   local sel = selCopy or S.sel
@@ -5065,9 +5328,10 @@ function X.opBevel(width, selCopy)
   for k in pairs(sel.faces) do saved.faces[k] = true end
   width = width or S.bevelWidth or 2
   local before = M.copy(S.mesh)
-  local added, used = M.bevel(S.mesh, keys, width, activeFilter())
+  segs = segs or S.bevelSegs or 1
+  local added, used = M.bevel(S.mesh, keys, width, activeFilter(), segs)
   if not added then say("Nothing to bevel there (edges need a face on both sides)"); return end
-  S.bevelWidth = width
+  S.bevelWidth, S.bevelSegs = width, segs
   setSelMode("face")
   S.sel.faces = added
   S.sel.verts, S.sel.edges = {}, {}
@@ -5075,12 +5339,12 @@ function X.opBevel(width, selCopy)
   S.fillFrom = { mesh = before, obj = S.active, faces = added }
   local ok = commitMesh("Bevel")
   if ok then
-    S.adjust = { title = "Adjust Bevel", specs = { { "w", "Width (px)", 0.5, 64, 0.5 } }, params = { w = width },
-      rev = S.rev, mode = "edit", redo = function(params) X.opBevel(params.w, saved) end }
+    S.adjust = { title = "Adjust Bevel", specs = { { "w", "Width (px)", 0.5, 64, 0.5 }, { "segs", "Segments", 1, 6 } },
+      params = { w = width, segs = segs }, rev = S.rev, mode = "edit", redo = function(params) X.opBevel(params.w, saved, params.segs) end }
     if used and used < width - 1e-6 then
       say(string.format("Bevel %.1f px (limited by short edges)", used))
     else
-      say("Bevel - change the width bottom left (wheel over the number)")
+      say("Bevel - width and segments (2+ = round) bottom left")
     end
   end
 end
@@ -5109,6 +5373,7 @@ end
 function X.opSymmetrize()
   if not needActive() then return end
   local n = M.symmetrize(S.mesh, S.active, 1)
+  if not n then say("Nothing on the +X side to mirror"); return end
   S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
   local remap = M.pruneObjects(S.mesh)
   fixActiveAfterRemap(remap)
@@ -5121,6 +5386,177 @@ function X.togglePaintMask()
   if not S.paintMask then say("Every face takes paint")
   elseif next(S.sel.faces) then say("Only the faces selected in Edit Mode take paint")
   else say("Paint mask is on: select faces in Edit Mode (3) to use it") end
+end
+
+-------------------------------------------------------------------------------
+-- more modeling operations (v0.8)
+-------------------------------------------------------------------------------
+-- the selection as it is now, for operations that can be adjusted later
+function X.copySel()
+  local s = { mode = S.sel.mode, obj = S.sel.obj, verts = {}, edges = {}, faces = {} }
+  for _, k in ipairs({ "verts", "edges", "faces" }) do for i in pairs(S.sel[k]) do s[k][i] = true end end
+  return s
+end
+
+function X.setSel(mode, set)
+  S.sel.mode = mode
+  S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
+  if set then S.sel[mode == "vert" and "verts" or mode == "edge" and "edges" or "faces"] = set end
+  sceneChanged()
+end
+
+-- the box bottom left: specs = { { key, label, min, max, step }, ... };
+-- redo(params) runs the operation again on the model as it was before
+function X.showAdjust(title, specs, params, redo)
+  S.adjust = { title = title, specs = specs, params = params, rev = S.rev, mode = S.mode, redo = redo }
+end
+
+function X.editReady(name)
+  if not needActive() then return false end
+  if S.mode ~= "edit" then say(name .. " works in Edit Mode (Tab)"); return false end
+  return true
+end
+
+-- the selected edges (vertex / face mode: the edges between / around them)
+function X.selectedEdges()
+  local keys = {}
+  if S.sel.mode == "edge" then for k in pairs(S.sel.edges) do keys[k] = true end
+  elseif S.sel.mode == "vert" then keys = edgesFromVerts(S.sel.verts)
+  else
+    for fi in pairs(S.sel.faces) do
+      local f = S.mesh.faces[fi]
+      if f then for k = 1, #f.v do keys[M.ekey(f.v[k], f.v[k % #f.v + 1])] = true end end
+    end
+  end
+  return keys
+end
+
+function X.opBridge(params, saved)
+  if saved then S.sel = saved end
+  if not X.editReady("Bridge") then return end
+  params = params or { segs = 1, twist = 0 }
+  saved = X.copySel()
+  local sel = S.sel.mode == "face" and S.sel or { mode = "edge", edges = X.selectedEdges() }
+  local added, why = M.bridge(S.mesh, sel, activeFilter(), params)
+  if not added then say("Bridge: " .. why); return end
+  X.setSel("face", added)
+  if commitMesh("Bridge") then
+    say("Bridge - change it bottom left")
+    X.showAdjust("Adjust Bridge", { { "segs", "Segments", 1, 16 }, { "twist", "Twist", -32, 32 } }, params,
+      function(p) X.opBridge(p, saved) end)
+  end
+end
+
+-- Ctrl+X: removes edges / vertices but keeps the surface (faces: joins them)
+function X.opDissolve()
+  if not X.editReady("Dissolve") then return end
+  local sel, mode = S.sel, S.sel.mode
+  local n, out
+  if mode == "vert" then
+    if not next(sel.verts) then say("Select vertices to dissolve"); return end
+    n, out = M.dissolveVerts(S.mesh, sel.verts, activeFilter())
+  else
+    local keys = {}
+    if mode == "edge" then keys = sel.edges
+    else
+      for key, fs in pairs((M.topology(S.mesh, activeFilter()))) do
+        if #fs == 2 and sel.faces[fs[1]] and sel.faces[fs[2]] then keys[key] = true end
+      end
+    end
+    if not next(keys) then say(mode == "edge" and "Select edges to dissolve" or "Select two or more faces that touch"); return end
+    n, out = M.dissolve(S.mesh, keys, activeFilter())
+  end
+  if n == 0 then say("Those cannot be dissolved into one clean face"); return end
+  X.setSel(mode, mode == "face" and out or nil)
+  commitMesh("Dissolve")
+  say("Dissolved")
+end
+
+function X.opConnect()
+  if not X.editReady("Connect") then return end
+  if S.sel.mode ~= "vert" then say("Connect: select two vertices (1), then press J"); return end
+  local new, why = M.connect(S.mesh, S.sel.verts, activeFilter())
+  if not new then say(why); return end
+  commitMesh("Connect vertices")
+  say("Connected - painted pixels stay where they were")
+end
+
+-- the faces an operation works on in either mode: the selected ones, or all
+-- of the active / selected objects
+function X.opFaces()
+  if S.mode == "edit" then
+    local faces = X.selectedFaces()
+    if next(faces) then return faces end
+  end
+  local objs = S.mode == "object" and S.objSel or { [S.active] = true }
+  local faces = {}
+  for fi, f in ipairs(S.mesh.faces) do if objs[f.o] then faces[fi] = true end end
+  return faces
+end
+
+function X.opSolidify(params, saved)
+  if saved then S.sel = saved end
+  if not needActive() then return end
+  params = params or { t = S.solidT or 1 }
+  saved = X.copySel()
+  local added, why = M.solidify(S.mesh, X.opFaces(), params.t, S.mode == "edit" and activeFilter() or nil)
+  if not added then say(why); return end
+  S.solidT = params.t
+  if S.mode == "edit" then X.setSel("face", added) end
+  if commitMesh("Solidify") then
+    say("Solidify - change the thickness bottom left")
+    X.showAdjust("Adjust Solidify", { { "t", "Thickness (px)", 0.5, 64, 0.5 } }, params, function(p) X.opSolidify(p, saved) end)
+  end
+end
+
+function X.opArray(params, saved)
+  if saved then S.sel = saved end
+  if not needActive() then return end
+  saved = X.copySel()
+  local faces = X.opFaces()
+  if not next(faces) then say("Select something to repeat"); return end
+  if not params then
+    local vs = {}
+    for fi in pairs(faces) do for _, vi in ipairs(S.mesh.faces[fi].v) do vs[vi] = true end end
+    local mn, mx = M.bounds(S.mesh, vs)
+    params = { n = 3, x = max(1, ceil(mx[1] - mn[1] - 1e-6)), y = 0, z = 0 }
+  end
+  if count(faces) * params.n > 6000 then say("That would be more than 6000 faces"); return end
+  local added = M.array(S.mesh, faces, params.n, { params.x, params.y, params.z })
+  if S.mode == "edit" then
+    for fi in pairs(faces) do added[fi] = true end
+    X.setSel("face", added)
+  end
+  if commitMesh("Array") then
+    say("Array - count and distance bottom left. The copies share their pixels")
+    X.showAdjust("Adjust Array", { { "n", "Count", 2, 64 }, { "x", "Move X", -512, 512 }, { "y", "Move Y", -512, 512 },
+      { "z", "Move Z", -512, 512 } }, params, function(p) X.opArray(p, saved) end)
+  end
+end
+
+function X.growSel(shrink)
+  if S.mode ~= "edit" or not S.active then return end
+  local r = (shrink and M.shrinkSelection or M.growSelection)(S.mesh, S.sel, activeFilter())
+  S.sel.verts, S.sel.edges, S.sel.faces = r.verts, r.edges, r.faces
+  if S.sel.mode ~= "vert" then S.sel.verts = {} end
+  if S.sel.mode ~= "edge" then S.sel.edges = {} end
+  if S.sel.mode ~= "face" then S.sel.faces = {} end
+  sceneChanged()
+end
+
+-- every selected edge grows into its loop / ring
+function X.selLoops(ring)
+  if S.mode ~= "edit" or not S.active then return end
+  local keys = X.selectedEdges()
+  if S.sel.mode == "face" or not next(keys) then say("Select an edge first (2)"); return end
+  local out = {}
+  for k in pairs(keys) do
+    if not out[k] then
+      local set = ring and M.edgeRing(S.mesh, k, activeFilter()) or M.edgeLoop(S.mesh, k, activeFilter())
+      for e in pairs(set) do out[e] = true end
+    end
+  end
+  X.setSel("edge", out)
 end
 
 function X.toggleMirror()
@@ -5582,7 +6018,11 @@ X.HELP = {
   edit = { title = "Edit Mode",
     { "Click", "select, Shift adds, drag = box" },
     { "Alt+click", "whole loop" },
-    { "G R S then X Y Z", "move, turn, scale along one axis" },
+    { "Ctrl+Alt+click", "whole ring" },
+    { "G R S then X Y Z", "along one axis; twice = normal, Shift = plane" },
+    { "G X 5 Enter", "type exact numbers while moving" },
+    { "V while moving", "jump to the vertex under the mouse" },
+    { "G G", "slide along the edges" },
     { "Ctrl while moving", "no snapping" },
     { "Esc, right click", "cancel" },
   },
@@ -5620,10 +6060,10 @@ local TIPS = {
   edgeMode = { "Edge select", "2", "Click picks edges. Alt+click selects a whole loop. E extrudes edges into new faces." },
   faceMode = { "Face select", "3", "Click picks faces. Alt+click selects a ring of faces. E pulls the faces out." },
   select = { "Select", "W", "Click picks what is under the cursor, drag draws a selection box. Shift adds to the selection, Alt+click selects a loop." },
-  move = { "Move", "G", "Drag to move the selection. With G from the keyboard you can press X / Y / Z to lock an axis. Moves snap to whole pixels (Ctrl = free)." },
-  rotate = { "Rotate", "R", "Drag around the selection's center. Snaps to 15 degrees (Ctrl = free). X / Y / Z choose the axis." },
-  scale = { "Scale", "S", "Drag away from the center to grow, toward it to shrink. X / Y / Z scale along one axis only." },
-  extrude = { "Extrude", "E", "Pulls new geometry out of the selection: faces move out along their normal and get side walls, edges grow a new face. Drag in the view." },
+  move = { "Move", "G", "Drag to move the selection. With G from the keyboard: X / Y / Z locks an axis, Shift+X / Y / Z a plane, a typed number sets the distance (G X 5 Enter), V jumps to the vertex under the mouse, G again slides edges. Moves snap to whole pixels (Ctrl = free)." },
+  rotate = { "Rotate", "R", "Drag around the selection's center. Snaps to 15 degrees (Ctrl = free). X / Y / Z choose the axis, a typed number sets the angle (R Y 45 Enter)." },
+  scale = { "Scale", "S", "Drag away from the center to grow, toward it to shrink. X / Y / Z scale along one axis only, Shift+X / Y / Z along the other two. Snaps to whole pixel sizes (Ctrl = free), or type a factor." },
+  extrude = { "Extrude", "E", "Pulls new geometry out of the selection: faces move out along their normal and get side walls, edges grow a new face. Drag in the view, or type the distance. S right after E scales the new faces." },
   draw = { "Draw", "B", "Paints with Aseprite's foreground color and Aseprite's current brush (size, round / square, custom brushes). Ctrl+wheel or [ ] = size, Shift+click = line." },
   erase = { "Erase", "E", "Makes texture pixels transparent (shown as a checker)." },
   fill = { "Fill", "G", "Fills the same-colored area of one flat surface. Shift+click replaces that color on the whole surface, clicking a face selected in Edit Mode on all selected faces." },
@@ -5633,7 +6073,7 @@ local TIPS = {
   ellipse = { "Ellipse", "Shift+U", "Drag a pixel ellipse, as thick as the brush. Shift = circle. Brush menu: filled." },
   blur = { "Blur", "R", "Softens pixels under the brush (averages each pixel with its neighbours on the same face)." },
   spray = { "Spray", "Shift+B", "Sprinkles random pixels of the foreground color around the cursor." },
-  inset = { "Inset", "I", "Makes a smaller copy of each selected face inside it, with a ring of new faces around. Move the mouse to set the width, click to confirm." },
+  inset = { "Inset", "I", "Makes a smaller copy of each selected face inside it, with a ring of new faces around. Move the mouse or type the width in pixels, click to confirm. Painted pixels stay in place." },
   loopcut = { "Loop Cut", "Ctrl+R", "Hover an edge to see the cut, mouse wheel sets how many cuts, click to cut. A single cut then slides with the mouse (whole pixels, Ctrl = free); click again to place it. Painted pixels stay in place." },
   mirror = { "Mirror X", "Shift+X", "Symmetry across the red X axis: moving vertices moves their mirror twins, painting paints both sides." },
   magnet = { "Snap", "Ctrl inverts", "Moves snap to the grid step (- and = change it). Hold Ctrl to do the opposite of this button." },
@@ -5755,7 +6195,10 @@ local function menuItems(name)
     return {
       { text = "All / None", key = "A", action = selectAll },
       { text = "Linked", key = "L", action = selectLinked },
-      { text = "Edge Loop", key = "Alt+click", action = function() setMode("edit"); say("Alt+click an edge in the view to select its whole loop") end },
+      { text = "Grow", key = "Ctrl+=", action = function() X.growSel() end },
+      { text = "Shrink", key = "Ctrl+-", action = function() X.growSel(true) end },
+      { text = "Edge Loop", key = "Alt+click", action = function() X.selLoops() end },
+      { text = "Edge Ring", key = "Ctrl+Alt+click", action = function() X.selLoops(true) end },
       "-",
       { text = "Vertex", key = "1", check = function() return S.sel.mode == "vert" end, action = function() setSelMode("vert") end },
       { text = "Edge", key = "2", check = function() return S.sel.mode == "edge" end, action = function() setSelMode("edge") end },
@@ -5829,6 +6272,8 @@ local function menuItems(name)
       "-",
       { text = "Join", key = "Ctrl+J", action = opJoin },
       { text = "Separate Loose Parts", action = opSeparateLoose },
+      { text = "Array (repeat in a row)", action = function() X.opArray() end },
+      { text = "Solidify (thickness)", action = function() X.opSolidify() end },
       { text = "Rename", key = "F2", action = function() opRename() end },
       { text = "Flip Normals", key = "N", action = opFlip },
       "-",
@@ -5846,8 +6291,12 @@ local function menuItems(name)
       { text = "Loop Cut", key = "Ctrl+R", action = X.armLoopCut },
       { text = "Inset Faces", key = "I", action = X.opInset },
       { text = "Bevel Edges", key = "Ctrl+B", action = function() X.opBevel() end },
+      { text = "More Edge Tools...", key = "Ctrl+E", action = function() X.edgeMenu() end },
       { text = "Subdivide", action = X.opSubdivide },
       { text = "Triangulate Faces", key = "Ctrl+T", action = X.opTriangulate },
+      { text = "Connect Vertices", key = "J", action = X.opConnect },
+      { text = "Solidify (thickness)", action = function() X.opSolidify() end },
+      { text = "Array (repeat in a row)", action = function() X.opArray() end },
       { text = "Symmetrize (+X to -X)", action = X.opSymmetrize },
       { text = "Mirror X editing", key = "Shift+X", check = function() return S.mirror end, action = X.toggleMirror },
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
@@ -5857,7 +6306,19 @@ local function menuItems(name)
       { text = "Separate to New Object", key = "P", action = opSeparate },
       { text = "Set Pivot to Selection", action = function() X.setPivot("selection") end },
       "-",
+      { text = "Dissolve", key = "Ctrl+X", action = X.opDissolve },
       { text = "Delete", key = "X", action = opDelete },
+    }
+  elseif name == "edge" then
+    return {
+      { text = "Bridge (two loops or two faces)", action = function() X.opBridge() end },
+      { text = "Edge Slide", key = "G G", action = function() if X.editReady("Edge Slide") then X.startSlide() end end },
+      { text = "Loop Cut", key = "Ctrl+R", action = X.armLoopCut },
+      { text = "Bevel Edges", key = "Ctrl+B", action = function() X.opBevel() end },
+      { text = "Dissolve", key = "Ctrl+X", action = X.opDissolve },
+      "-",
+      { text = "Select Edge Loop", key = "Alt+click", action = function() X.selLoops() end },
+      { text = "Select Edge Ring", key = "Ctrl+Alt+click", action = function() X.selLoops(true) end },
     }
   elseif name == "uvs" then
     return {
@@ -5967,6 +6428,13 @@ end
 
 function X.openPivotMenu()
   openMenu("pivot", S.mouse and S.mouse.x or 60, S.mouse and min(S.mouse.y, S.ch - 100) or 60)
+end
+
+-- Ctrl+E: Blender's Edge menu, at the mouse
+function X.edgeMenu()
+  if not X.editReady("The Edge menu") then return end
+  local m = S.mouse
+  openMenu("edge", m and max(0, m.x - 40) or 60, m and max(HEADER_H, m.y - 8) or 60)
 end
 
 -------------------------------------------------------------------------------
@@ -6233,10 +6701,12 @@ local function statusHint()
     return "Type to find any command"
   end
   if S.modal then
-    local ax = S.modal.axisName and ("  along " .. S.modal.axisName:upper()) or ""
-    return (S.modal.info or S.modal.kind) .. ax .. " | Click = OK | Right click or Esc = cancel | X Y Z axis | Ctrl = no snap"
+    if S.modal.kind == "inset" then return "Type a number or move the mouse | click OK | RMB/Esc cancel | Ctrl no snap" end
+    return "X/Y/Z axis (twice = normal) | Shift+X/Y/Z plane | type a number | " .. (S.modal.kind == "grab" and "V to a vertex | " or "")
+      .. "click OK | RMB/Esc cancel | Ctrl no snap"
   end
-  if S.slide then return (S.modalInfo or "Slide") .. " | Click places the cut | Esc = middle | Ctrl = free" end
+  if S.slide and S.slide.rig then return "Move the mouse or type pixels | click places | RMB/Esc cancel | Ctrl = free" end
+  if S.slide then return (S.modalInfo or "Slide") .. "   move the mouse | click places | Esc = middle | Ctrl = free" end
   if S.loopCut then return "Loop cut: point at an edge, click cuts | Wheel = number of cuts (" .. S.loopCut.cuts .. ") | Esc cancels" end
   if S.hoverTip then
     local t = S.hoverTip
@@ -8243,6 +8713,49 @@ function X.toggleAutoKey()
     or "Auto-key off: objects without keys move on every frame")
 end
 
+-- what is happening during a transform: the axis as a line through the model,
+-- and the numbers in the top left corner
+function X.drawModal(gc, vx, vy)
+  local m = S.modal
+  if m and S.V then
+    local ps = S.ps
+    local function line(dir, color)
+      local segs = {}
+      for s = -1, 1, 2 do
+        local px, py = R.project(S.V, m.center)
+        -- as far as the camera can see it
+        for _, l in ipairs({ 2000, 500, 120, 30, 8 }) do
+          local qx, qy = R.project(S.V, V3.add(m.center, V3.scale(dir, l * s)))
+          if px and qx and abs(qx) < 20000 and abs(qy) < 20000 then
+            segs[#segs+1] = { px * ps, py * ps, qx * ps, qy * ps }
+            break
+          end
+        end
+      end
+      strokeSegs(gc, segs, color, 1, vx, vy)
+    end
+    local colors = { x = T.x, y = T.y, z = T.z, normal = T.loopCut }
+    if m.axis then line(m.axis, colors[m.axisName] or T.loopCut) end
+    if m.plane then for _, n in ipairs({ "x", "y", "z" }) do if n ~= m.plane then line(AXES[n], colors[n]) end end end
+    if m.target then
+      local tx, ty = R.project(S.V, m.target)
+      if tx then
+        gc.color = T.loopCut
+        gc:strokeRect(Rectangle(vx + floor(tx * ps) - 5, vy + floor(ty * ps) - 5, 11, 11))
+      end
+    end
+  end
+  local text = m and m.info or S.slide and S.modalInfo
+  if text then
+    -- same look as the frame number, and below it
+    local y = vy + (S.mode == "object" and 26 or 4)
+    gc.color = Color { r = 0, g = 0, b = 0, a = 150 }
+    gc:fillRect(Rectangle(vx + 6, y, textW(gc, text) + 10, textH(gc) + 6))
+    gc.color = Color { r = 255, g = 220, b = 60 }
+    gc:fillText(text, vx + 11, y + 3)
+  end
+end
+
 function X.drawAdjust(gc, vx, vy)
   local a = S.adjust
   if not a or S.mode == "uvedit" then return end
@@ -8306,6 +8819,7 @@ local function onPaint(ev)
     X.drawRefs(gc, vx, vy, vw, vh, true)
     drawOverlay(gc, vx, vy)
     X.drawPivots(gc, vx, vy)
+    X.drawModal(gc, vx, vy)
     X.drawAdjust(gc, vx, vy)
     drawBrushPreview(gc, vx, vy)
     if #S.mesh.objects == 0 then
@@ -8535,7 +9049,7 @@ local function onMouseDown(ev)
     return
   end
   if S.mode == "edit" and ev.altKey then
-    loopSelect(lx, ly, ev.shiftKey)
+    loopSelect(lx, ly, ev.shiftKey, ev.ctrlKey or ev.metaKey)
     return
   end
   S.drag = { kind = "press", tool = currentTool(), x0 = lx, y0 = ly, x1 = lx, y1 = ly, moved = false, shift = ev.shiftKey }
@@ -8805,6 +9319,12 @@ local function onKeyDown(ev)
   elseif S.help then X.helpKey(k)
   elseif S.slide and (k == "escape" or k == "enter" or k == "numpadenter") then
     X.slideEnd(k ~= "escape")
+  elseif S.slide then
+    -- other keys must not start something else on top of the slide
+    if ctrl and k == "z" then X.slideEnd(false)
+    elseif S.slide.rig and X.typeNumber(S.slide, k, ev.key) then
+      X.slideEdges(S.mouse and S.mouse.lx or S.slide.x0, S.mouse and S.mouse.ly or S.slide.y0, S.slide.ctrl)
+    end
   elseif k == "escape" then
     if S.menu then S.menu = nil elseif S.modal then cancelModal()
     elseif S.stroke then X.cancelStroke()
@@ -8812,8 +9332,16 @@ local function onKeyDown(ev)
   elseif S.menu then
     X.menuKey(k, ev)
   elseif S.modal then
-    if k == "x" or k == "y" or k == "z" then setModalAxis(k)
+    local m = S.modal
+    if ctrl and k == "z" then cancelModal()
+    elseif k == "x" or k == "y" or k == "z" then setModalAxis(k, shift)
     elseif k == "enter" or k == "numpadenter" then confirmModal()
+    elseif X.typeNumber(m, k, ev.key) then X.refreshModal()
+    elseif k == "v" and m.kind == "grab" then m.vsnap = not m.vsnap; X.refreshModal()
+    elseif k == "g" and m.kind == "grab" and S.mode == "edit" and not m.backup then X.switchModal("slide")
+    elseif k == "g" or k == "r" or k == "s" then
+      local kind = k == "g" and "grab" or k == "r" and "rotate" or "scale"
+      if kind ~= m.kind then X.switchModal(kind) end
     else handled = false end
   elseif k == "f3" or (ctrl and k == "f") then X.openFind()
   elseif k == "f1" then X.openHelp()
@@ -8857,6 +9385,9 @@ local function onKeyDown(ev)
     elseif k == "w" then setTool("select")
     elseif k == "d" and (shift or ctrl) then opDuplicate()
     elseif k == "x" and shift then X.toggleMirror()
+    elseif ctrl and S.mode == "edit" and (k == "equal" or k == "numpadadd" or ev.key == "+") then X.growSel()
+    elseif ctrl and S.mode == "edit" and (k == "minus" or k == "numpadsubtract" or ev.key == "-") then X.growSel(true)
+    elseif ctrl and S.mode == "edit" and (k == "x" or k == "delete" or k == "backspace") then X.opDissolve()
     elseif k == "minus" then X.setGrid(-1)
     elseif k == "equal" then X.setGrid(1)
     elseif k == "x" or k == "delete" or k == "backspace" then opDelete()
@@ -8882,7 +9413,9 @@ local function onKeyDown(ev)
       elseif k == "f2" then opRename()
       else handled = false end
     else
-      if k == "1" then setSelMode("vert")
+      if k == "e" and ctrl then X.edgeMenu()
+      elseif k == "j" and not ctrl then X.opConnect()
+      elseif k == "1" then setSelMode("vert")
       elseif k == "2" then setSelMode("edge")
       elseif k == "3" then setSelMode("face")
       elseif k == "e" then opExtrude()

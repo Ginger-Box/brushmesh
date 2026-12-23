@@ -179,7 +179,7 @@ local ops = {
   triangulate = function() faceSel(1); T.X.opTriangulate() end,
   bevel = function() faceSel(1); T.X.opBevel(rnd(2)) end,
   inset = function() faceSel(1); T.X.opInset()
-    for vi, r in pairs(S.modal.rig) do local o = S.mesh.verts[r.outer]; S.mesh.verts[vi] = V.add(o, V.scale(V.sub(r.center, o), 0.4)) end
+    S.modal.amount = M.insetWidth(S.mesh, S.modal.rig, 1 + rnd(3))
     T.confirm() end,
   loopcut = function() T.setMode("edit")
     local keys = M.edgeList(S.mesh, function(f) return f.o == S.active end)
