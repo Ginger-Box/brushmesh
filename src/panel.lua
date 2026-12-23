@@ -76,6 +76,12 @@ local function loadTheme()
   T.listSelFace = themeColor("listitem_selected_face", 255, 85, 85)
   T.listSelText = themeColor("listitem_selected_text", 255, 255, 255)
   T.border = themeColor("popup_window_border", 0, 0, 0)
+  T.heading = themeColor("separator_label", 44, 76, 145)
+  T.key = Color { r = (T.menuText.red * 3 + T.menuFace.red * 2) // 5, g = (T.menuText.green * 3 + T.menuFace.green * 2) // 5,
+    b = (T.menuText.blue * 3 + T.menuFace.blue * 2) // 5 }
+  local lightView = T.editorFace.red + T.editorFace.green + T.editorFace.blue > 420
+  T.onView = lightView and Color { r = 20, g = 20, b = 20 } or Color { r = 240, g = 236, b = 230 }
+  T.onViewDim = lightView and Color { r = 60, g = 60, b = 60 } or Color { r = 200, g = 192, b = 188 }
   -- viewport colors
   T.wire = Color { r = 14, g = 12, b = 18 }
   T.vert = Color { r = 14, g = 12, b = 18 }
@@ -340,10 +346,34 @@ local ICONS = {
     "...#####...",
     "...........",
   },
+  find = {
+    "..####....",
+    ".#....#...",
+    "#......#..",
+    "#......#..",
+    "#......#..",
+    ".#....#...",
+    "..####.#..",
+    ".......##.",
+    "........##",
+    ".........#",
+  },
   down = {
     "#####",
     ".###.",
     "..#..",
+  },
+  up = {
+    "..#..",
+    ".###.",
+    "#####",
+  },
+  right = {
+    "#..",
+    "##.",
+    "###",
+    "##.",
+    "#..",
   },
 }
 
@@ -374,7 +404,7 @@ end
 -- helpers
 -------------------------------------------------------------------------------
 local function say(text, isError)
-  if S then S.msg, S.msgError = text, isError end
+  if S then S.msg, S.msgError, S.msgAt = text, isError, os.time() end
 end
 
 local function requestPaint()
@@ -817,7 +847,7 @@ local function detachSprite()
 end
 
 local function onSpriteChange()
-  if S then S.animCache = nil end
+  if S then S.animCache, S.refCache = nil, nil end
   if not S or S.busy or not S.sprite then return end
   local p = S.sprite.properties(KEY)
   if p.mesh == nil then
@@ -843,13 +873,18 @@ local function frameModel(vset)
         if not hid[f.o] then for _, vi in ipairs(f.v) do vset[vi] = true end end
       end
     end
-    mn, mx = M.bounds(mesh, vset)
+    -- where it is drawn: animated objects are framed in their pose
+    local okp, shown = pcall(X.displayMesh)
+    mn, mx = M.bounds(okp and shown or mesh, vset)
   end
   if not mn then
     S.cam.target = { 0, 8, 0 }; S.cam.dist = 48; return
   end
   S.cam.target = { (mn[1]+mx[1])/2, (mn[2]+mx[2])/2, (mn[3]+mx[3])/2 }
-  S.cam.dist = max(8, V3.len(V3.sub(mx, mn)) / 2 * 2.6)
+  -- the field of view is vertical: a panel taller than wide needs more distance
+  local vw = max(16, (S.cw or 640) - TOOL_W)
+  local vh = max(16, (S.ch or 480) - HEADER_H - STATUS_H)
+  S.cam.dist = max(8, V3.len(V3.sub(mx, mn)) / 2 * 2.6 * max(1, vh / vw))
 end
 
 -- Older models (v0.3 and before) kept every object on the same layer(s).
@@ -1377,6 +1412,12 @@ local function renderScene(opts)
 end
 
 local function updateDisplay()
+  local now = X.refActive()
+  if (now ~= nil) ~= (S.refOn == true) then
+    S.refOn = now ~= nil
+    X.applySceneBg()
+  end
+  S.refNow = now
   ensureBuffers()
   if S.sceneDirty then
     local t0 = os.clock()
@@ -2087,7 +2128,7 @@ local function startModal(kind, opts)
   end
   local set = transformSet()
   if next(set) == nil and anim then S.mesh = anim.rest end
-  if next(set) == nil then say(S.mode == "object" and "Select an object first" or "Select something first"); return false end
+  if next(set) == nil then say(S.mode == "object" and "Select an object first: click it, or A for all" or "Select something first: click it, or A for all"); return false end
   local orig = {}
   for vi in pairs(set) do local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
   local center = M.center(S.mesh, set)
@@ -3065,6 +3106,8 @@ function X.applySceneBg()
   S.scene = sc
   S.sceneSun = sc.light == "sun" and X.sunDir(sc) or nil
   local want = (type(sc.bg) == "number" and sc.bg ~= 0) and sc.bg or T.viewBg
+  -- a reference picture shows through the empty part of the view
+  if want and S.refOn then want = want & 0x00ffffff end
   if want and R.BG ~= want then
     R.BG = want
     S.bufCache = {}
@@ -3104,6 +3147,199 @@ function X.sceneDialog()
   sceneChanged()
 end
 Panel._applyScene = X.applySceneBg
+
+-------------------------------------------------------------------------------
+-- reference pictures: one per axis (front, side, top), drawn on the plane
+-- through the origin when you look along that axis. The sprite remembers the
+-- file's path, size, place and opacity (properties.refs).
+-------------------------------------------------------------------------------
+X.REF_VIEWS = {
+  front = { label = "Front", yaw = 0, pitch = 0, r = { 1, 0, 0 }, u = { 0, 1, 0 } },
+  side = { label = "Side", yaw = 90, pitch = 0, r = { 0, 0, -1 }, u = { 0, 1, 0 } },
+  top = { label = "Top", yaw = 0, pitch = 89.9, r = { 1, 0, 0 }, u = { 0, 0, -1 } },
+}
+
+function X.refs()
+  if not S.sprite then return {} end
+  if not S.refCache then
+    local t = S.sprite.properties(KEY).refs
+    S.refCache = type(t) == "table" and t or {}
+  end
+  return S.refCache
+end
+
+-- which axis the camera looks along now
+function X.refView()
+  if S.mode == "uvedit" then return nil end
+  local c = S.cam
+  if abs(c.pitch) > math.rad(89) then
+    return abs(math.sin(c.yaw / 2)) < 0.02 and "top" or nil
+  end
+  if abs(c.pitch) > 0.02 then return nil end
+  if abs(math.sin(c.yaw)) < 0.02 then return "front" end
+  if abs(math.cos(c.yaw)) < 0.02 then return "side" end
+end
+
+function X.refImage(ref)
+  S.refImgs = S.refImgs or {}
+  local e = S.refImgs[ref.path]
+  if e == nil then
+    local img
+    local path = ref.path
+    if not app.fs.isFile(path) and S.sprite.filename ~= "" then
+      -- moved together with the model: look beside the sprite
+      path = app.fs.joinPath(app.fs.filePath(S.sprite.filename), app.fs.fileName(path))
+    end
+    if app.fs.isFile(path) then
+      pcall(function() img = Image { fromFile = path } end)
+      if img and img.colorMode ~= ColorMode.RGB then
+        local rgb = Image(img.width, img.height, ColorMode.RGB)
+        pcall(function() rgb:drawImage(img) end)
+        img = rgb
+      end
+    end
+    e = img and { img = img } or false
+    S.refImgs[ref.path] = e
+    if not e then say("Reference picture not found: " .. app.fs.fileName(ref.path) .. " - pick it again in View > Reference Images", true) end
+  end
+  return e or nil
+end
+
+-- called before the frame is rendered: is there a picture for this view?
+function X.refActive()
+  local v = prefs.refsOff ~= true and X.refView()
+  local ref = v and X.refs()[v]
+  if S.refEdit and S.refEdit.view == v then ref = S.refEdit.ref end
+  if not ref or not ref.path or ref.path == "" then return nil end
+  local e = X.refImage(ref)
+  return e and { view = v, ref = ref, e = e } or nil
+end
+
+function X.drawRefs(gc, vx, vy, vw, vh, front)
+  local a = S.refNow
+  if not a then return end
+  if not front then
+    -- the rendered view is transparent where there is no model
+    local bg = R.BG
+    gc.color = Color { r = bg & 0xff, g = (bg >> 8) & 0xff, b = (bg >> 16) & 0xff }
+    gc:fillRect(Rectangle(vx, vy, vw, vh))
+  end
+  if (a.ref.over == true) ~= front then return end
+  local def, ref, img = X.REF_VIEWS[a.view], a.ref, a.e.img
+  local h = max(1, ref.size or 16)
+  local w = h * img.width / img.height
+  local cx, cy = ref.x or 0, ref.y or 0
+  local function corner(kx, ky)
+    local p = {}
+    for i = 1, 3 do p[i] = def.r[i] * (cx + kx * w / 2) + def.u[i] * (cy + ky * h / 2) end
+    return R.project(S.V, p)
+  end
+  local x0, y0 = corner(-1, 1)
+  local x1, y1 = corner(1, -1)
+  if not x0 or not x1 then return end
+  -- seen from behind (back, left, bottom): the picture is mirrored
+  local fx, fy = x1 < x0, y1 < y0
+  if fx or fy then
+    local k = (fx and "x" or "") .. (fy and "y" or "")
+    if not a.e[k] then
+      local f = Image(img)
+      if fx then f:flip(FlipType.HORIZONTAL) end
+      if fy then f:flip(FlipType.VERTICAL) end
+      a.e[k] = f
+    end
+    img = a.e[k]
+    x0, x1, y0, y1 = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+  end
+  local ps = S.ps
+  local dx, dy = floor(x0 * ps + 0.5), floor(y0 * ps + 0.5)
+  local dw, dh = max(1, floor((x1 - x0) * ps + 0.5)), max(1, floor((y1 - y0) * ps + 0.5))
+  local ok = pcall(function()
+    gc:save()
+    gc:beginPath(); gc:rect(Rectangle(vx, vy, vw, vh)); gc:clip()
+    gc.opacity = floor(255 * (ref.op or 60) / 100)
+  end)
+  gc:drawImage(img, Rectangle(0, 0, img.width, img.height), Rectangle(vx + dx, vy + dy, dw, dh))
+  gc.opacity = 255
+  if ok then gc:restore() end
+end
+
+function X.refSave(view, ref)
+  local t = {}
+  for k, v in pairs(X.refs()) do t[k] = v end
+  t[view] = ref
+  app.transaction("Reference image", function() S.sprite.properties(KEY).refs = t end)
+  S.refCache = nil
+  sceneChanged()
+end
+
+function X.refDialog(view)
+  if not needModel() then return end
+  if S.mode == "uvedit" then setMode("object") end
+  local def = X.REF_VIEWS[view]
+  local old = X.refs()[view]
+  local ref = {}
+  for k, v in pairs(old or { path = "", size = 32, x = 0, y = 16, op = 60, over = false }) do ref[k] = v end
+  if view == "top" and not old then ref.y = 0 end
+  X.setView(def.yaw, def.pitch)
+  prefs.refsOff = nil
+  S.refEdit = { view = view, ref = ref }
+  local d = Dialog { title = "Reference: " .. def.label .. " View" }
+  local function live()
+    if not S then return end
+    local data = d.data
+    ref.path = data.path or ref.path
+    ref.size = max(1, tonumber(data.size) or ref.size)
+    ref.x, ref.y = tonumber(data.x) or 0, tonumber(data.y) or 0
+    ref.op, ref.over = data.op or ref.op, data.over == true
+    sceneChanged()
+  end
+  d:file { id = "path", label = "Picture", open = true, filename = ref.path, filetypes = { "png", "aseprite", "ase", "jpg", "jpeg", "gif", "bmp", "webp" },
+    onchange = function()
+      -- a small pixel-art picture is most likely drawn 1:1
+      local first = ref.path == ""
+      live()
+      local e = S and ref.path ~= "" and X.refImage(ref)
+      if first and e and e.img.height <= 256 then
+        d:modify { id = "size", text = tostring(e.img.height) }
+        if view ~= "top" then d:modify { id = "y", text = tostring(e.img.height / 2) } end
+        live()
+      end
+    end }
+  d:number { id = "size", label = "Height (px)", text = tostring(ref.size), decimals = 1, onchange = live }
+  d:number { id = "x", label = "Move right / up", text = tostring(ref.x), decimals = 1, onchange = live }
+  d:number { id = "y", text = tostring(ref.y), decimals = 1, onchange = live }
+  d:slider { id = "op", label = "Opacity %", min = 5, max = 100, value = ref.op, onchange = live }
+  d:check { id = "over", text = "in front of the model", selected = ref.over == true, onclick = live }
+  d:label { text = "Shown when you look along this axis: " .. def.label .. " (Num " .. (view == "front" and 1 or view == "side" and 3 or 7) .. ") and from behind, mirrored." }
+  d:button { id = "ok", text = "OK" }
+  d:button { id = "remove", text = "Remove" }
+  d:button { id = "cancel", text = "Cancel" }
+  d:show()
+  if not S then return end
+  local data = d.data
+  if data.ok then live() end
+  S.refEdit = nil
+  if data.remove then
+    if old then X.refSave(view, nil); say(def.label .. " reference removed") end
+  elseif data.ok and ref.path ~= "" then
+    X.refSave(view, ref)
+    say(def.label .. " reference set: it shows in " .. def.label .. " view")
+  end
+  sceneChanged()
+end
+
+function X.refItems()
+  local t = X.refs()
+  local items = {}
+  for _, v in ipairs({ "front", "side", "top" }) do
+    items[#items+1] = { text = "Reference: " .. X.REF_VIEWS[v].label .. "...", check = function() return t[v] ~= nil end,
+      action = function() X.refDialog(v) end }
+  end
+  items[#items+1] = "-"
+  items[#items+1] = { text = "Show Reference Images", check = function() return prefs.refsOff ~= true end,
+    action = function() if prefs.refsOff then prefs.refsOff = nil else prefs.refsOff = true end; sceneChanged() end }
+  return items
+end
 
 -------------------------------------------------------------------------------
 -- turntable: renders the model turning around into frames of a new sprite
@@ -3285,7 +3521,7 @@ function X.renderSprites(preset)
       local g = gather()
       g.previewOnly = true
       g.previewView = pv.view
-      if g.bg then g.bg = R.BG end
+      if g.bg then g.bg = R.BG | 0xff000000 end
       local ok, res = pcall(X.bakeSprites, g)
       pv.img = ok and res and res.images and res.images[1] or nil
       pv.err = (not ok) and tostring(res) or nil
@@ -3348,7 +3584,7 @@ function X.renderSprites(preset)
   o = {}
   for key, v in pairs(given) do o[key] = v end
   o.scale = max(0.25, min(8, o.scale or 1))
-  if o.bg == true then o.bg = R.BG end
+  if o.bg == true then o.bg = R.BG | 0xff000000 end
   local res, err = X.bakeSprites(o)
   if not res then say(err, true); return end
   local name = (S.sprite.filename ~= "" and app.fs.fileTitle(S.sprite.filename)) or "model"
@@ -3627,8 +3863,74 @@ local function redo()
   app.command.Redo()
 end
 
+-- looking along an axis switches to flat projection, like Blender; orbiting
+-- away brings perspective back
 local function setView(yaw, pitch)
   S.cam.yaw, S.cam.pitch = math.rad(yaw), math.rad(pitch)
+  if prefs.autoOrtho ~= false and not S.cam.ortho then S.cam.ortho = true; S.autoPersp = true end
+  sceneChanged()
+end
+
+X.setView = setView
+
+function X.togglePersp()
+  S.cam.ortho = not S.cam.ortho
+  S.autoPersp = nil
+  say(S.cam.ortho and "Orthographic: no perspective, sizes compare exactly" or "Perspective")
+  sceneChanged()
+end
+
+-- what the view turns around: the selection, else the middle of the view
+function X.orbitCenter()
+  if prefs.orbitSel == false or not S.mesh or (S.mode ~= "object" and S.mode ~= "edit") then return nil end
+  local set = transformSet()
+  if next(set) == nil then return nil end
+  local mn, mx = M.bounds(X.displayMesh(), set)
+  return mn and { (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2, (mn[3] + mx[3]) / 2 } or nil
+end
+
+-- turns the camera; the point c stays where it is on the screen
+function X.orbit(dyaw, dpitch, c)
+  local cam = S.cam
+  if S.autoPersp then cam.ortho = false; S.autoPersp = nil end
+  local V = c and R.setup(cam, 64, 64)
+  cam.yaw = cam.yaw + dyaw
+  cam.pitch = max(-1.55, min(1.55, cam.pitch + dpitch))
+  if c then
+    local W = R.setup(cam, 64, 64)
+    local o = V3.sub(cam.target, c)
+    local a = o[1] * V.r[1] + o[2] * V.r[2] + o[3] * V.r[3]
+    local b = o[1] * V.u[1] + o[2] * V.u[2] + o[3] * V.u[3]
+    local d = o[1] * V.f[1] + o[2] * V.f[2] + o[3] * V.f[3]
+    cam.target = { c[1] + a * W.r[1] + b * W.u[1] + d * W.f[1],
+                   c[2] + a * W.r[2] + b * W.u[2] + d * W.f[2],
+                   c[3] + a * W.r[3] + b * W.u[3] + d * W.f[3] }
+  end
+  sceneChanged()
+end
+
+-- moves the view by screen pixels
+function X.pan(dx, dy)
+  local V = R.setup(S.cam, S.B.w, S.B.h)
+  local upp = R.unitsPerPixel(V, S.cam.dist) / S.ps
+  local t = S.cam.target
+  dx, dy = dx * upp, dy * upp
+  S.cam.target = { t[1] - V.r[1]*dx + V.u[1]*dy, t[2] - V.r[2]*dx + V.u[2]*dy, t[3] - V.r[3]*dx + V.u[3]*dy }
+  sceneChanged()
+end
+
+-- factor < 1 comes closer; the point under the mouse stays under the mouse
+function X.zoom(factor, lx, ly)
+  local old = S.cam.dist
+  local new = max(2, min(2000, old * factor))
+  if lx and prefs.zoomMouse ~= false and S.B then
+    local V = R.setup(S.cam, S.B.w, S.B.h)
+    local upp = R.unitsPerPixel(V, old) / S.ps * (1 - new / old)
+    local ox, oy = (lx - S.B.w * S.ps / 2) * upp, (ly - S.B.h * S.ps / 2) * upp
+    local t = S.cam.target
+    S.cam.target = { t[1] + V.r[1]*ox - V.u[1]*oy, t[2] + V.r[2]*ox - V.u[2]*oy, t[3] + V.r[3]*ox - V.u[3]*oy }
+  end
+  S.cam.dist = new
   sceneChanged()
 end
 
@@ -3774,7 +4076,7 @@ end
 function Panel.newModelDialog()
   local d = Dialog { title = "New 3D Model" }
   d:combobox { id = "tex", label = "Texture", option = "64x64", options = { "32x32", "64x64", "128x128", "256x256" } }
-  d:combobox { id = "shape", label = "Start with", option = "cube", options = { "cube", "plane", "cylinder", "empty" } }
+  d:combobox { id = "shape", label = "Start with", option = "cube", options = { "cube", "plane", "cylinder", "sphere", "cone", "pyramid", "torus", "empty" } }
   d:number { id = "size", label = "Size (px)", text = "16", decimals = 0 }
   d:check { id = "fill", label = "Base color", text = "fill texture", selected = true }
   d:color { id = "color", color = Color { r = 180, g = 170, b = 150 } }
@@ -3839,9 +4141,9 @@ function Panel.importOBJ()
   local data = d.data
   if not data.ok or not data.path or data.path == "" then return end
   local text = readFile(data.path)
-  if not text then app.alert("Could not read " .. data.path) return end
+  if not text then app.alert { title = "Pixel 3D", text = { "Could not read " .. data.path, "If Aseprite asked for file access, allow it and import again." } } return end
   local parsed = M.parseOBJ(text)
-  if #parsed.objects == 0 then app.alert("No faces found in that OBJ file.") return end
+  if #parsed.objects == 0 then app.alert { title = "Pixel 3D", text = { "No faces found in that OBJ file.", "Export it again with the mesh selected (curves and empties have no faces)." } } return end
   local nfaces = 0
   for _, o in ipairs(parsed.objects) do nfaces = nfaces + #o.faces end
   if nfaces > 6000 then
@@ -3922,55 +4224,67 @@ local function convertSprite()
   local spr = app.sprite
   if not spr then say("Open a sprite first"); return end
   if isModel(spr) then attachSprite(spr, true); return end
-  if spr.colorMode ~= ColorMode.RGB then say("Convert the sprite to RGB first (Sprite > Color Mode)", true); return end
+  local rgb = spr.colorMode == ColorMode.RGB
   local res = app.alert {
     title = "Pixel 3D",
     text = { "Turn \"" .. app.fs.fileTitle(spr.filename) .. "\" into a 3D model?",
-             "Its image becomes the texture. A cube is added; you can undo this." },
+             "Its image becomes the texture. A cube is added; you can undo this.",
+             rgb and "" or "It will be converted to RGB colors first." },
     buttons = { "Yes", "Cancel" } }
   if res ~= 1 then return end
+  if not rgb then app.command.ChangePixelFormat { ui = false, format = "rgb" } end
   buildModel(spr, "cube", S.primSize, nil)
   attachSprite(spr, true)
 end
 
-local HELP = {
-  "MODES     Tab Object / Edit | Ctrl+Tab Texture Paint | or the three buttons top left",
-  "OBJECTS   every cube you add in Object Mode is its own object (list on the right).",
-  "          They all share one texture: this sprite. Click to select, Shift adds.",
-  "          G R S move/rotate/scale | Shift+D duplicate | X delete | H hide | Alt+H unhide",
-  "          Ctrl+J join | F2 rename | Shift+A add (next to the others)",
-  "          Ctrl+C / Ctrl+V copy and paste objects with their pixels (also into another model)",
-  "Render    F12 or menu > Render Sprites: 4/8 directions as tagged frames, palette ramps, dithering, outline",
-  "Animate   Object Mode: I keyframe, Alt+I delete, Alt+A play, arrows prev/next frame, Alt+N new frame",
-  "          keys live on Aseprite's frames; moving an animated object on a frame keys it",
-  "          onion skin: red = frame before, green = after | Shift+D / Ctrl+V keep the animation",
-  "Model     Ctrl+B bevel edges (width bottom left) | Add > Lathe: draw half an outline, it is spun",
-  "          after Add: the box bottom left changes sides, rings, size (wheel over a number)",
-  "EDIT      1 vertex | 2 edge | 3 face | click / drag select (Shift adds) | Alt+click loop",
-  "          G R S, then X / Y / Z axis | click confirms | RMB / Esc cancel | Ctrl no snap",
-  "          E extrude (faces or edges) | Shift+D duplicate | X delete | M merge | F fill face",
-  "          N flip | P separate to new object | L linked | A all | U unwrap",
-  "          I inset | Ctrl+R loop cut (wheel = cuts) | Ctrl+T triangulate | Shift+X mirror X",
-  "          - / = snap step | Mesh menu: subdivide, symmetrize",
-  "NAVIGATE  MMB / RMB drag orbit | Shift+drag pan | wheel zoom | the axis gizmo",
-  "          View > Trackpad Navigation: two fingers orbit, pinch zooms",
-  "          numpad 1 / 3 / 7 front, right, top (Ctrl = opposite) | 5 persp | Home all | . selected",
-  "PAINT     B draw | E erase | G fill (Shift = whole face) | I or Alt+click pick | L line",
-  "          U rect | Shift+U ellipse | R blur | Shift+B spray | Shift+click line | [ ] size",
-  "          uses Aseprite's brush (round, square, custom) | Shift+X mirror painting",
-  "UV        UV button: drag pieces (pixels follow) | R rotate | X Y flip | = - scale | L linked",
-  "          drag a white corner of a selected face to reshape it | UV menu: Pack Tight, styles",
-  "          paints on the active layer and frame | Ctrl+Z undo (shared with Aseprite)",
-  "TEXTURE   the sprite in Aseprite's own canvas is the UV layout: draw there too.",
-  "PANEL     drag the panel's outer edge to fit it to your layout.",
+-- the help sheet (F1): mouse and keyboard facts that are not menu items. Keys
+-- of menu items and tools are added from the menus themselves, see X.helpSections
+X.HELP = {
+  view = { title = "Look around",
+    { "Right drag", "turn the view (middle drag too)" },
+    { "Shift + right drag", "move the view" },
+    { "Ctrl + right drag", "zoom; so does the wheel, toward the mouse" },
+    { "Num 2 4 6 8", "turn in steps, Num 9 = from behind" },
+    { "` (under Esc)", "list of views at the mouse, no numpad needed" },
+  },
+  any = { title = "Everywhere",
+    { "F3 or Ctrl+F", "find any command by name" },
+    { "Right click", "menu with the actions that fit" },
+    { "Tab", "Object Mode <-> Edit Mode" },
+    { "Ctrl+Tab", "Texture Paint" },
+    { "Ctrl+Z", "undo, Ctrl+Shift+Z redo (shared with Aseprite)" },
+    { "F12", "render sprites" },
+    { "F1", "this sheet" },
+  },
+  object = { title = "Object Mode",
+    { "Click", "select, Shift adds, drag = box" },
+  },
+  edit = { title = "Edit Mode",
+    { "Click", "select, Shift adds, drag = box" },
+    { "Alt+click", "whole loop" },
+    { "G R S then X Y Z", "move, turn, scale along one axis" },
+    { "Ctrl while moving", "no snapping" },
+    { "Esc, right click", "cancel" },
+  },
+  paint = { title = "Texture Paint",
+    { "Alt+click", "take the color under the mouse" },
+    { "Shift+click", "straight line from the last point" },
+    { "Shift + Fill", "replace the color on the whole face" },
+    { "Ctrl+wheel", "brush size" },
+  },
+  uvedit = { title = "UV Editor",
+    { "Drag a piece", "move it, its pixels come along" },
+    { "Drag a corner", "reshape a selected face (white squares)" },
+    { "Shift+arrows", "nudge by 8 px" },
+    { "Wheel, right drag", "zoom, move the view" },
+  },
 }
-
-local function showHelp()
-  local d = Dialog { title = "Pixel 3D keys" }
-  for _, l in ipairs(HELP) do d:label { text = l }; d:newrow() end
-  d:button { text = "OK" }
-  d:show { wait = false }
-end
+X.HELP_ABOUT = {
+  "One sprite = one model. Its canvas is the texture: what you draw there shows on the model, and the other way round.",
+  "Every object is a layer with the same name. An object's faces take their pixels from its own layer.",
+  "UV = which part of the texture each face shows. New shapes are laid out for you; the UV button lets you move the pieces.",
+  "Animation uses Aseprite's frames: go to a frame, press I to remember where objects are.",
+}
 
 -------------------------------------------------------------------------------
 -- tooltips: { title, key, text }
@@ -4004,12 +4318,13 @@ local TIPS = {
   xray = { "X-Ray", "Z", "See through the model: lets you select vertices and edges on the back side." },
   shade = { "Shading", nil, "Simple lighting so the shape reads in 3D. Turn it off to see the texture's exact colors." },
   split = { "Split", nil, "Shrinks the panel to the right so Aseprite's canvas (the flat UV texture) stays visible on the left." },
-  main = { "Menu", nil, "New model, import / export OBJ, snapshot, panel position, keys." },
+  main = { "Menu", nil, "New model, import, export, render sprites, scene and light, panel position, help." },
   close = { "Close panel", nil, "Hides the 3D panel. Your model stays inside the sprite." },
   outliner = { "Objects", nil, "Every object is a layer of this sprite (same names as in the timeline). Click selects, Shift+click adds, double-click renames." },
   menus = { "Menu", nil, "Commands for the current mode, like Blender's header menus." },
-  gizmo = { "View axis", nil, "Click an axis ball to look along it, drag to orbit." },
-  persp = { "Perspective / Ortho", "Num 5", "Switches between perspective and flat (orthographic) projection." },
+  gizmo = { "View axis", nil, "Click an axis ball to look along it (click again = from the other side), drag to orbit." },
+  persp = { "Perspective / Ortho", "Num 5", "P = perspective, O = flat (orthographic) projection. Views along an axis are flat until you turn away." },
+  find = { "Find a command", "F3", "Type a few letters of what you want: light, dither, mirror, export... Enter runs it. Works for commands of every mode." },
   frame = { "Frame", "Home", "Zooms to show the whole model (. on the numpad frames the selection)." },
   grip = { "Resize panel", nil, "Drag this edge to fit the panel to your Aseprite layout. It is remembered." },
   brushMinus = { "Smaller brush", "[", nil },
@@ -4031,42 +4346,88 @@ end
 
 local function menuItems(name)
   if name == "view" then
-    local items = {
+    return {
       { text = "Frame All", key = "Home", action = function() frameModel(); sceneChanged() end },
       { text = "Frame Selected", key = "Num .", action = frameSelected },
-      { text = "Front", key = "Num 1", action = function() setView(0, 0) end },
-      { text = "Right", key = "Num 3", action = function() setView(90, 0) end },
-      { text = "Top", key = "Num 7", action = function() setView(0, 89.9) end },
-      { text = "Scene: Background & Light...", action = X.sceneDialog },
-      "-",
-      { text = "Trackpad Navigation", check = function() return prefs.trackpad end,
-        action = function() prefs.trackpad = not prefs.trackpad
-          say(prefs.trackpad and "Trackpad: two fingers orbit, Shift+two fingers pan, pinch zooms" or "Mouse navigation") end },
-      { text = "Perspective", key = "Num 5", check = function() return not S.cam.ortho end,
-        action = function() S.cam.ortho = not S.cam.ortho; sceneChanged() end },
+      { text = "Look From", sub = "viewpoint" },
+      { text = "Perspective", key = "Num 5", check = function() return not S.cam.ortho end, action = X.togglePersp },
+      { text = "Navigation", sub = "navigation" },
       "-",
       { text = "X-Ray", key = "Z", check = function() return S.xray end, action = function() S.xray = not S.xray; sceneChanged() end },
       { text = "Shading", check = function() return S.shading end, action = function() S.shading = not S.shading; sceneChanged() end },
       { text = "Floor grid", check = function() return S.grid end, action = function() S.grid = not S.grid; sceneChanged() end },
       { text = "Object list", check = function() return S.outlinerOpen end, action = function() S.outlinerOpen = not S.outlinerOpen; sceneChanged() end },
       { text = "Edges while painting", check = function() return S.paintWire end, action = function() S.paintWire = not S.paintWire; sceneChanged() end },
-      { text = "Snap", key = "Ctrl inverts", check = function() return S.snap end, action = function() S.snap = not S.snap end },
-      { text = "Snap step: " .. (S.gridStep or 1) .. " px  (smaller)", key = "-", action = function() X.setGrid(-1) end, keep = true },
-      { text = "Snap step: " .. (S.gridStep or 1) .. " px  (bigger)", key = "=", action = function() X.setGrid(1) end, keep = true },
       "-",
+      { text = "Snap", key = "Ctrl inverts", check = function() return S.snap end, action = function() S.snap = not S.snap end },
+      { text = "Snap Step: " .. (S.gridStep or 1) .. " px", sub = "snapstep" },
+      { text = "Pixel Size of the View: " .. S.pixelScale, sub = "pixelsize" },
+      { text = "Reference Images", sub = "refs" },
+      { text = "Scene: Background & Light...", action = X.sceneDialog },
     }
-    for _, it in ipairs(pixelSizeItems()) do items[#items+1] = it end
+  elseif name == "viewpoint" then
+    return {
+      { text = "Front", key = "Num 1", action = function() setView(0, 0) end },
+      { text = "Back", key = "Ctrl+Num 1", action = function() setView(180, 0) end },
+      { text = "Right", key = "Num 3", action = function() setView(90, 0) end },
+      { text = "Left", key = "Ctrl+Num 3", action = function() setView(-90, 0) end },
+      { text = "Top", key = "Num 7", action = function() setView(0, 89.9) end },
+      { text = "Bottom", key = "Ctrl+Num 7", action = function() setView(0, -89.9) end },
+      "-",
+      { text = "Opposite Side", key = "Num 9", action = function() X.orbit(math.pi, -2 * S.cam.pitch) end },
+      { text = "Isometric (game view)", action = X.isoView },
+    }
+  elseif name == "navigation" then
+    return {
+      { text = "Trackpad Navigation", check = function() return prefs.trackpad end,
+        action = function() prefs.trackpad = not prefs.trackpad
+          say(prefs.trackpad and "Trackpad: two fingers orbit, Shift+two fingers pan, pinch zooms" or "Mouse navigation") end },
+      { text = "Zoom to Mouse Position", check = function() return prefs.zoomMouse ~= false end,
+        action = function() prefs.zoomMouse = prefs.zoomMouse == false end },
+      { text = "Orbit Around Selection", check = function() return prefs.orbitSel ~= false end,
+        action = function() prefs.orbitSel = prefs.orbitSel == false end },
+      { text = "Flat Projection in Axis Views", check = function() return prefs.autoOrtho ~= false end,
+        action = function() prefs.autoOrtho = prefs.autoOrtho == false end },
+    }
+  elseif name == "snapstep" then
+    local items = {}
+    for _, n in ipairs({ 0.5, 1, 2, 4, 8, 16 }) do
+      items[#items+1] = { text = "Snap to " .. n .. " px", check = function() return S.gridStep == n end,
+        action = function() S.gridStep = n; X.setGrid(0) end }
+    end
+    items[#items+1] = "-"
+    items[#items+1] = { text = "Smaller Snap Step", key = "-", action = function() X.setGrid(-1) end, keep = true }
+    items[#items+1] = { text = "Bigger Snap Step", key = "=", action = function() X.setGrid(1) end, keep = true }
     return items
+  elseif name == "pixelsize" then
+    return pixelSizeItems()
+  elseif name == "refs" then
+    return X.refItems()
+  elseif name == "render" then
+    return {
+      { text = "Render Sprites...", key = "F12", action = function() X.renderSprites() end },
+      { text = "Snapshot View to New Sprite", action = snapshot },
+      "-",
+      { text = "Scene: Background & Light...", action = X.sceneDialog },
+      { text = "Shading", check = function() return S.shading end, action = function() S.shading = not S.shading; sceneChanged() end },
+    }
+  elseif name == "context" then
+    return X.contextItems()
+  elseif name == "tools" then
+    return X.toolItems()
+  elseif name == "more" then
+    return X.overflowItems()
   elseif name == "select" then
     if S.mode == "object" then
       return {
         { text = "All / None", key = "A", action = selectAll },
+        { text = "Invert Selection", action = X.invertObjects },
       }
     end
     return {
       { text = "All / None", key = "A", action = selectAll },
       { text = "Linked", key = "L", action = selectLinked },
-      { text = "Loop", key = "Alt+click", action = function() say("Alt+click an edge to select its loop") end },
+      { text = "Edge Loop", key = "Alt+click", action = function() setMode("edit"); say("Alt+click an edge in the view to select its whole loop") end },
       "-",
       { text = "Vertex", key = "1", check = function() return S.sel.mode == "vert" end, action = function() setSelMode("vert") end },
       { text = "Edge", key = "2", check = function() return S.sel.mode == "edge" end, action = function() setSelMode("edge") end },
@@ -4090,7 +4451,7 @@ local function menuItems(name)
       { text = "Next Frame", key = "Right", action = function() X.stepFrame(1) end },
       { text = "New Frame (copy of this one)", key = "Alt+N", action = X.newFrame },
       "-",
-      { text = "Render Sprites (all frames, all directions)...", key = "F12", action = function() X.renderSprites() end },
+      { text = "Render Sprites...", key = "F12", action = function() X.renderSprites() end },
     }
   elseif name == "add" then
     local into = S.mode == "edit" and activeObj() and (" (into " .. activeObj().name .. ")") or ""
@@ -4169,6 +4530,22 @@ local function menuItems(name)
       "-",
       { text = "Fit View", key = "Home", action = X.uvFit },
     }
+  elseif name == "uvstyle" then
+    return {
+      { text = "Style: Strips (smooth parts joined)", check = function() return (prefs.uvStyle or "strips") == "strips" end,
+        action = function() prefs.uvStyle = "strips"; say("New unwraps join smooth surfaces into strips (use Unwrap Everything Again to redo)") end },
+      { text = "Style: Islands (boxes unfold to crosses)", check = function() return prefs.uvStyle == "islands" end,
+        action = function() prefs.uvStyle = "islands"; say("New unwraps unfold whole shapes (use Unwrap Everything Again to redo)") end },
+      { text = "Style: Separate Faces (most compact)", check = function() return prefs.uvStyle == "faces" end,
+        action = function() prefs.uvStyle = "faces"; say("New unwraps keep every face apart (use Unwrap Everything Again to redo)") end },
+    }
+  elseif name == "uvpadding" then
+    return {
+      { text = "Padding: none (most compact)", check = function() return S.gap == 0 end,
+        action = function() S.gap = 0; prefs.uvGap = 0; say("No space between pieces (Pack Tight to apply to old pieces)") end },
+      { text = "Padding: 1 px", check = function() return S.gap == 1 end,
+        action = function() S.gap = 1; prefs.uvGap = 1; say("1 px between pieces") end },
+    }
   elseif name == "uv" then
     return {
       { text = "Unwrap New Faces", key = "U", action = function() opUnwrap("smart") end },
@@ -4179,17 +4556,8 @@ local function menuItems(name)
       { text = "Fill Empty Faces", action = X.opFillEmpty },
       { text = "Base Color...", action = X.baseColorDialog },
       "-",
-      { text = "Style: Strips (smooth parts joined)", check = function() return (prefs.uvStyle or "strips") == "strips" end,
-        action = function() prefs.uvStyle = "strips"; say("New unwraps join smooth surfaces into strips (use Unwrap Everything Again to redo)") end },
-      { text = "Style: Islands (boxes unfold to crosses)", check = function() return prefs.uvStyle == "islands" end,
-        action = function() prefs.uvStyle = "islands"; say("New unwraps unfold whole shapes (use Unwrap Everything Again to redo)") end },
-      { text = "Style: Separate Faces (most compact)", check = function() return prefs.uvStyle == "faces" end,
-        action = function() prefs.uvStyle = "faces"; say("New unwraps keep every face apart (use Unwrap Everything Again to redo)") end },
-      "-",
-      { text = "Padding: none (most compact)", check = function() return S.gap == 0 end,
-        action = function() S.gap = 0; prefs.uvGap = 0; say("No space between pieces (Pack Tight to apply to old pieces)") end },
-      { text = "Padding: 1 px", check = function() return S.gap == 1 end,
-        action = function() S.gap = 1; prefs.uvGap = 1; say("1 px between pieces") end },
+      { text = "Unwrap Style", sub = "uvstyle" },
+      { text = "Padding: " .. S.gap .. " px", sub = "uvpadding" },
       { text = "Rotate pieces to fit", check = function() return prefs.uvRotate ~= false end,
         action = function() prefs.uvRotate = (prefs.uvRotate == false); say(prefs.uvRotate ~= false and "Pieces may turn 90 degrees when that packs tighter" or "Pieces stay upright") end },
       "-",
@@ -4197,12 +4565,15 @@ local function menuItems(name)
         action = function() prefs.autoGrow = (prefs.autoGrow == false) end },
     }
   elseif name == "brush" then
-    return {
-      { text = "Draw", key = "B", check = function() return S.paintTool == "draw" end, action = function() S.paintTool = "draw" end },
-      { text = "Erase", key = "E", check = function() return S.paintTool == "erase" end, action = function() S.paintTool = "erase" end },
-      { text = "Fill", key = "G", check = function() return S.paintTool == "fill" end, action = function() S.paintTool = "fill" end },
-      { text = "Pick color", key = "I", check = function() return S.paintTool == "pick" end, action = function() S.paintTool = "pick" end },
-    }
+    local items = X.toolItems("paint")
+    for _, it in ipairs({ "-",
+      { text = "Smaller Brush", key = "[", action = function() X.setBrushSize(S.brush - 1) end, keep = true },
+      { text = "Bigger Brush", key = "]", action = function() X.setBrushSize(S.brush + 1) end, keep = true },
+      { text = "Mirror X Painting", key = "Shift+X", check = function() return S.mirror end, action = X.toggleMirror },
+      "-",
+      { text = "Base Color...", action = X.baseColorDialog },
+      { text = "Fill Empty Faces", action = X.opFillEmpty } }) do items[#items+1] = it end
+    return items
   elseif name == "main" then
     return {
       { text = "New 3D Model...", action = function() Panel.newModelDialog() end },
@@ -4211,14 +4582,16 @@ local function menuItems(name)
       { text = "Import OBJ...", action = function() Panel.importOBJ() end },
       { text = "Export Model (OBJ, glTF, STL, PLY)...", action = exportOBJ },
       { text = "Snapshot View to New Sprite", action = snapshot },
-      { text = "Render Sprites (directions, turntable)...", action = function() X.renderSprites() end },
+      { text = "Render Sprites...", key = "F12", action = function() X.renderSprites() end },
+      { text = "Scene: Background & Light...", action = X.sceneDialog },
       "-",
-      { text = "Scene (background, light)...", action = X.sceneDialog },
-      "-",
+      { text = "Find a Command...", key = "F3", action = function() X.openFind() end },
       { text = "Split with texture", check = function() return (prefs.split or 0) > 0 end, action = toggleSplit },
       { text = "Panel Position...", action = positionDialog },
       { text = "Reset Panel Position", action = resetPosition },
-      { text = "Keys...", action = showHelp },
+      { text = "Keys and Help...", key = "F1", action = function() X.openHelp() end },
+      { text = "First Steps", check = function() return prefs.stepsDone ~= true end,
+        action = function() prefs.stepsDone = not prefs.stepsDone or nil; if not prefs.stepsDone then S.steps = {} end end },
       "-",
       { text = "Close Panel", action = function() Panel.close() end },
     }
@@ -4228,6 +4601,7 @@ end
 
 local function openMenu(name, x, y)
   S.menu = { name = name, x = x, y = y, items = menuItems(name) }
+  S.find, S.help = nil, nil
   S.tipShow, S.tipFor = false, nil
 end
 
@@ -4246,14 +4620,29 @@ local function textH(gc)
   return 8
 end
 
+local function wrapText(gc, text, width)
+  local lines, line = {}, ""
+  for word in text:gmatch("%S+") do
+    local try = line == "" and word or (line .. " " .. word)
+    if textW(gc, try) > width and line ~= "" then
+      lines[#lines+1] = line
+      line = word
+    else
+      line = try
+    end
+  end
+  if line ~= "" then lines[#lines+1] = line end
+  return lines
+end
+
 local function hit(x, y, w, h, action, opts)
   S.hits[#S.hits+1] = { x = x, y = y, w = w, h = h, action = action,
-    tip = opts and opts.tip, id = opts and opts.id, dbl = opts and opts.dbl }
+    tip = opts and opts.tip, id = opts and opts.id, dbl = opts and opts.dbl, menu = opts and opts.menu, ctx = opts and opts.ctx }
 end
 
 local function isHover(x, y, w, h)
   local m = S.mouse
-  return m and not S.menu and m.x >= x and m.y >= y and m.x < x + w and m.y < y + h
+  return m and not S.menu and not S.find and not S.help and m.x >= x and m.y >= y and m.x < x + w and m.y < y + h
 end
 
 -- o: label | icon, active, style ("btn" | "set" | "tool" | "flat"), tip, w
@@ -4308,19 +4697,26 @@ local function drawShelf(gc)
   local y0 = HEADER_H
   gc.color = T.workspace
   gc:fillRect(Rectangle(0, y0, TOOL_W, S.ch - HEADER_H - STATUS_H))
-  if S.mode == "uvedit" then return end
+  if S.mode == "uvedit" or not S.mesh then return end
   local tools = S.mode == "edit" and EDIT_TOOLS or (S.mode == "object" and OBJECT_TOOLS or PAINT_TOOLS)
   local y = y0 + 2
   local bw, bh = TOOL_W - 2, 22
   local cur = currentTool()
-  for _, id in ipairs(tools) do
-    local tid = id
-    local act = function() setTool(tid) end
-    if tid == "loopcut" then act = function() X.armLoopCut() end
-    elseif tid == "inset" then act = function() X.opInset() end end
-    button(gc, 1, y, bw, bh, { icon = id, style = "tool", active = cur == id or (tid == "loopcut" and S.loopCut),
-      tip = TIPS[id], action = act })
+  -- a short panel: smaller buttons, then a "more" button for the rest
+  local room = S.ch - HEADER_H - STATUS_H - 4
+  local n = #tools
+  if n * bh > room then bh = max(17, floor(room / n)) end
+  if n * bh > room then n = max(0, floor(room / bh) - 1) end
+  for i = 1, n do
+    local id = tools[i]
+    button(gc, 1, y, bw, bh, { icon = id, style = "tool", active = cur == id or (id == "loopcut" and S.loopCut),
+      tip = TIPS[id], action = function() X.useTool(id) end })
     y = y + bh
+  end
+  if n < #tools then
+    local my = y
+    button(gc, 1, y, bw, bh, { icon = "right", style = "tool", tip = { "More tools" }, menu = "tools",
+      action = function() openMenu("tools", TOOL_W, my); S.menu.float = true end })
   end
 end
 
@@ -4331,14 +4727,19 @@ local function drawHeader(gc)
   local y, h = 2, BTN_H
   local x = 2
   -- mode buttons (Aseprite button set)
-  for _, md in ipairs({ { "object", "Object" }, { "edit", "Edit" }, { "paint", "Paint" }, { "uvedit", "UV" } }) do
+  if not S.mesh then
+    gc.color = T.menuText
+    gc:fillText("Pixel 3D", x + 6, (HEADER_H - textH(gc)) // 2)
+  end
+  for _, md in ipairs(S.mesh and X.MODES or {}) do
     local mode = md[1]
     local w = textW(gc, md[2]) + 12
     x = button(gc, x, y, w, h, { label = md[2], style = "set", active = S.mode == mode, tip = TIPS[mode],
       action = function() setMode(mode) end })
   end
   x = x + 6
-  if S.mode == "edit" then
+  -- (a very narrow panel leaves them to the Select menu)
+  if S.mesh and S.mode == "edit" and S.cw - x > 63 + 16 + 46 then
     for _, sm in ipairs({ { "vert", "vert", "vert" }, { "edge", "edge", "edgeMode" }, { "face", "face", "faceMode" } }) do
       local mode = sm[1]
       x = button(gc, x, y, 19, h, { icon = sm[2], style = "set", active = S.sel.mode == mode, tip = TIPS[sm[3]],
@@ -4347,25 +4748,9 @@ local function drawHeader(gc)
     x = x + 6
   end
 
-  local menus
-  if S.mode == "edit" then menus = { "View", "Select", "Add", "Mesh", "UV" }
-  elseif S.mode == "object" then menus = { "View", "Select", "Add", "Object", "Animate" }
-  elseif S.mode == "uvedit" then menus = { "UVs" }
-  else menus = { "View", "Brush" } end
-  for _, name in ipairs(menus) do
-    local mx = x
-    local w = textW(gc, name) + 10
-    local open = S.menu and S.menu.name == name:lower()
-    local hot = open or isHover(x, 0, w, HEADER_H)
-    if hot then
-      gc.color = open and T.menuHlFace or T.menuHotFace
-      gc:fillRect(Rectangle(x, 1, w, HEADER_H - 2))
-    end
-    gc.color = open and T.menuHlText or (hot and T.menuHotText or T.menuText)
-    gc:fillText(name, x + 5, (HEADER_H - textH(gc)) // 2)
-    hit(x, 0, w, HEADER_H, function() openMenu(name:lower(), mx, HEADER_H) end, { tip = TIPS.menus })
-    x = x + w
-  end
+  local menus = S.mesh and X.MENUS[S.mode] or {}
+  local need = 0
+  for _, name in ipairs(menus) do need = need + textW(gc, name) + 10 end
 
   -- right side, from the right edge leftwards
   local rx = S.cw - 2
@@ -4375,24 +4760,37 @@ local function drawHeader(gc)
   end
   rbutton(20, { icon = "close", tip = TIPS.close, action = function() Panel.close() end })
   rx = rx - 2
-  rbutton(20, { icon = "burger", tip = TIPS.main, active = S.menu and S.menu.name == "main",
-    action = function() openMenu("main", S.cw - 230, HEADER_H) end })
+  rbutton(20, { icon = "burger", tip = TIPS.main, active = S.menu and S.menu.name == "main", menu = "main",
+    action = function() openMenu("main", S.cw, HEADER_H) end })
   rx = rx - 2
-  rbutton(textW(gc, "Split") + 12, { label = "Split", active = (prefs.split or 0) > 0, tip = TIPS.split, action = toggleSplit })
-  rx = rx - 6
-  rbutton(textW(gc, "Shade") + 12, { label = "Shade", style = "set", active = S.shading, tip = TIPS.shade,
-    action = function() S.shading = not S.shading; sceneChanged() end })
-  rbutton(textW(gc, "X-Ray") + 12, { label = "X-Ray", style = "set", active = S.xray, tip = TIPS.xray,
-    action = function() S.xray = not S.xray; sceneChanged() end })
+  if rx - 22 - x > 16 then
+    rbutton(20, { icon = "find", tip = TIPS.find, active = S.find ~= nil, action = function() X.openFind() end })
+    rx = rx - 2
+  end
+  local brushLabel = "Size " .. S.brush
+  local brushW = (S.mesh and S.mode == "paint") and textW(gc, brushLabel) + 10 + 32 + 22 + 6 or 0
+  if rx - x - brushW < 16 then brushW = 0 end
+  -- buttons that are also in the menus give way first
+  local wSplit = textW(gc, "Split") + 12
+  local wShade, wXray = textW(gc, "Shade") + 12, textW(gc, "X-Ray") + 12
+  if rx - wSplit - x - need - brushW > 6 then
+    rbutton(wSplit, { label = "Split", active = (prefs.split or 0) > 0, tip = TIPS.split, action = toggleSplit })
+    rx = rx - 4
+  end
+  if S.mesh and S.mode ~= "uvedit" and rx - wShade - wXray - x - need - brushW > 6 then
+    rbutton(wShade, { label = "Shade", style = "set", active = S.shading, tip = TIPS.shade,
+      action = function() S.shading = not S.shading; sceneChanged() end })
+    rbutton(wXray, { label = "X-Ray", style = "set", active = S.xray, tip = TIPS.xray,
+      action = function() S.xray = not S.xray; sceneChanged() end })
+  end
 
-  if S.mode == "paint" then
-    rx = rx - 8
+  if brushW > 0 then
+    rx = rx - 6
     rbutton(16, { label = "+", tip = TIPS.brushPlus, action = function() X.setBrushSize(S.brush + 1) end })
-    local label = "Size " .. S.brush
-    local w = textW(gc, label) + 10
+    local w = textW(gc, brushLabel) + 10
     rx = rx - w
     gc.color = T.btnText
-    gc:fillText(label, rx + 5, y + (h - textH(gc)) // 2)
+    gc:fillText(brushLabel, rx + 5, y + (h - textH(gc)) // 2)
     rbutton(16, { label = "-", tip = TIPS.brushMinus, action = function() X.setBrushSize(S.brush - 1) end })
     rx = rx - 22
     local fg = app.fgColor
@@ -4401,27 +4799,92 @@ local function drawHeader(gc)
     gc:fillRect(Rectangle(rx + 3, y + 3, 14, h - 6))
     hit(rx, y, 20, h, function() end, { tip = TIPS.fg })
   end
+
+  -- menus; the ones that do not fit go into one ">" menu
+  local function title(name, w, id, icon)
+    local mx = x
+    local open = S.menu and S.menu.name == id
+    local hot = open or isHover(x, 0, w, HEADER_H)
+    if hot then
+      gc.color = open and T.menuHlFace or T.menuHotFace
+      gc:fillRect(Rectangle(x, 1, w, HEADER_H - 2))
+    end
+    local tc = open and T.menuHlText or (hot and T.menuHotText or T.menuText)
+    gc.color = tc
+    if icon then drawIcon(gc, icon, x + (w - 3) // 2, (HEADER_H - 5) // 2, tc)
+    else gc:fillText(name, x + 5, (HEADER_H - textH(gc)) // 2) end
+    hit(x, 0, w, HEADER_H, function() openMenu(id, mx, HEADER_H) end, { tip = icon and { "More menus" } or TIPS.menus, menu = id })
+    x = x + w
+  end
+  local room = rx - x - 2
+  local hidden = {}
+  for i, name in ipairs(menus) do
+    local w = textW(gc, name) + 10
+    local rest = (i < #menus) and 14 or 0
+    if #hidden > 0 or (need > room and w + rest > room) then hidden[#hidden+1] = name
+    else title(name, w, name:lower()); room, need = room - w, need - w end
+  end
+  S.hiddenMenus = hidden
+  if #hidden > 0 then title("", 14, "more", "right") end
 end
 
+X.HINTS = {
+  object = {
+    select = "Click selects, drag = box | Right click = menu | G R S move, rotate, scale | Tab = edit the shape | Shift+A add | F3 find",
+    move = "Drag moves the selection | X Y Z lock an axis | Ctrl = no snap | Right drag orbits",
+    rotate = "Drag rotates the selection | X Y Z choose the axis | Ctrl = no snap | Right drag orbits",
+    scale = "Drag scales the selection | X Y Z = one axis | Right drag orbits",
+  },
+  edit = {
+    select = "1 2 3 points, edges, faces | Click, Alt+click = loop | Right click = menu | G R S E | Tab = back to objects | F3 find",
+    move = "Drag moves what is selected | X Y Z lock an axis | Ctrl = no snap | Right drag orbits",
+    rotate = "Drag rotates what is selected | X Y Z choose the axis | Right drag orbits",
+    scale = "Drag scales what is selected | X Y Z = one axis | Right drag orbits",
+    extrude = "Drag pulls the selected faces or edges out | Ctrl = no snap | Right drag orbits",
+  },
+  paint = {
+    draw = "Drag paints with Aseprite's brush and color | Shift+click = line | Alt+click takes a color | [ ] size | Right drag orbits",
+    erase = "Drag makes pixels transparent | [ ] size | Right drag orbits",
+    fill = "Click fills the area | Shift+click = the whole face | Alt+click takes a color",
+    pick = "Click takes the color under the mouse | B = back to drawing",
+    line = "Drag a line on one face | [ ] size",
+    rect = "Drag a rectangle on one face | [ ] size",
+    ellipse = "Drag an ellipse on one face | [ ] size",
+    blur = "Drag softens the pixels | [ ] size",
+    spray = "Drag sprinkles pixels | [ ] size",
+  },
+}
+
 local function statusHint()
+  if S.help then return "Wheel or arrows scroll | Esc closes" end
+  if S.find then
+    local e = S.find.list[S.find.sel]
+    return (e and e.c.tip and (e.c.tip .. " | ") or "") .. "Enter runs | Up / Down choose | Esc closes"
+  end
+  if S.menu then
+    local m = S.menu
+    while m.child and m.child.sel do m = m.child end
+    local it = m.sel and m.items[m.sel]
+    if it and it ~= "-" then return it.tip or X.byPrefix(X.MENU_TIPS, it.text) or it.text end
+    return "Type to find any command"
+  end
   if S.modal then
     local ax = S.modal.axisName and ("  along " .. S.modal.axisName:upper()) or ""
-    return (S.modal.info or S.modal.kind) .. ax .. "   X/Y/Z axis | click OK | RMB/Esc cancel | Ctrl no snap"
+    return (S.modal.info or S.modal.kind) .. ax .. " | Click = OK | Right click or Esc = cancel | X Y Z axis | Ctrl = no snap"
   end
+  if S.slide then return (S.modalInfo or "Slide") .. " | Click places the cut | Esc = middle | Ctrl = free" end
+  if S.loopCut then return "Loop cut: point at an edge, click cuts | Wheel = number of cuts (" .. S.loopCut.cuts .. ") | Esc cancels" end
   if S.hoverTip then
     local t = S.hoverTip
     return t[1] .. (t[2] and ("  (" .. t[2] .. ")") or "")
   end
-  if S.mode == "object" then
-    return "Click select | Shift+A add | G R S | Shift+D duplicate | Tab edit | MMB/RMB orbit"
-  elseif S.mode == "edit" then
-    return "1 2 3 vert/edge/face | Alt+click loop | G R S E | Tab object | MMB/RMB orbit"
-  end
-  if S.slide then return (S.modalInfo or "Slide") .. "   move the mouse | click places | Esc = middle | Ctrl = free" end
+  if not S.mesh then return "Start with one of the buttons above" end
   if S.mode == "uvedit" then
-    return S.modalInfo or "Click / Shift+click faces | drag moves | drag a white corner to reshape | R rotate | X Y flip | = - scale | L linked | A all | wheel zoom"
+    return S.modalInfo or "Click selects, L = connected | Drag moves | R rotate | X Y flip | = - scale | Wheel zooms, right drag moves the view"
   end
-  return "LMB paint | Alt+LMB pick | [ ] size | Shift+click line | Shift+X mirror | MMB/RMB orbit"
+  local h = X.HINTS[S.mode] or {}
+  local id = currentTool()
+  return h[id] or (TIPS[id] and TIPS[id][1] .. " | Right drag orbits") or "Right drag orbits"
 end
 
 local function drawStatus(gc)
@@ -4429,24 +4892,62 @@ local function drawStatus(gc)
   gc.color = T.statusFace
   gc:fillRect(Rectangle(0, y, S.cw, STATUS_H))
   local ty = y + (STATUS_H - textH(gc)) // 2
-  gc.color = T.statusText
-  gc:fillText(statusHint(), 6, ty)
+  -- right: model info, shorter when there is no room
   local right = ""
   if S.mesh then
     local o = activeObj()
-    right = (o and (o.name .. " | ") or "") .. "Objects " .. #S.mesh.objects .. " | Verts " .. #S.mesh.verts .. " | Faces " .. #S.mesh.faces
-    if S.tex then right = right .. " | " .. S.tex.w .. "x" .. S.tex.h end
+    local size = S.tex and (S.tex.w .. "x" .. S.tex.h) or ""
+    local name = o and (o.name .. " | ") or ""
+    local function n(label, total, sel) return label .. " " .. (sel and sel .. "/" or "") .. total end
+    local ed = S.mode == "edit" and S.sel.mode
+    local info = "Objects " .. #S.mesh.objects
+      .. " | " .. n("Verts", #S.mesh.verts, ed == "vert" and count(S.sel.verts))
+      .. " | " .. n("Faces", #S.mesh.faces, ed == "face" and count(S.sel.faces))
+    if ed == "edge" then info = info .. " | Edges selected " .. count(S.sel.edges) end
+    for _, c in ipairs({ name .. info .. " | " .. size, name .. n("Faces", #S.mesh.faces) .. " | " .. size, size, "" }) do
+      right = c
+      if textW(gc, c) < S.cw * 0.42 then break end
+    end
   end
-  local rw = textW(gc, right)
-  if S.msg then
-    local w = textW(gc, S.msg) + 10
-    local mx = S.cw - rw - w - 16
-    part(gc, "sunken_normal", mx, y + 1, w, STATUS_H - 2, T.face)
-    gc.color = S.msgError and T.error or T.text
-    gc:fillText(S.msg, mx + 5, ty)
+  local rw = right ~= "" and textW(gc, right) + 8 or 0
+  local room = S.cw - rw - 12
+  -- left: the hint, cut at a " | " when it is too long
+  local hint = statusHint()
+  while textW(gc, hint) > room do
+    local short = hint:match("^(.*) | .-$")
+    if not short then hint = X.fit(gc, hint, room); break end
+    hint = short
   end
   gc.color = T.statusText
-  gc:fillText(right, S.cw - rw - 8, ty)
+  gc:fillText(hint, 6, ty)
+  gc:fillText(right, S.cw - rw, ty)
+  -- messages: beside the hint, or in a box above the bar; they fade out
+  local age = S.msgAt and os.time() - S.msgAt or 0
+  if S.msg and age <= (S.msgError and 30 or 10) then
+    local w = textW(gc, S.msg) + 10
+    local x0 = 6 + textW(gc, hint) + 8
+    if x0 + w <= S.cw - rw - 6 then
+      local mx = S.cw - rw - w - 8
+      part(gc, "sunken_normal", mx, y + 1, w, STATUS_H - 2, T.face)
+      gc.color = S.msgError and T.error or T.text
+      gc:fillText(S.msg, mx + 5, ty)
+    elseif not S.menu and not S.find and not S.help then
+      local lines = wrapText(gc, S.msg, min(340, S.cw - TOOL_W - 24))
+      local lh = textH(gc) + 3
+      w = 0
+      for _, l in ipairs(lines) do w = max(w, textW(gc, l)) end
+      w = w + 14
+      local h = #lines * lh + 7
+      local bx, by = max(TOOL_W + 4, (S.cw - w) // 2), y - h - 4
+      -- beside the box in the bottom left corner, above it when there is no room
+      if S.cornerBox and bx < S.cornerBox.r + 6 then
+        if S.cornerBox.r + 6 + w <= S.cw - 4 then bx = S.cornerBox.r + 6 else by = S.cornerBox.y - h - 4 end
+      end
+      part(gc, "tooltip", bx, by, w, h, T.tipFace)
+      gc.color = S.msgError and T.error or T.tipText
+      for i, l in ipairs(lines) do gc:fillText(l, bx + 7, by + 5 + (i - 1) * lh) end
+    end
+  end
 end
 
 -- navigation gizmo (Blender's axis ball): click an axis to look along it
@@ -4498,36 +4999,65 @@ local function drawGizmo(gc)
       gc:fillText(g.label, floor(it.x - textW(gc, g.label) / 2), floor(it.y - textH(gc) / 2))
     end
     local gg = g
-    hit(floor(it.x - r), floor(it.y - r), r * 2, r * 2, function() setView(gg.yaw, gg.pitch) end,
+    hit(floor(it.x - r), floor(it.y - r), r * 2, r * 2, function()
+      -- already looking along it: turn to the other side
+      if abs(S.cam.pitch - math.rad(gg.pitch)) < 0.03 and abs(math.sin((S.cam.yaw - math.rad(gg.yaw)) / 2)) < 0.02 then
+        if gg.pitch == 0 then setView(gg.yaw + 180, 0) else setView(0, -gg.pitch) end
+      else setView(gg.yaw, gg.pitch) end
+    end,
       { tip = TIPS.gizmo, id = "gizmo" })
   end
   -- two small buttons under the ball: persp/ortho and frame
   local by = cy + GIZMO_R + 4
   button(gc, cx - 21, by, 20, 16, { label = S.cam.ortho and "O" or "P", tip = TIPS.persp,
-    action = function() S.cam.ortho = not S.cam.ortho; sceneChanged() end })
+    action = X.togglePersp })
   button(gc, cx + 1, by, 20, 16, { label = "F", tip = TIPS.frame, action = function() frameModel(); sceneChanged() end })
 end
 
 -- object list (Blender's outliner), top right under the gizmo
+function X.outW()
+  local _, _, vw = viewport()
+  return vw < 340 and 86 or OUT_W
+end
+
 local function outlinerRect()
   local vx, vy, vw, vh = viewport()
   local _, gy = gizmoCenter()
-  local x = vx + vw - OUT_W - 6
-  local y = gy + GIZMO_R + 26
+  local ow = X.outW()
+  local x = vx + vw - ow - 6
+  local y = S.mode == "uvedit" and vy + 6 or gy + GIZMO_R + 26
   local rows = S.mesh and #S.mesh.objects or 0
-  local maxRows = max(1, floor((vy + vh - y - 24) / ROW_H))
+  local maxRows = max(0, floor((vy + vh - y - 8) / ROW_H))
   local shown = S.outlinerOpen and min(rows, maxRows) or 0
-  return x, y, OUT_W, shown * ROW_H, maxRows
+  return x, y, ow, shown * ROW_H, maxRows
+end
+
+-- a click in the object list. Texture Paint, UV and Edit Mode stay: only the
+-- object they work on changes
+function X.pickRow(oi)
+  if S.mode ~= "object" then
+    S.active = oi
+    S.objSel = { [oi] = true }
+    setMode(S.mode)
+    return
+  end
+  local shift = S.lastShift
+  if not shift then S.objSel = {} end
+  if shift and S.objSel[oi] and S.active == oi then S.objSel[oi] = nil
+  else S.objSel[oi] = true; S.active = oi end
+  sceneChanged()
 end
 
 -- the object list looks like rows of Aseprite's timeline (each object is a layer)
 local function drawOutliner(gc)
   if not S.mesh or not S.outlinerOpen or #S.mesh.objects == 0 then return end
   local x, y, w, h, maxRows = outlinerRect()
+  if maxRows < 1 then return end
   local objs = S.mesh.objects
   local hid = hiddenSet()
   S.outScroll = max(0, min(S.outScroll or 0, #objs - maxRows))
   local first = S.outScroll + 1
+  local bar = #objs > maxRows and 5 or 0
   gc.color = T.border
   gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
   local ry = y
@@ -4537,7 +5067,7 @@ local function drawOutliner(gc)
     local selected = S.objSel[oi] or active
     local hov = isHover(x, ry, w, ROW_H)
     local pid = selected and "timeline_active" or (hov and "timeline_hover" or "timeline_normal")
-    part(gc, pid, x, ry, w, ROW_H, selected and T.tlActive or (hov and T.tlHover or T.tlFace))
+    part(gc, pid, x, ry, w - bar, ROW_H, selected and T.tlActive or (hov and T.tlHover or T.tlFace))
     local col = selected and T.tlActiveText or (hid[oi] and T.disabled or T.tlText)
     -- eye cell, like the timeline
     local eid = hid[oi] and "timeline_closed_eye_normal" or "timeline_open_eye_normal"
@@ -4548,86 +5078,939 @@ local function drawOutliner(gc)
     hit(x, ry, 16, ROW_H, function() toggleHidden(oiC) end,
       { tip = { hid[oi] and "Show" or "Hide", "H", "Same as the eye in Aseprite's timeline: the object's layer is shown or hidden." } })
     gc.color = col
-    local name = o.name
-    while #name > 3 and textW(gc, name) > w - 24 do name = name:sub(1, -2) end
-    if name ~= o.name then name = name .. ".." end
-    gc:fillText(name, x + 18, ry + (ROW_H - textH(gc)) // 2)
-    hit(x + 16, ry, w - 16, ROW_H, function()
-      if S.mode ~= "object" then setMode("object") end
-      local shift = S.lastShift
-      if not shift then S.objSel = {} end
-      if shift and S.objSel[oiC] and S.active == oiC then S.objSel[oiC] = nil
-      else S.objSel[oiC] = true; S.active = oiC end
-      sceneChanged()
-    end, { tip = TIPS.outliner, dbl = function() opRename(oiC) end })
+    gc:fillText(X.fit(gc, o.name, w - 22 - bar), x + 18, ry + (ROW_H - textH(gc)) // 2)
+    hit(x + 16, ry, w - 16, ROW_H, function() X.pickRow(oiC) end, { tip = TIPS.outliner, dbl = function() opRename(oiC) end,
+      ctx = function()
+        if S.mode ~= "object" then setMode("object") end
+        if not S.objSel[oiC] then S.objSel = { [oiC] = true } end
+        S.active = oiC
+        sceneChanged()
+      end })
     ry = ry + ROW_H
   end
+  if bar > 0 then
+    -- scroll bar: more objects than rows
+    gc.color = T.tlFace
+    gc:fillRect(Rectangle(x + w - bar, y, bar, h))
+    local kh = max(6, floor(h * maxRows / #objs))
+    gc.color = T.disabled
+    gc:fillRect(Rectangle(x + w - bar + 1, y + floor((h - kh) * S.outScroll / max(1, #objs - maxRows)), bar - 2, kh))
+  end
+end
+
+-------------------------------------------------------------------------------
+-- menus: submenus, scrolling when the panel is short, keyboard, and what is
+-- built from the same tables: command search, right-click menu, help sheet
+-------------------------------------------------------------------------------
+-- header menus of every mode; search and help read the menus through this list
+X.MENUS = {
+  object = { "View", "Select", "Add", "Object", "Animate", "Render" },
+  edit = { "View", "Select", "Add", "Mesh", "UV", "Render" },
+  paint = { "View", "Brush", "Render" },
+  uvedit = { "UVs" },
+}
+X.MODES = { { "object", "Object" }, { "edit", "Edit" }, { "paint", "Paint" }, { "uvedit", "UV" } }
+
+-- status bar text for menu items that are not clear from their name
+X.MENU_TIPS = {
+  ["Shading"] = "Off = exact texture colors. How the light falls is set in Scene: Background & Light",
+  ["Scene: Background"] = "Light direction, shadow lightness, shade steps and the background color of this model",
+  ["Render Sprites"] = "4 / 8 directions or a turntable, with dithering, palette ramps and outlines, into a new sprite",
+  ["Snapshot"] = "The view exactly as you see it, without the grid, as a new sprite",
+  ["Pixel Size"] = "Bigger pixels draw faster and look closer to a small sprite",
+  ["Reference Images"] = "A picture behind the model in front / side / top view, to model after a drawing",
+  ["Use This Sprite"] = "The open sprite becomes the texture of a new model",
+  ["Split"] = "Leaves room on the left for Aseprite's own canvas (the flat texture)",
+  ["Isometric"] = "45 degrees, 2:1 pixel lines, flat projection",
+  ["Orbit Around"] = "Off = turn around the middle of the view",
+  ["Trackpad"] = "Two fingers orbit, Shift + two fingers move, pinch zooms",
+  ["Edges while"] = "Shows the model's edges in Texture Paint",
+  ["Base Color"] = "The color new and empty faces are filled with",
+  ["Fill Empty"] = "Fills only transparent pixels of the faces, your painting stays",
+  ["Join"] = "The selected objects become part of the active one",
+  ["Separate Loose"] = "Every unconnected piece becomes its own object",
+  ["Flip Normals"] = "Turns faces inside out: use it when a face is only visible from behind",
+  ["Unwrap Everything"] = "Lays all faces out again; painted pixels move along",
+  ["Pack Tight"] = "Moves the pieces together and shrinks the texture as far as possible",
+  ["Unwrap New"] = "Gives new faces their own place on the texture, the others stay",
+  ["Grow texture"] = "The canvas gets bigger by itself when new faces do not fit",
+  ["Symmetrize"] = "The left half becomes a mirror copy of the right half",
+  ["Auto Keying"] = "Every move, turn or scale makes a keyframe on the current frame",
+  ["Smooth start"] = "Off = constant speed between keys",
+  ["Onion skin"] = "Outlines of the frame before (red) and after (green)",
+  ["Insert Keyframe"] = "Remembers where the selected objects are on this frame",
+  ["Lathe"] = "Draw half an outline, it is spun into a round shape",
+}
+
+-- words people look for that are not in the item's name
+X.FIND_WORDS = {
+  ["Render Sprites"] = "dithering outline palette colors ramp spritesheet directions turntable export frames png gif isometric game spin antialias",
+  ["Scene: Background"] = "light sun lighting shadow color ambient shade steps settings toon",
+  ["Shading"] = "light lighting shadow flat colors",
+  ["Export Model"] = "save blender godot unity 3d print file",
+  ["Import OBJ"] = "load open blender file",
+  ["Snapshot"] = "screenshot picture export png",
+  ["Pixel Size"] = "resolution quality speed faster slow",
+  ["Perspective"] = "orthographic flat camera",
+  ["Isometric"] = "camera game view",
+  ["Reference Images"] = "background picture blueprint photo",
+  ["Reference: "] = "background picture blueprint photo",
+  ["Unwrap"] = "uv texture layout",
+  ["Pack Tight"] = "uv texture smaller space",
+  ["Base Color"] = "fill paint material",
+  ["Bevel"] = "round corners chamfer",
+  ["Loop Cut"] = "split edge ring add edges",
+  ["Merge"] = "weld join vertices",
+  ["Make Face"] = "fill hole connect",
+  ["Flip Normals"] = "inside out invisible face",
+  ["Separate"] = "split detach part",
+  ["Mirror X"] = "symmetry both sides",
+  ["Symmetrize"] = "mirror symmetry",
+  ["Insert Keyframe"] = "animation pose record",
+  ["Play"] = "animation preview stop",
+  ["Onion"] = "ghost frames animation",
+  ["Snap"] = "grid step pixels",
+  ["Grow texture"] = "canvas size resize automatic",
+  ["Panel Position"] = "size resize window layout margins",
+  ["Trackpad"] = "macbook touchpad gestures navigation",
+  ["Keys and Help"] = "shortcuts keyboard manual cheat sheet",
+  ["Lathe"] = "vase bottle spin profile round",
+  ["Object list"] = "outliner layers",
+}
+
+function X.byPrefix(t, text)
+  local best, bl
+  for k, v in pairs(t) do
+    if text:sub(1, #k) == k and (not bl or #k > bl) then best, bl = v, #k end
+  end
+  return best
+end
+
+-- text cut to a width
+function X.fit(gc, s, w)
+  if textW(gc, s) <= w then return s end
+  while #s > 1 and textW(gc, s .. "..") > w do s = s:sub(1, -2) end
+  return s .. ".."
+end
+
+-- the items of a menu whose text starts with the given words, in that order
+function X.pick(name, texts, out)
+  out = out or {}
+  local items = menuItems(name)
+  for _, t in ipairs(texts) do
+    if t == "-" then
+      if #out > 0 and out[#out] ~= "-" then out[#out+1] = "-" end
+    else
+      for _, it in ipairs(items) do
+        if it ~= "-" and it.text:sub(1, #t) == t then out[#out+1] = it; break end
+      end
+    end
+  end
+  return out
+end
+
+function X.toolItems(mode)
+  mode = mode or S.mode
+  local items = {}
+  local list = mode == "edit" and EDIT_TOOLS or mode == "object" and OBJECT_TOOLS or mode == "paint" and PAINT_TOOLS or {}
+  for _, id in ipairs(list) do
+    local tid = id
+    items[#items+1] = { text = TIPS[id] and TIPS[id][1] or id, key = TIPS[id] and TIPS[id][2],
+      tip = TIPS[id] and TIPS[id][3], check = function() return currentTool() == tid end,
+      action = function() X.useTool(tid) end }
+  end
+  return items
+end
+
+function X.useTool(id)
+  if id == "loopcut" then X.armLoopCut()
+  elseif id == "inset" then X.opInset()
+  else setTool(id) end
+end
+
+function X.overflowItems()
+  local items = {}
+  for _, name in ipairs(S.hiddenMenus or {}) do items[#items+1] = { text = name, sub = name:lower() } end
+  return items
+end
+
+function X.invertObjects()
+  if not needModel() then return end
+  local hid, sel = hiddenSet(), {}
+  for oi in ipairs(S.mesh.objects) do if not S.objSel[oi] and not hid[oi] then sel[oi] = true end end
+  S.objSel = sel
+  S.active = next(sel) or S.active
+  sceneChanged()
+end
+
+function X.isoView()
+  S.cam.yaw, S.cam.pitch, S.cam.ortho = math.rad(45), math.rad(30), true
+  S.autoPersp = nil
+  sceneChanged()
+end
+
+-- right-click menu: what fits the mode and the selection
+function X.contextItems()
+  local items
+  if S.mode == "object" then
+    if next(S.objSel) then
+      items = X.pick("object", { "Move", "Rotate", "Scale", "-", "Duplicate", "Copy", "Paste" })
+      if count(S.objSel) > 1 then X.pick("object", { "Join" }, items) end
+      X.pick("object", { "Rename", "Hide", "Delete", "-" }, items)
+      X.pick("animate", { "Insert Keyframe" }, items)
+      X.pick("view", { "Frame Selected" }, items)
+      items[#items+1] = "-"
+      items[#items+1] = { text = "Edit Its Shape", key = "Tab", action = function() setMode("edit") end }
+      items[#items+1] = { text = "Paint It", key = "Ctrl+Tab", action = function() setMode("paint") end }
+    else
+      items = { { text = "Add", sub = "add" } }
+      X.pick("object", { "Paste", "Unhide All" }, items)
+      X.pick("select", { "All / None" }, items)
+      items[#items+1] = "-"
+      X.pick("view", { "Frame All", "Look From" }, items)
+      X.pick("render", { "Render Sprites", "Scene" }, items)
+    end
+  elseif S.mode == "edit" then
+    local m = S.sel.mode
+    items = X.pick("mesh", { "Move", "Rotate", "Scale", "-" })
+    if m == "face" then X.pick("mesh", { "Extrude", "Inset", "Subdivide", "Triangulate", "Duplicate", "Separate", "Flip Normals" }, items)
+    elseif m == "edge" then X.pick("mesh", { "Extrude", "Bevel", "Loop Cut", "Make Face" }, items)
+    else X.pick("mesh", { "Merge", "Make Face", "Bevel", "Loop Cut" }, items) end
+    X.pick("mesh", { "Delete", "-" }, items)
+    X.pick("select", { "All / None", "Linked" }, items)
+    X.pick("view", { "Frame Selected" }, items)
+    items[#items+1] = "-"
+    items[#items+1] = { text = "All Mesh Commands", sub = "mesh" }
+    items[#items+1] = { text = "UV", sub = "uv" }
+  elseif S.mode == "paint" then
+    items = { { text = "Tool", sub = "tools" } }
+    X.pick("brush", { "Smaller Brush", "Bigger Brush", "Mirror X", "-", "Base Color", "Fill Empty" }, items)
+    items[#items+1] = "-"
+    X.pick("view", { "Edges while", "X-Ray", "Shading", "Frame All" }, items)
+    items[#items+1] = "-"
+    items[#items+1] = { text = "Object Mode", action = function() setMode("object") end }
+  else
+    items = menuItems("uvs")
+  end
+  return items
+end
+
+function X.menuLayout(gc, m)
+  local w = 110
+  for _, it in ipairs(m.items) do
+    if it ~= "-" then w = max(w, textW(gc, it.text) + (it.key and textW(gc, it.key) + 14 or 0) + 30) end
+  end
+  w = min(w, S.cw - 4)
+  local h = 0
+  for _, it in ipairs(m.items) do h = h + (it == "-" and 7 or 16) end
+  local x, y = m.x, m.y
+  local bottom = S.ch - 2
+  if m.parent then
+    local p = m.parent.rect
+    local it = m.parent.items[m.idx]
+    y = ((it and it ~= "-" and it._y) or p.y) - 3
+    x = p.x + p.w - 3
+    if x + w > S.cw - 2 then x = p.x - w + 3 end
+    if x < 2 then x = max(2, min(p.x + 24, S.cw - w - 2)); y = y + 18 end
+  else
+    x = max(2, min(x, S.cw - w - 2))
+  end
+  local full = h + 6
+  if y + full > bottom then
+    -- a header menu keeps its place under the header; others move up
+    y = max((m.parent or m.float) and 2 or y, bottom - full)
+  end
+  local vis = min(full, bottom - y)
+  m.scrolls = vis < full
+  m.maxScroll = m.scrolls and (h - (vis - 6 - 18)) or 0
+  m.scroll = max(0, min(m.scroll or 0, m.maxScroll))
+  m.rect = { x = x, y = y, w = w, h = vis }
+end
+
+function X.menuDraw(gc, m)
+  X.menuLayout(gc, m)
+  local r = m.rect
+  local x, y, w = r.x, r.y, r.w
+  local rowH, th = 16, textH(gc)
+  part(gc, "menu", x, y, w, r.h, T.menuFace)
+  local top, bot = y + 3, y + r.h - 3
+  if m.scrolls then
+    top, bot = top + 9, bot - 9
+    drawIcon(gc, "up", x + w // 2 - 2, y + 6, m.scroll > 0 and T.menuText or T.disabled)
+    drawIcon(gc, "down", x + w // 2 - 2, y + r.h - 9, m.scroll < m.maxScroll and T.menuText or T.disabled)
+  end
+  local yy = top - m.scroll
+  for i, it in ipairs(m.items) do
+    local h = it == "-" and 7 or rowH
+    local seen = yy >= top and yy + h <= bot + 1
+    if it == "-" then
+      if seen then
+        gc.color = T.disabled
+        gc:fillRect(Rectangle(x + 4, yy + 3, w - 8, 1))
+      end
+    else
+      it._y, it._h = seen and yy or nil, h
+      if seen then
+        local hot = m.sel == i or (m.child and m.child.idx == i)
+        if hot then
+          gc.color = T.menuHotFace
+          gc:fillRect(Rectangle(x + 3, yy, w - 6, h))
+        end
+        local tc = hot and T.menuHotText or T.menuText
+        if it.check and it.check() then drawIcon(gc, "check", x + 6, yy + (h - 6) // 2, tc) end
+        gc.color = tc
+        local kw = it.key and textW(gc, it.key) + 14 or 0
+        gc:fillText(X.fit(gc, it.text, w - 26 - kw), x + 18, yy + (h - th) // 2)
+        if it.sub then drawIcon(gc, "right", x + w - 9, yy + (h - 5) // 2, tc)
+        elseif it.key then
+          gc.color = T.disabled
+          gc:fillText(it.key, x + w - textW(gc, it.key) - 8, yy + (h - th) // 2)
+        end
+      end
+    end
+    yy = yy + h
+  end
+  if m.child then X.menuDraw(gc, m.child) end
+end
+
+-- the menu under a point: menu, item index (nil on borders and separators)
+function X.menuAt(x, y)
+  local found, idx
+  local m = S.menu
+  while m do
+    local r = m.rect
+    if r and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h then
+      found, idx = m, nil
+      for i, it in ipairs(m.items) do
+        if it ~= "-" and it._y and y >= it._y and y < it._y + it._h then idx = i end
+      end
+    end
+    m = m.child
+  end
+  return found, idx
+end
+
+function X.menuOpenSub(m, i)
+  local it = m.items[i]
+  if not (it and it ~= "-" and it.sub) then return end
+  if m.child and m.child.idx == i then return end
+  m.child = { name = it.sub, items = menuItems(it.sub), parent = m, idx = i }
+  m.sel = i
+end
+
+function X.menuScroll(m, d)
+  m.scroll = max(0, min(m.maxScroll or 0, (m.scroll or 0) + d))
+  m.child = nil
+end
+
+function X.menuMove(ev)
+  local dx, dy = ev.x - (S.menuX or ev.x), ev.y - (S.menuY or ev.y)
+  S.menuX, S.menuY = ev.x, ev.y
+  local m, i = X.menuAt(ev.x, ev.y)
+  if m then
+    if m.child and i ~= m.child.idx then
+      -- on the way to the open submenu: do not close it under the mouse
+      local side = (m.child.rect and m.child.rect.x or 0) >= m.rect.x and 1 or -1
+      if dx * side > abs(dy) * 0.5 then return end
+      m.child = nil
+    end
+    if m.scrolls and not i then
+      if ev.y < m.rect.y + 12 then X.menuScroll(m, -8) elseif ev.y >= m.rect.y + m.rect.h - 12 then X.menuScroll(m, 8) end
+    end
+    m.sel = i
+    if i then X.menuOpenSub(m, i) end
+  else
+    if not S.menu.child then S.menu.sel = nil end
+    -- sliding along the header opens the neighbour menus
+    for _, h in ipairs(S.hits) do
+      if h.menu and h.menu ~= S.menu.name and not S.menu.float
+        and ev.x >= h.x and ev.x < h.x + h.w and ev.y >= h.y and ev.y < h.y + h.h then h.action(); return end
+    end
+  end
+end
+
+function X.menuRun(m, i)
+  local it = m.items[i]
+  if not it or it == "-" then return end
+  if it.sub then X.menuOpenSub(m, i); if m.child and m.child.idx == i then m.child.sel = m.child.sel or 1 end return end
+  local root = S.menu
+  if not it.keep then S.menu = nil end
+  if it.action then it.action() end
+  if it.keep and S and S.menu == root then
+    local k = root
+    while k do k.items = menuItems(k.name); k = k.child end
+  end
+end
+
+-- returns true when the click is used up
+function X.menuDown(ev)
+  local m, i = X.menuAt(ev.x, ev.y)
+  if m then
+    if i then
+      X.menuRun(m, i)
+    elseif m.scrolls then
+      if ev.y < m.rect.y + 12 then X.menuScroll(m, -48) elseif ev.y >= m.rect.y + m.rect.h - 12 then X.menuScroll(m, 48) end
+    end
+    return true
+  end
+  local name = S.menu.name
+  S.menu = nil
+  -- another menu title or header button works with the same click
+  if ev.y < HEADER_H and ev.button == MouseButton.LEFT then
+    for _, h in ipairs(S.hits) do
+      if h.menu == name and ev.x >= h.x and ev.x < h.x + h.w then return true end
+    end
+    return false
+  end
+  return true
+end
+
+function X.menuKey(k, ev)
+  local m = S.menu
+  while m.child and m.child.sel do m = m.child end
+  local n = #m.items
+  if k == "arrowdown" or k == "arrowup" or k == "down" or k == "up" then
+    local d = k:match("down") and 1 or -1
+    local i = m.sel or (d == 1 and 0 or n + 1)
+    for _ = 1, n do
+      i = (i - 1 + d) % n + 1
+      if m.items[i] ~= "-" then break end
+    end
+    m.sel, m.child = i, nil
+    -- keep the row in view
+    local y = 0
+    for j = 1, i - 1 do y = y + (m.items[j] == "-" and 7 or 16) end
+    if m.scrolls and m.rect then
+      local vis = m.rect.h - 6 - 18
+      if y < m.scroll then m.scroll = y elseif y + 16 > m.scroll + vis then m.scroll = y + 16 - vis end
+    end
+  elseif k == "arrowright" or k == "right" then
+    if m.sel and m.items[m.sel].sub then X.menuRun(m, m.sel) end
+  elseif k == "arrowleft" or k == "left" then
+    if m.parent then m.parent.child = nil end
+  elseif k == "enter" or k == "numpadenter" then
+    if m.sel then X.menuRun(m, m.sel) end
+  else
+    -- typing in a menu searches all commands
+    local c = X.typed(ev)
+    if c and c ~= " " and not (ev.ctrlKey or ev.metaKey or ev.altKey) then X.openFind(c) end
+  end
+end
+
+-------------------------------------------------------------------------------
+-- command search (F3): every item of every menu of every mode
+-------------------------------------------------------------------------------
+-- the letter typed, whatever keyboard layout is active
+function X.typed(ev)
+  local code = ev.code or ""
+  local c = code:match("^Key(%a)$") or code:match("^Digit(%d)$")
+  if c then return c:lower() end
+  c = ({ Space = " ", Minus = "-", Period = ".", Slash = "/", Equal = "=" })[code]
+  if c then return c end
+  if code == "" and type(ev.key) == "string" and #ev.key == 1 and ev.key:byte() >= 32 then return ev.key:lower() end
+  return nil
+end
+
+function X.commands()
+  local list, seen = {}, {}
+  local keep = S.mode
+  local function add(items, mode, place, level)
+    for _, it in ipairs(items) do
+      if it ~= "-" and it.sub then
+        if level < 3 then add(menuItems(it.sub), mode, place .. " > " .. it.text:gsub(":.*$", ""), level + 1) end
+      elseif it ~= "-" and it.action then
+        local text = it.text:gsub(" %(into .*%)$", "")
+        local id = text:lower()
+        if not seen[id] then
+          seen[id] = true
+          list[#list+1] = { text = text, key = it.key, action = it.action, check = it.check, mode = mode, place = place,
+            tip = it.tip or X.byPrefix(X.MENU_TIPS, text), words = X.byPrefix(X.FIND_WORDS, text) or "" }
+        end
+      end
+    end
+  end
+  local function addMode(mode)
+    S.mode = mode
+    for _, name in ipairs(X.MENUS[mode]) do
+      local ok, items = pcall(menuItems, name:lower())
+      if ok then add(items, mode, name, 0) end
+    end
+    add(X.toolItems(mode), mode, "Tools", 0)
+  end
+  local ok, err = pcall(function()
+    if S.mesh then addMode(keep) end
+    S.mode = keep
+    add(menuItems("main"), nil, "Menu", 0)
+    if S.mesh then
+      add({ { text = "Undo", key = "Ctrl+Z", action = undo }, { text = "Redo", key = "Ctrl+Shift+Z", action = redo } }, nil, "", 0)
+      for _, md in ipairs(X.MODES) do
+        add({ { text = TIPS[md[1]][1], key = TIPS[md[1]][2], tip = TIPS[md[1]][3], action = function() setMode(md[1]) end } }, nil, "Mode", 0)
+      end
+      for _, md in ipairs(X.MODES) do if md[1] ~= keep then addMode(md[1]) end end
+    end
+  end)
+  S.mode = keep
+  if not ok then error(err, 0) end
+  return list
+end
+
+-- best matches first; every typed word has to be somewhere
+function X.findMatches(all, q)
+  local words = {}
+  for w in q:lower():gmatch("%S+") do words[#words+1] = w end
+  local out = {}
+  for i, c in ipairs(all) do
+    local text = c.text:lower()
+    local score, hint = 0, nil
+    for n, w in ipairs(words) do
+      local p = text:find(w, 1, true)
+      local s
+      if p == 1 then s = 0
+      elseif p and text:sub(p - 1, p - 1):match("[%s%(]") then s = 1
+      elseif c.words:find(w, 1, true) then
+        s = (" " .. c.words):find(" " .. w, 1, true) and 2 or 4
+        hint = (" " .. c.words):match(" (" .. w:gsub("%p", "%%%0") .. "%S*)") or hint
+      elseif p then s = 3
+      elseif c.place:lower():find(w, 1, true) then s = 5
+      else score = nil; break end
+      score = score + s * (n == 1 and 2 or 1)
+    end
+    if score then
+      if c.mode and c.mode ~= S.mode then score = score + 0.5 end
+      if #words == 0 and X.recent then
+        for k, t in ipairs(X.recent) do if t == c.text then score = -10 + k end end
+      end
+      out[#out+1] = { c = c, score = score, i = i, hint = hint }
+    end
+  end
+  table.sort(out, function(a, b) if a.score ~= b.score then return a.score < b.score end return a.i < b.i end)
+  return out
+end
+
+function X.openFind(q)
+  S.menu, S.help = nil, nil
+  S.tipShow, S.tipFor = false, nil
+  S.find = { q = q or "", sel = 1, scroll = 0, all = X.commands() }
+  S.find.list = X.findMatches(S.find.all, S.find.q)
+  X.stepDone("find")
+  requestPaint()
+end
+
+function X.findRun(i)
+  local f = S.find
+  local e = f and f.list[i]
+  if not e then return end
+  S.find = nil
+  local c = e.c
+  X.recent = X.recent or {}
+  for k = #X.recent, 1, -1 do if X.recent[k] == c.text then table.remove(X.recent, k) end end
+  table.insert(X.recent, 1, c.text)
+  X.recent[7] = nil
+  if c.mode and c.mode ~= S.mode then setMode(c.mode) end
+  c.action()
+  if S then sceneChanged() end
+end
+
+function X.findKey(k, ev)
+  local f = S.find
+  local n = #f.list
+  if k == "escape" or k == "f3" then S.find = nil; return end
+  if k == "enter" or k == "numpadenter" then X.findRun(f.sel); return end
+  if k == "arrowdown" or k == "down" or (k == "tab" and not ev.shiftKey) then f.sel = n > 0 and f.sel % n + 1 or 1
+  elseif k == "arrowup" or k == "up" or k == "tab" then f.sel = n > 0 and (f.sel - 2) % n + 1 or 1
+  elseif k == "pagedown" then f.sel = max(1, min(n, f.sel + 8))
+  elseif k == "pageup" then f.sel = max(1, f.sel - 8)
+  else
+    if k == "backspace" then f.q = (ev.ctrlKey or ev.metaKey or ev.altKey) and "" or f.q:sub(1, -2)
+    elseif k == "f" and (ev.ctrlKey or ev.metaKey) then S.find = nil; return
+    else
+      local c = not (ev.ctrlKey or ev.metaKey or ev.altKey) and X.typed(ev)
+      if not c or #f.q > 40 then return end
+      f.q = f.q .. c
+    end
+    f.list, f.sel, f.scroll = X.findMatches(f.all, f.q), 1, 0
+  end
+  f.follow = true
+end
+
+function X.findDraw(gc)
+  local f = S.find
+  if not f then return end
+  local th = textH(gc)
+  local w = min(330, S.cw - 8)
+  local x, y = (S.cw - w) // 2, HEADER_H + 4
+  local rows = max(1, min(12, floor((S.ch - STATUS_H - y - 30) / 16)))
+  local shown = max(1, min(rows, #f.list))
+  if f.follow then
+    if f.sel <= f.scroll then f.scroll = f.sel - 1 elseif f.sel > f.scroll + rows then f.scroll = f.sel - rows end
+    f.follow = nil
+  end
+  f.scroll = max(0, min(f.scroll, max(0, #f.list - rows)))
+  local h = 28 + shown * 16
+  f.rect = { x = x, y = y, w = w, h = h }
+  f.rowY, f.shown = y + 24, shown
+  part(gc, "menu", x, y, w, h, T.menuFace)
+  gc.color = T.border
+  gc:fillRect(Rectangle(x + 4, y + 4, w - 8, 17))
+  gc.color = T.listFace
+  gc:fillRect(Rectangle(x + 5, y + 5, w - 10, 15))
+  drawIcon(gc, "find", x + 8, y + 8, T.disabled)
+  local ty = y + 5 + (15 - th) // 2
+  if f.q == "" then
+    gc.color = T.disabled
+    gc:fillText(X.fit(gc, "Type what you want to do: bevel, light, dithering...", w - 34), x + 26, ty)
+  else
+    gc.color = T.listText
+    gc:fillText(f.q, x + 22, ty)
+  end
+  gc.color = T.listText
+  gc:fillRect(Rectangle(x + 22 + (f.q == "" and 0 or textW(gc, f.q) + 1), y + 7, 1, 11))
+  if #f.list == 0 then
+    gc.color = T.disabled
+    gc:fillText(X.fit(gc, "Nothing found. Try one word, for example: mirror", w - 20), x + 10, f.rowY + (16 - th) // 2)
+    return
+  end
+  for r = 1, shown do
+    local e = f.list[f.scroll + r]
+    if e then
+      local c = e.c
+      local ry = f.rowY + (r - 1) * 16
+      local hot = f.scroll + r == f.sel
+      if hot then
+        gc.color = T.menuHotFace
+        gc:fillRect(Rectangle(x + 3, ry, w - 6, 16))
+      end
+      if c.check then
+        local on, v = pcall(c.check)
+        if on and v then drawIcon(gc, "check", x + 6, ry + 5, T.menuText) end
+      end
+      local right = x + w - 8
+      gc.color = T.disabled
+      if c.key then
+        right = right - textW(gc, c.key)
+        gc:fillText(c.key, right, ry + (16 - th) // 2)
+        right = right - 10
+      end
+      local text = c.text .. (e.hint and ("  (" .. e.hint .. ")") or "")
+      local tw = textW(gc, text)
+      local place = c.place
+      if c.mode and c.mode ~= S.mode then
+        for _, md in ipairs(X.MODES) do if md[1] == c.mode then place = md[2] .. " > " .. place end end
+      end
+      local pw = textW(gc, place)
+      if x + 18 + tw + 12 + pw <= right then
+        gc:fillText(place, right - pw, ry + (16 - th) // 2)
+        right = right - pw - 10
+      end
+      gc.color = hot and T.menuHotText or T.menuText
+      gc:fillText(X.fit(gc, text, right - x - 18), x + 18, ry + (16 - th) // 2)
+    end
+  end
+  if #f.list > shown then
+    -- how far down the list we are
+    local bh = shown * 16
+    local kh = max(8, floor(bh * shown / #f.list))
+    gc.color = T.disabled
+    gc:fillRect(Rectangle(x + w - 5, f.rowY + floor((bh - kh) * f.scroll / max(1, #f.list - shown)), 2, kh))
+  end
+end
+
+function X.findAt(x, y)
+  local f = S.find
+  local r = f and f.rect
+  if not r or x < r.x or x >= r.x + r.w or y < r.y or y >= r.y + r.h then return false end
+  local i = floor((y - f.rowY) / 16) + 1
+  return true, (i >= 1 and i <= f.shown and f.list[f.scroll + i]) and f.scroll + i or nil
+end
+
+-------------------------------------------------------------------------------
+-- help sheet (F1): drawn in the panel, in columns, scrolls
+-------------------------------------------------------------------------------
+function X.helpSections()
+  local out = {}
+  local function sec(title) local s = { title = title }; out[#out+1] = s; return s end
+  local any = sec(X.HELP.any.title)
+  for _, l in ipairs(X.HELP.any) do any[#any+1] = l end
+  local view = sec(X.HELP.view.title)
+  for _, l in ipairs(X.HELP.view) do view[#view+1] = l end
+  local common = {}
+  local function fromMenus(s, names, seen)
+    for _, name in ipairs(names) do
+      local ok, items = pcall(menuItems, name:lower())
+      for _, it in ipairs(ok and items or {}) do
+        if it ~= "-" and it.sub then fromMenus(s, { it.sub }, seen)
+        elseif it ~= "-" and it.key and not seen[it.key] and not common[it.key .. it.text] then
+          seen[it.key] = true
+          if seen == common then common[it.key .. it.text] = true end
+          s[#s+1] = { it.key, (it.text:gsub(" %(into .*%)$", "")) }
+        end
+      end
+    end
+  end
+  local keep = S.mode
+  S.mode = "object"
+  fromMenus(view, { "View" }, common)
+  for _, md in ipairs(X.MODES) do
+    S.mode = md[1]
+    local h = X.HELP[md[1]]
+    local s = sec(h.title)
+    for _, l in ipairs(h) do s[#s+1] = l end
+    local seen = { F12 = true }
+    for _, l in ipairs(s) do seen[l[1]] = true end
+    fromMenus(s, X.MENUS[md[1]], seen)
+    for _, it in ipairs(X.toolItems(md[1])) do
+      if it.key and not seen[it.key] then seen[it.key] = true; s[#s+1] = { it.key, it.text } end
+    end
+  end
+  S.mode = keep
+  return out
+end
+
+function X.openHelp()
+  S.menu, S.find = nil, nil
+  S.tipShow, S.tipFor = false, nil
+  S.help = { scroll = 0, sections = X.helpSections() }
+  requestPaint()
+end
+
+function X.helpDraw(gc)
+  local hp = S.help
+  if not hp then return end
+  local th = textH(gc)
+  local lh = th + 3
+  local w = min(S.cw - 8, 780)
+  local x, y = (S.cw - w) // 2, HEADER_H + 4
+  local hAll = S.ch - y - STATUS_H - 4
+  part(gc, "menu", x, y, w, hAll, T.menuFace)
+  gc.color = T.menuText
+  gc:fillText("Pixel 3D: keys and help", x + 10, y + 6)
+  hp.rect = { x = x, y = y, w = w, h = hAll }
+  button(gc, x + w - 20, y + 3, 16, 14, { label = "x" })
+  local clipY, clipH = y + 20, hAll - 24
+  if not hp.lines or hp.w ~= w then
+    -- lay the sections out in columns of about equal height
+    hp.w = w
+    local cols = max(1, floor((w - 12) / 240))
+    local cw = floor((w - 16) / cols)
+    local blocks, total = {}, 0
+    for _, s in ipairs(hp.sections) do
+      local kw = 0
+      for _, l in ipairs(s) do kw = max(kw, textW(gc, l[1])) end
+      kw = min(kw + 10, floor(cw * 0.48))
+      local b = { { s.title, 0, true } }
+      for _, l in ipairs(s) do
+        local wr = wrapText(gc, l[2], cw - kw - 14)
+        local kr = wrapText(gc, l[1], kw - 6)
+        for i = 1, max(#wr, #kr) do b[#b+1] = { kr[i], kw, nil, wr[i] } end
+      end
+      b[#b+1] = {}
+      blocks[#blocks+1] = b
+      total = total + #b
+    end
+    local lines = {}
+    -- the long explanation spans the whole width, on top
+    local head = {}
+    for _, t in ipairs(X.HELP_ABOUT) do for i, l in ipairs(wrapText(gc, t, w - 36)) do head[#head+1] = { l, i == 1 } end end
+    hp.head = head
+    local ty0 = #head * lh + 8
+    -- smallest column height that holds all blocks in order
+    local limit = ceil(total / cols)
+    while true do
+      local c, n, fits = 1, 0, true
+      for _, b in ipairs(blocks) do
+        if n > 0 and n + #b > limit then c, n = c + 1, 0 end
+        n = n + #b
+      end
+      if c > cols then fits = false end
+      if fits or limit > total then break end
+      limit = limit + 1
+    end
+    local c, n, tall = 0, 0, 0
+    for _, b in ipairs(blocks) do
+      if n > 0 and n + #b > limit then c, n = c + 1, 0 end
+      for _, l in ipairs(b) do
+        lines[#lines+1] = { x = 10 + c * cw, y = ty0 + n * lh, l = l }
+        n = n + 1
+      end
+      tall = max(tall, n)
+    end
+    hp.lines, hp.tall = lines, ty0 + tall * lh
+  end
+  hp.maxScroll = max(0, hp.tall - clipH)
+  hp.scroll = max(0, min(hp.scroll, hp.maxScroll))
+  local oy = clipY - hp.scroll
+  local function seen(yy) return yy >= clipY - 1 and yy + th <= clipY + clipH + 1 end
+  for i, l in ipairs(hp.head) do
+    local yy = oy + (i - 1) * lh
+    if seen(yy) then
+      gc.color = T.menuText
+      if l[2] then gc:fillRect(Rectangle(x + 11, yy + th // 2, 2, 2)) end
+      gc:fillText(l[1], x + 18, yy)
+    end
+  end
+  for _, e in ipairs(hp.lines) do
+    local yy, l = oy + e.y, e.l
+    if seen(yy) and (l[1] or l[4]) then
+      if l[3] then
+        gc.color = T.heading
+        gc:fillText(l[1], x + e.x, yy)
+      else
+        gc.color = T.key
+        if l[1] then gc:fillText(l[1], x + e.x + 4, yy) end
+        gc.color = T.menuText
+        if l[4] then gc:fillText(l[4], x + e.x + 4 + l[2], yy) end
+      end
+    end
+  end
+  if hp.maxScroll > 0 then
+    local kh = max(12, floor(clipH * clipH / hp.tall))
+    gc.color = T.disabled
+    gc:fillRect(Rectangle(x + w - 6, clipY + floor((clipH - kh) * hp.scroll / hp.maxScroll), 3, kh))
+  end
+end
+
+function X.helpKey(k)
+  local hp = S.help
+  local page = hp.rect and hp.rect.h - 60 or 100
+  if k == "arrowdown" or k == "down" then hp.scroll = hp.scroll + 22
+  elseif k == "arrowup" or k == "up" then hp.scroll = hp.scroll - 22
+  elseif k == "pagedown" or k == "space" then hp.scroll = hp.scroll + page
+  elseif k == "pageup" then hp.scroll = hp.scroll - page
+  elseif k == "home" then hp.scroll = 0
+  elseif k == "end" then hp.scroll = 1e6
+  else S.help = nil end
+end
+
+-------------------------------------------------------------------------------
+-- empty tab, empty model, first steps
+-------------------------------------------------------------------------------
+function X.drawChoices(gc, title, rows)
+  local vx, vy, vw, vh = viewport()
+  local bw = 0
+  for _, r in ipairs(rows) do bw = max(bw, textW(gc, r[1]) + 24) end
+  local dw = 0
+  for _, r in ipairs(rows) do dw = max(dw, textW(gc, r[2] or "")) end
+  if vw < bw + dw + 34 then dw = max(0, vw - bw - 34) end
+  if dw < 70 then dw = 0 end
+  local w = bw + (dw > 0 and dw + 10 or 0)
+  local x = vx + max(8, (vw - w) // 2)
+  local y = vy + max(24, (vh - #rows * 26 - 20) // 2)
+  gc.color = T.onView
+  gc:fillText(X.fit(gc, title, vw - 16), min(x, vx + vw - textW(gc, title) - 8), y - 16)
+  for _, r in ipairs(rows) do
+    button(gc, x, y, bw, 20, { label = r[1], action = r[3], tip = { r[1], nil, r[2] } })
+    if dw > 0 then
+      gc.color = T.onViewDim
+      gc:fillText(X.fit(gc, r[2], dw), x + bw + 10, y + (20 - textH(gc)) // 2)
+    end
+    y = y + 26
+  end
+end
+
+function X.drawEmpty(gc)
+  local spr = app.sprite
+  local rows = { { "New 3D Model...", "a new sprite with a shape on it, ready to model and paint", function() Panel.newModelDialog() end } }
+  if spr then
+    local name = app.fs.fileTitle(spr.filename or "")
+    rows[#rows+1] = { "Use This Sprite...", (name ~= "" and name or "the open sprite") .. " becomes the texture of a cube", convertSprite }
+  end
+  rows[#rows+1] = { "Import OBJ...", "a model from Blender, Blockbench and others", function() Panel.importOBJ() end }
+  X.drawChoices(gc, spr and "This sprite has no 3D model yet" or "No sprite is open", rows)
+end
+
+function X.stepDone(id)
+  if prefs.stepsDone or (prefs.steps and prefs.steps[id]) then return end
+  local t = {}
+  for k, v in pairs(prefs.steps or {}) do t[k] = v end
+  t[id] = true
+  prefs.steps = t
+end
+
+X.STEPS = {
+  { "orbit", "Look around: drag with the right mouse button" },
+  { "add", "Add a shape", function() if S.mode ~= "object" then setMode("object") end; openMenu("add", TOOL_W + 6, HEADER_H + 20) end },
+  { "edit", "Change its form in Edit Mode (Tab)", function() setMode("edit") end },
+  { "paint", "Paint on it in Paint mode", function() setMode("paint") end },
+  { "render", "Turn it into game sprites (F12)", function() X.renderSprites() end },
+  { "find", "Looking for something? F3 finds any command", function() X.openFind() end },
+}
+
+function X.drawSteps(gc)
+  if prefs.stepsDone or not S.mesh or S.mode == "uvedit" or S.adjust or S.modal or S.loopCut then return end
+  local vx, vy, vw, vh = viewport()
+  S.stepObjects = S.stepObjects or #S.mesh.objects
+  if #S.mesh.objects > S.stepObjects then X.stepDone("add") end
+  if S.mode == "edit" then X.stepDone("edit") end
+  if S.stroke then X.stepDone("paint") end
+  if prefs.bake_views then X.stepDone("render") end
+  local done = prefs.steps or {}
+  local left = 0
+  local w = textW(gc, "First steps") + 30
+  for _, s in ipairs(X.STEPS) do
+    w = max(w, textW(gc, s[2]) + 26)
+    if not done[s[1]] then left = left + 1 end
+  end
+  if left == 0 then prefs.stepsDone = true; return end
+  local rh = 14
+  local h = 17 + #X.STEPS * rh + 3
+  -- small panels keep their room for the model
+  if vh < h + 110 or vw < w + 150 then return end
+  local x, y = vx + 6, vy + vh - h - 6
+  gc.color = T.border
+  gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
+  gc.color = T.face
+  gc:fillRect(Rectangle(x, y, w, h))
+  gc.color = T.tlActive
+  gc:fillRect(Rectangle(x, y, w, 15))
+  gc.color = T.tlActiveText
+  gc:fillText("First steps", x + 5, y + (15 - textH(gc)) // 2)
+  S.cornerBox = { y = y, r = x + w }
+  hit(x, y, w, h, function() end)
+  button(gc, x + w - 16, y + 1, 15, 13, { label = "x", style = "flat",
+    tip = { "Hide", nil, "Bring it back with Menu > First Steps." }, action = function() prefs.stepsDone = true end })
+  local ry = y + 17
+  for _, s in ipairs(X.STEPS) do
+    local on = done[s[1]]
+    if s[3] and isHover(x, ry, w, rh) then
+      gc.color = T.tlHover
+      gc:fillRect(Rectangle(x, ry, w, rh))
+    end
+    gc.color = T.disabled
+    gc:strokeRect(Rectangle(x + 6, ry + 3, 7, 7))
+    if on then drawIcon(gc, "check", x + 6, ry + 2, T.text) end
+    gc.color = on and T.disabled or T.text
+    gc:fillText(s[2], x + 20, ry + (rh - textH(gc)) // 2)
+    if s[3] then hit(x, ry, w, rh, s[3]) end
+    ry = ry + rh
+  end
+end
+
+-- UV editor: says what is what in the top left corner
+function X.drawUVInfo(gc, vx, vy, vw)
+  local o = activeObj()
+  local txt = o and ("Outlined: the faces of \"" .. o.name .. "\" on the texture") or "Pick an object in the list on the right"
+  if o and #S.mesh.objects > 1 then txt = txt .. ".  Faint: the other objects" end
+  local n = count(S.uvSel or {})
+  if n > 0 then txt = n .. (n == 1 and " face" or " faces") .. " selected: drag to move, pixels come along" end
+  local room = vw - 26 - (S.outlinerOpen and X.outW() + 8 or 0)
+  if room < 60 then return end
+  txt = X.fit(gc, txt, room)
+  gc.color = Color { r = 0, g = 0, b = 0, a = 110 }
+  gc:fillRect(Rectangle(vx + 6, vy + 4, textW(gc, txt) + 10, textH(gc) + 6))
+  gc.color = Color { r = 235, g = 235, b = 235 }
+  gc:fillText(txt, vx + 11, vy + 7)
 end
 
 local function drawMenu(gc)
-  local m = S.menu
-  if not m then return end
-  local w = 120
-  for _, it in ipairs(m.items) do
-    if it ~= "-" then w = max(w, textW(gc, it.text) + textW(gc, it.key or "") + 44) end
-  end
-  local rowH = 16
-  local h = 0
-  for _, it in ipairs(m.items) do h = h + (it == "-" and 7 or rowH) end
-  local x = min(m.x, S.cw - w - 2)
-  local y = m.y
-  m.rect = { x = x, y = y, w = w, h = h + 6 }
-  part(gc, "menu", x, y, w, h + 6, T.menuFace)
-  local yy = y + 3
-  local th = textH(gc)
-  local hov = S.mouse
-  for _, it in ipairs(m.items) do
-    if it == "-" then
-      gc.color = T.disabled
-      gc:fillRect(Rectangle(x + 4, yy + 3, w - 8, 1))
-      yy = yy + 7
-    else
-      local hot = hov and hov.x >= x and hov.x < x + w and hov.y >= yy and hov.y < yy + rowH
-      if hot then
-        gc.color = T.menuHotFace
-        gc:fillRect(Rectangle(x + 3, yy, w - 6, rowH))
-      end
-      local tc = hot and T.menuHotText or T.menuText
-      if it.check and it.check() then drawIcon(gc, "check", x + 6, yy + (rowH - 6) // 2, tc) end
-      gc.color = tc
-      gc:fillText(it.text, x + 18, yy + (rowH - th) // 2)
-      if it.key then
-        gc.color = T.disabled
-        gc:fillText(it.key, x + w - textW(gc, it.key) - 8, yy + (rowH - th) // 2)
-      end
-      it._y = yy
-      it._h = rowH
-      yy = yy + rowH
-    end
-  end
-end
-
-local function wrapText(gc, text, width)
-  local lines, line = {}, ""
-  for word in text:gmatch("%S+") do
-    local try = line == "" and word or (line .. " " .. word)
-    if textW(gc, try) > width and line ~= "" then
-      lines[#lines+1] = line
-      line = word
-    else
-      line = try
-    end
-  end
-  if line ~= "" then lines[#lines+1] = line end
-  return lines
+  if S.menu then X.menuDraw(gc, S.menu) end
 end
 
 local function drawTooltip(gc)
-  if not (S.tipShow and S.tipFor and S.mouse) or S.menu or S.modal or S.drag then return end
+  if not (S.tipShow and S.tipFor and S.mouse) or S.menu or S.find or S.help or S.modal or S.drag then return end
   local t = S.tipFor
   local th = textH(gc)
   local lineH = th + 3
-  local maxW = 230
+  local maxW = min(230, S.cw - 24)
   local title = t[1] .. (t[2] and ("   " .. t[2]) or "")
   local lines = t[3] and wrapText(gc, t[3], maxW) or {}
   local w = textW(gc, title)
@@ -4637,7 +6020,7 @@ local function drawTooltip(gc)
   local x = S.mouse.x + 12
   local y = S.mouse.y + 18
   if x + w > S.cw - 2 then x = S.cw - w - 2 end
-  if y + h > S.ch - 2 then y = S.mouse.y - h - 6 end
+  if y + h > S.ch - 2 then y = max(2, S.mouse.y - h - 6) end
   part(gc, "tooltip", x, y, w, h, T.tipFace)
   gc.color = T.tipText
   local ty = y + 5
@@ -4791,7 +6174,9 @@ end
 function X.uvFit()
   local vx, vy, vw, vh = viewport()
   local W, H = S.sprite.width, S.sprite.height
-  local z = max(1, floor(min((vw - 40) / W, (vh - 40) / H)))
+  -- keep clear of the object list and the info line
+  if S.outlinerOpen and vw - X.outW() > 160 then vw = vw - X.outW() - 6 end
+  local z = max(1, floor(min((vw - 24) / W, (vh - 44) / H)))
   S.uvView = { zoom = z, ox = floor((vw - W * z) / 2), oy = floor((vh - H * z) / 2) }
 end
 
@@ -5347,10 +6732,13 @@ function X.drawAdjust(gc, vx, vy)
   if not a or S.mode == "uvedit" then return end
   if a.rev ~= S.rev then S.adjust = nil; return end
   local specs = a.specs or M.PRIM_PARAMS[a.kind] or {}
-  local w = 150
+  local w = max(150, textW(gc, a.title or ("Adjust " .. (PRIM_NAMES[a.kind] or a.kind))) + 26)
+  for _, sp in ipairs(specs) do w = max(w, textW(gc, sp[2]) + 78) end
   local h = 20 + #specs * ADJ_ROW + 4
   local x = vx + 6
-  local y = S.ch - STATUS_H - h - 6
+  local y = max(vy + 2, S.ch - STATUS_H - h - 6)
+  S.cornerBox = { y = y, r = x + w }
+  hit(x, y, w, h, function() end)   -- clicks between the buttons stay here
   gc.color = T.border
   gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
   gc.color = T.face
@@ -5387,18 +6775,29 @@ local function onPaint(ev)
   gc.antialias = false
   S.cw, S.ch = gc.width, gc.height
   S.hits = {}
+  S.cornerBox = nil
 
   local vx, vy, vw, vh = viewport()
   if S.sprite and S.mesh and S.mode == "uvedit" then
     X.uvDraw(gc, vx, vy, vw, vh)
+    X.drawUVInfo(gc, vx, vy, vw)
     drawOutliner(gc)
   elseif S.sprite and S.mesh then
     updateDisplay()
+    X.drawRefs(gc, vx, vy, vw, vh, false)
     gc:drawImage(S.display, vx, vy)
+    X.drawRefs(gc, vx, vy, vw, vh, true)
     drawOverlay(gc, vx, vy)
     X.drawAdjust(gc, vx, vy)
     X.drawFrameInfo(gc, vx, vy)
     drawBrushPreview(gc, vx, vy)
+    if #S.mesh.objects == 0 then
+      X.drawChoices(gc, "This model is empty", {
+        { "Add Cube", "the classic start", function() opAddPrimitive("cube") end },
+        { "Add Another Shape...", "sphere, cylinder, cone, torus, lathe...", function()
+          if S.mode ~= "object" then setMode("object") end
+          openMenu("add", S.mouse and S.mouse.x or 60, S.mouse and S.mouse.y or 60); S.menu.float = true end } })
+    else X.drawSteps(gc) end
     if S.drag and S.drag.kind == "box" and S.drag.moved then
       local d = S.drag
       gc.color = Color { r = 255, g = 255, b = 255 }
@@ -5409,12 +6808,12 @@ local function onPaint(ev)
   else
     gc.color = T.editorFace
     gc:fillRect(Rectangle(vx, vy, vw, vh))
-    gc.color = T.face
-    gc:fillText("No 3D model in this tab.", vx + 16, vy + 16)
-    gc:fillText("Menu (top right) > New 3D Model...,  Use This Sprite as Model  or  Import OBJ...", vx + 16, vy + 32)
+    X.drawEmpty(gc)
   end
   drawShelf(gc)
   drawHeader(gc)
+  X.findDraw(gc)
+  X.helpDraw(gc)
   drawStatus(gc)
   drawMenu(gc)
   drawTooltip(gc)
@@ -5470,28 +6869,45 @@ local function absPos(ev)
   return b.x + ev.x, b.y + ev.y
 end
 
+-- right click: selects what is under the mouse when nothing there is selected
+function X.openContext(x, y)
+  if S.loopCut then S.loopCut = nil; say("Cancelled"); requestPaint(); return end
+  local vx, vy = viewport()
+  local lx, ly = x - vx, y - vy
+  if S.mode == "object" then
+    local p = pickAt(lx, ly)
+    local f = p and S.mesh.faces[p.face]
+    if f and not S.objSel[f.o] then clickSelect(lx, ly, false) end
+  elseif S.mode == "edit" then
+    if next(S.sel.verts) == nil and next(S.sel.edges) == nil and next(S.sel.faces) == nil then clickSelect(lx, ly, false) end
+  elseif S.mode == "uvedit" and S.uvView then
+    local fi = X.uvFaceAt(lx, ly)
+    if fi and not (S.uvSel and S.uvSel[fi]) then S.uvSel = { [fi] = true } end
+  end
+  openMenu("context", x, y)
+  S.menu.float = true
+  sceneChanged()
+end
+
 local function onMouseDown(ev)
   setMouse(ev)
   hideTip()
   local x, y = ev.x, ev.y
 
-  -- open menu: click item or close
-  if S.menu then
-    local m = S.menu
-    local r = m.rect
-    if r and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h then
-      for _, it in ipairs(m.items) do
-        if it ~= "-" and it._y and y >= it._y and y < it._y + (it._h or 16) then
-          if not it.keep then S.menu = nil end
-          it.action()
-          if it.keep and S and S.menu then S.menu.items = menuItems(S.menu.name) end
-          break
-        end
-      end
-    else
-      S.menu = nil
-    end
+  if S.menu and X.menuDown(ev) then
     if S then sceneChanged() end
+    return
+  end
+  if S.help then
+    local r = S.help.rect
+    if not r or x < r.x or y < r.y or y >= r.y + r.h or x >= r.x + r.w or (y < r.y + 20 and x >= r.x + r.w - 24) then S.help = nil end
+    requestPaint()
+    return
+  end
+  if S.find then
+    local inside, i = X.findAt(x, y)
+    if i then X.findRun(i) elseif not inside then S.find = nil end
+    requestPaint()
     return
   end
 
@@ -5526,11 +6942,23 @@ local function onMouseDown(ev)
   end
 
   if not inViewport(x, y) or not S.mesh then return end
-  if S.mode == "uvedit" then X.uvDown(ev); return end
+  if h and h.ctx and ev.button == MouseButton.RIGHT then
+    h.ctx()
+    X.openContext(x, y)
+    return
+  end
+  if h and h.id ~= "gizmo" and ev.button == MouseButton.RIGHT then return end
+  if S.mode == "uvedit" then
+    X.uvDown(ev)
+    if ev.button == MouseButton.RIGHT and S.drag then S.drag.click = { x = x, y = y } end
+    return
+  end
   local orbitBtn = ev.button == MouseButton.RIGHT or ev.button == MouseButton.MIDDLE
     or (ev.button == MouseButton.LEFT and ev.spaceKey)
   if orbitBtn then
-    S.drag = { kind = ev.shiftKey and "pan" or "orbit", x = x, y = y }
+    S.drag = { kind = ev.shiftKey and "pan" or (ev.ctrlKey or ev.metaKey) and "zoom" or "orbit", x = x, y = y, lx = S.mouse.lx, ly = S.mouse.ly }
+    -- a right click without dragging opens the menu
+    if ev.button == MouseButton.RIGHT then S.drag.click = { x = x, y = y } end
     return
   end
   if ev.button ~= MouseButton.LEFT then return end
@@ -5596,6 +7024,19 @@ local function onMouseMove(ev)
     return
   end
 
+  if S.menu then X.menuMove(ev); requestPaint(); return end
+  if S.help then requestPaint(); return end
+  if S.find then
+    local _, i = X.findAt(ev.x, ev.y)
+    if i then S.find.sel = i end
+    requestPaint()
+    return
+  end
+  if d and d.click then
+    if abs(ev.x - d.click.x) + abs(ev.y - d.click.y) <= 3 then return end
+    d.click = nil
+  end
+
   -- hover feedback: tooltips and resize grips
   local h = (not d) and hitAt(ev.x, ev.y) or nil
   local tip = h and h.tip or nil
@@ -5619,19 +7060,18 @@ local function onMouseMove(ev)
   end
   if d and d.kind == "orbit" then
     lowresOn()
-    S.cam.yaw = S.cam.yaw - (ev.x - d.x) * 0.01
-    S.cam.pitch = max(-1.55, min(1.55, S.cam.pitch + (ev.y - d.y) * 0.01))
+    if d.pivot == nil then d.pivot = X.orbitCenter() or false end
+    X.orbit(-(ev.x - d.x) * 0.01, (ev.y - d.y) * 0.01, d.pivot or nil)
     d.x, d.y = ev.x, ev.y
-    sceneChanged()
+    X.stepDone("orbit")
   elseif d and d.kind == "pan" then
     lowresOn()
-    local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
-    local upp = R.unitsPerPixel(V, S.cam.dist) / S.ps
-    local dx, dy = (ev.x - d.x) * upp, (ev.y - d.y) * upp
-    local t = S.cam.target
-    S.cam.target = { t[1] - V.r[1]*dx + V.u[1]*dy, t[2] - V.r[2]*dx + V.u[2]*dy, t[3] - V.r[3]*dx + V.u[3]*dy }
+    X.pan(ev.x - d.x, ev.y - d.y)
     d.x, d.y = ev.x, ev.y
-    sceneChanged()
+  elseif d and d.kind == "zoom" then
+    lowresOn()
+    X.zoom(1.01 ^ (ev.y - d.y), d.lx, d.ly)
+    d.x, d.y = ev.x, ev.y
   elseif d and d.kind == "press" then
     d.x1, d.y1 = lx, ly
     if not d.moved and abs(d.x1 - d.x0) + abs(d.y1 - d.y0) > 3 then
@@ -5676,6 +7116,7 @@ local function onMouseUp(ev)
   local d = S.drag
   S.drag = nil
   if S.modal and S.modal.drag then confirmModal() return end
+  if d and d.click then X.openContext(d.click.x, d.click.y); return end
   if d and d.kind:match("^uv") then S.drag = d; X.uvUp(ev); return end
   if not d then return end
   if d.kind == "gizmo" then d.action()
@@ -5685,7 +7126,7 @@ local function onMouseUp(ev)
     if S.stroke and not S.stroke.shape then S.lastPaint = { S.stroke.lastX, S.stroke.lastY } end
     endStroke()
   elseif d.kind == "resize" then S.sceneDirty = true
-  elseif d.kind == "orbit" or d.kind == "pan" then
+  elseif d.kind == "orbit" or d.kind == "pan" or d.kind == "zoom" then
     if S.lowres then S.lowres = false; S.sceneDirty = true end
   end
   requestPaint()
@@ -5699,8 +7140,17 @@ end
 
 local function onWheel(ev)
   setMouse(ev)
-  if S.menu then return end
   local dy = ev.deltaY or 0
+  if S.menu or S.find or S.help then
+    local d = dy > 0 and 1 or dy < 0 and -1 or 0
+    if S.menu then
+      local m = X.menuAt(ev.x, ev.y)
+      if m and m.scrolls then X.menuScroll(m, d * 16) end
+    elseif S.find then S.find.scroll = S.find.scroll + d
+    else S.help.scroll = S.help.scroll + d * 22 end
+    requestPaint()
+    return
+  end
   if dy == 0 and not (prefs.trackpad and (ev.deltaX or 0) ~= 0) then return end
   -- scroll the object list when hovering it
   if S.mesh then
@@ -5711,7 +7161,15 @@ local function onWheel(ev)
       return
     end
   end
-  if S.mode == "uvedit" and S.uvView then X.uvWheel(dy); return end
+  if S.mode == "uvedit" and S.uvView then
+    if prefs.trackpad and not (ev.ctrlKey or ev.metaKey) and ev.precise ~= false then
+      S.uvView.ox = S.uvView.ox - floor((ev.deltaX or 0) * 8)
+      S.uvView.oy = S.uvView.oy - floor(dy * 8)
+      requestPaint()
+    elseif dy ~= 0 then X.uvWheel(dy) end
+    return
+  end
+  if not S.mesh then return end
   if S.adjust then
     local h = hitAt(ev.x, ev.y)
     local key = h and h.id and h.id:match("^adj:(.+)$")
@@ -5728,16 +7186,8 @@ local function onWheel(ev)
     -- two-finger scroll orbits (Shift pans), pinch / Ctrl+scroll zooms
     local dx = ev.deltaX or 0
     lowresOn()
-    if ev.shiftKey then
-      local V = S.V
-      local upp = V and R.unitsPerPixel(V, S.cam.dist) or 0.1
-      local right = { math.cos(S.cam.yaw), 0, -math.sin(S.cam.yaw) }
-      S.cam.target = V3.add(S.cam.target, V3.add(V3.scale(right, dx * upp * 2), { 0, -dy * upp * 2, 0 }))
-    else
-      S.cam.yaw = S.cam.yaw - dx * 0.03
-      S.cam.pitch = max(-1.55, min(1.55, S.cam.pitch - dy * 0.03))
-    end
-    sceneChanged()
+    if ev.shiftKey then X.pan(-dx * 4, -dy * 4)
+    else X.orbit(-dx * 0.03, -dy * 0.03, X.orbitCenter()) end
     lowresOffLater()
     return
   end
@@ -5746,8 +7196,7 @@ local function onWheel(ev)
     requestPaint()
   else
     lowresOn()
-    S.cam.dist = max(2, min(2000, S.cam.dist * (dy > 0 and 1.12 or 1 / 1.12)))
-    sceneChanged()
+    X.zoom(dy > 0 and 1.12 or 1 / 1.12, S.mouse.lx, S.mouse.ly)
     lowresOffLater()
   end
 end
@@ -5764,6 +7213,24 @@ local function keyName(ev)
   return (ev.key or ""):lower()
 end
 
+-- camera keys shared by the 3D modes
+function X.viewKey(k)
+  local step = math.rad(15)
+  if k == "num4" then X.orbit(-step, 0, X.orbitCenter())
+  elseif k == "num6" then X.orbit(step, 0, X.orbitCenter())
+  elseif k == "num8" then X.orbit(0, step, X.orbitCenter())
+  elseif k == "num2" then X.orbit(0, -step, X.orbitCenter())
+  elseif k == "num9" then X.orbit(math.pi, -2 * S.cam.pitch)
+  elseif k == "numpadadd" then X.zoom(1 / 1.25)
+  elseif k == "numpadsubtract" then X.zoom(1.25)
+  elseif k == "f12" then X.renderSprites()
+  elseif k == "backquote" or k == "intlbackslash" then
+    openMenu("viewpoint", S.mouse and S.mouse.x or 60, S.mouse and S.mouse.y or 60)
+    S.menu.float = true
+  else return false end
+  return true
+end
+
 local function onKeyDown(ev)
   local k = keyName(ev)
   local ctrl = ev.ctrlKey or ev.metaKey
@@ -5772,17 +7239,21 @@ local function onKeyDown(ev)
   local handled = true
   hideTip()
 
-  if S.slide and (k == "escape" or k == "enter" or k == "numpadenter") then
+  if S.find then X.findKey(k, ev)
+  elseif S.help then X.helpKey(k)
+  elseif S.slide and (k == "escape" or k == "enter" or k == "numpadenter") then
     X.slideEnd(k ~= "escape")
   elseif k == "escape" then
     if S.menu then S.menu = nil elseif S.modal then cancelModal()
     elseif S.loopCut then S.loopCut = nil; say("Cancelled") end
   elseif S.menu then
-    handled = false
+    X.menuKey(k, ev)
   elseif S.modal then
     if k == "x" or k == "y" or k == "z" then setModalAxis(k)
     elseif k == "enter" or k == "numpadenter" then confirmModal()
     else handled = false end
+  elseif k == "f3" or (ctrl and k == "f") then X.openFind()
+  elseif k == "f1" then X.openHelp()
   elseif ctrl and k == "z" then if shift then redo() else undo() end
   elseif ctrl and k == "y" then redo()
   elseif k == "tab" then
@@ -5791,7 +7262,8 @@ local function onKeyDown(ev)
   elseif k == "num1" then if ctrl then setView(180, 0) else setView(0, 0) end
   elseif k == "num3" then if ctrl then setView(-90, 0) else setView(90, 0) end
   elseif k == "num7" then if ctrl then setView(0, -89.9) else setView(0, 89.9) end
-  elseif k == "num5" then S.cam.ortho = not S.cam.ortho; sceneChanged()
+  elseif k == "num5" then X.togglePersp()
+  elseif S.mesh and S.mode ~= "uvedit" and X.viewKey(k) then -- done there
   elseif k == "home" then frameModel(); sceneChanged()
   elseif k == "numpaddecimal" then frameSelected()
   elseif not S.mesh then handled = false
@@ -5921,10 +7393,18 @@ function Panel.open()
     ondblclick = safe(onDblClick),
     onwheel = safe(onWheel),
     ontouchmagnify = safe(function(ev)
-      if not S or not S.mesh or S.mode == "uvedit" then return end
+      if not S or not S.mesh or S.menu or S.find or S.help then return end
+      local mag = max(0.5, 1 + (ev.magnification or 0))
+      if S.mode == "uvedit" then
+        -- the UV view zooms in whole steps: collect the pinch until one is due
+        if S.uvView and S.mouse then
+          S.pinch = (S.pinch or 1) * mag
+          if S.pinch > 1.3 or S.pinch < 1 / 1.3 then X.uvWheel(S.pinch > 1 and -1 or 1); S.pinch = 1 end
+        end
+        return
+      end
       lowresOn()
-      S.cam.dist = max(2, min(2000, S.cam.dist / (1 + (ev.magnification or 0))))
-      sceneChanged()
+      X.zoom(1 / mag, S.mouse and S.mouse.lx, S.mouse and S.mouse.ly)
       lowresOffLater()
     end),
     onkeydown = safe(onKeyDown),
@@ -5970,7 +7450,7 @@ end
 -- for tests
 Panel._state = function() return S end
 Panel._t = function() return { onPaint = onPaint, down = onMouseDown, move = onMouseMove, up = onMouseUp,
-  key = onKeyDown, wheel = onWheel, dbl = onDblClick, extrude = opExtrude, unwrap = opUnwrap, setMode = setMode,
+  key = onKeyDown, wheel = onWheel, dbl = onDblClick, menuItems = menuItems, outlinerRect = outlinerRect, setView = setView, frame = frameModel, extrude = opExtrude, unwrap = opUnwrap, setMode = setMode,
   setSelMode = setSelMode, confirm = confirmModal, add = opAddPrimitive, snapshot = snapshot,
   buildModel = buildModel, attach = attachSprite, loop = loopSelect, separate = opSeparate,
   join = opJoin, export = exportOBJ, duplicate = opDuplicate, delete = opDelete, hide = opHide, openMenu = openMenu,
