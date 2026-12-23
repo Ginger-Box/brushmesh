@@ -393,6 +393,7 @@ local function safe(fn)
       S.busy = false
       say("Error: " .. tostring(err):gsub("^.-:%d+: ", ""), true)
       S.sceneDirty = true
+      S.texCache = nil
       pcall(requestPaint)
     end
   end
@@ -740,23 +741,62 @@ function X.readPixels(img)
   return pix
 end
 
+-- Brings the pixels remembered under `key` up to date with an image and
+-- returns them. Reading 65k pixels takes milliseconds, comparing their bytes
+-- microseconds: only rows that changed (or were painted on, see recolorTexels)
+-- are read again.
+function X.syncPixels(cache, key, img)
+  local w, h, bytes = img.width, img.height, img.bytes
+  local e = cache[key]
+  if not e or e.w ~= w or e.h ~= h then
+    e = { w = w, h = h, bytes = bytes, pix = X.readPixels(img) }
+    cache[key] = e
+    return e
+  end
+  local touched = S.texTouched or {}
+  local same = bytes == e.bytes
+  if not same or next(touched) then
+    local old, pix, stride = e.bytes, e.pix, w * 4
+    local fmt = "<" .. string.rep("I4", w)
+    for y = 0, h - 1 do
+      local o = y * stride + 1
+      if touched[y] or (not same and bytes:sub(o, o + stride - 1) ~= old:sub(o, o + stride - 1)) then
+        table.move({ string.unpack(fmt, bytes, o) }, 1, w, y * w + 1, pix)
+      end
+    end
+    e.bytes = bytes
+  end
+  return e
+end
+
+-- the whole sprite as one texture: only read when an object has no layer
+local flatTex = { __index = function(t, k)
+  if k ~= "pix" then return nil end
+  local img = Image(t.w, t.h, ColorMode.RGB)
+  img:drawSprite(t.sprite, t.frame)
+  t.pix = X.readPixels(img)
+  return t.pix
+end }
+
 local function refreshTexture()
   local spr = S.sprite
   local frame = app.frame
   if not frame or frame.sprite ~= spr then frame = spr.frames[1] end
-  local img = Image(spr.width, spr.height, ColorMode.RGB)
-  img:drawSprite(spr, frame.frameNumber)
-  S.tex = { w = spr.width, h = spr.height, pix = X.readPixels(img) }
+  S.tex = setmetatable({ w = spr.width, h = spr.height, sprite = spr, frame = frame.frameNumber }, flatTex)
   -- each object samples its own layer
   S.texByObj = {}
   local map = X.layerMap()
+  local old, cache = S.texCache or {}, {}
+  if old.sprite ~= spr then old = {} end
+  cache.sprite = spr
   for oi, o in ipairs(S.mesh and S.mesh.objects or {}) do
     local l = map[o.uid]
     if l then
-      local li = X.celImage(l, frame)
-      S.texByObj[oi] = { w = spr.width, h = spr.height, pix = X.readPixels(li) }
+      cache[o.uid] = old[o.uid]
+      S.texByObj[oi] = X.syncPixels(cache, o.uid, X.celImage(l, frame))
     end
   end
+  S.texCache, S.texTouched = cache, nil
   S.texFrame = frame
   S.texDirty = false
 end
@@ -1027,7 +1067,8 @@ end
 local function ensureBuffers()
   local _, _, vw, vh = viewport()
   local ps = effScale()
-  local bw, bh = max(8, floor(vw / ps)), max(8, floor(vh / ps))
+  -- rounded up: the last pixels may reach under the frame, but leave no bare strip
+  local bw, bh = max(8, ceil(vw / ps)), max(8, ceil(vh / ps))
   local key = bw .. "x" .. bh
   S.bufCache = S.bufCache or {}
   local entry = S.bufCache[key]
@@ -1326,7 +1367,10 @@ end
 
 local function renderScene(opts)
   if S.texDirty and S.sprite then refreshTexture() end
-  S.V = R.setup(S.cam, S.B.w, S.B.h)
+  -- the exact size of the view (not of the buffer), so that nothing shifts
+  -- when the resolution drops while orbiting
+  local _, _, vw, vh = viewport()
+  S.V = R.setup(S.cam, vw / S.ps, vh / S.ps)
   local st = renderState(opts)
   R.render(S.B, S.V, st)
   return st
@@ -1335,6 +1379,7 @@ end
 local function updateDisplay()
   ensureBuffers()
   if S.sceneDirty then
+    local t0 = os.clock()
     local st = renderScene()
     R.toImage(S.B, S.img)
     if S.ps > 1 then
@@ -1345,6 +1390,12 @@ local function updateDisplay()
     end
     S.O = R.overlay(S.B, S.V, st, S.ps)
     S.sceneDirty = false
+    -- what a frame costs at full resolution (the better of the last two)
+    if not S.lowres then
+      local ms = (os.clock() - t0) * 1000
+      S.fullMs = min(ms, S.lastMs or ms)
+      S.lastMs = ms
+    end
   end
 end
 
@@ -1352,33 +1403,75 @@ end
 local function recolorTexels(changed, faces)
   local B = S.B
   if not B or not S.tex then return end
-  local ps, disp, img = S.ps, S.display, S.img
+  local tw = S.tex.w
+  -- the painted rows no longer match what was read from the layers
+  local tx0, ty0, tx1, ty1 = math.huge, math.huge, -1, -1
+  S.texTouched = S.texTouched or {}
+  for ti in pairs(changed) do
+    local x, y = ti % tw, ti // tw
+    S.texTouched[y] = true
+    if x < tx0 then tx0 = x end
+    if x > tx1 then tx1 = x end
+    if y < ty0 then ty0 = y end
+    if y > ty1 then ty1 = y end
+  end
+  if tx1 < 0 then return end
   local color, texel, face, fshade, fsel = B.color, B.texel, B.face, B.fshade, B.fsel
   local W = B.w
+  local st = S.stroke or {}
+  st.uvBox = st.uvBox or {}   -- where each face sits on the texture (fixed during a stroke)
+  local dx0, dy0, dx1, dy1 = W, B.h, -1, -1
   for fi in pairs(faces) do
     local fb = B.fbox[fi]
-    local tex = S.mesh.faces[fi] and X.texOf(S.mesh.faces[fi].o)
-    if fb and tex then
+    local f = S.mesh.faces[fi]
+    local uvb = st.uvBox[fi]
+    if fb and f and f.uv and not uvb then
+      local u0, v0, u1, v1 = math.huge, math.huge, -math.huge, -math.huge
+      for _, uv in ipairs(f.uv) do
+        local u, v = uv[1], uv[2]
+        if u < u0 then u0 = u end
+        if u > u1 then u1 = u end
+        if v < v0 then v0 = v end
+        if v > v1 then v1 = v end
+      end
+      uvb = { u0 - 1, v0 - 1, u1 + 1, v1 + 1 }
+      st.uvBox[fi] = uvb
+    end
+    if fb and uvb and tx0 <= uvb[3] and tx1 >= uvb[1] and ty0 <= uvb[4] and ty1 >= uvb[2] then
+      local tex = X.texOf(f.o)
+      local pix, sh, sel = tex.pix, fshade[fi] or 1, fsel[fi]
       for y = fb[2], fb[4] do
-        local row = y * W
+        local row = y * W + 1
         for x = fb[1], fb[3] do
-          local i = row + x + 1
+          local i = row + x
           if face[i] == fi then
             local ti = texel[i]
-            if ti >= 0 and changed[ti] then
-              local c = R.shadeTexel(tex.pix[ti + 1] or 0, ti % tex.w, ti // tex.w, fshade[fi] or 1, fsel[fi])
-              color[i] = c
-              img:drawPixel(x, y, c)
-              if ps > 1 and disp ~= img then
-                for yy = 0, ps - 1 do
-                  for xx = 0, ps - 1 do disp:drawPixel(x * ps + xx, y * ps + yy, c) end
-                end
-              end
+            if changed[ti] then
+              color[i] = R.shadeTexel(pix[ti + 1] or 0, ti % tw, ti // tw, sh, sel)
+              if x < dx0 then dx0 = x end
+              if x > dx1 then dx1 = x end
+              if y < dy0 then dy0 = y end
+              if y > dy1 then dy1 = y end
             end
           end
         end
       end
     end
+  end
+  if dx1 < 0 or not S.display then return end
+  -- copy the touched part of the buffer to the picture on screen
+  local w, h, ps = dx1 - dx0 + 1, dy1 - dy0 + 1, S.ps
+  local fmt, parts = "<" .. string.rep("I4", w), {}
+  for y = dy0, dy1 do
+    local o = y * W + dx0 + 1
+    parts[#parts+1] = string.pack(fmt, table.unpack(color, o, o + w - 1))
+  end
+  local patch = Image(w, h, ColorMode.RGB)
+  patch.bytes = table.concat(parts)
+  S.img:drawImage(patch, Point(dx0, dy0))
+  if S.display ~= S.img then
+    patch:resize(w * ps, h * ps)
+    S.display:drawImage(patch, Point(dx0 * ps, dy0 * ps))
   end
 end
 
@@ -1766,13 +1859,7 @@ end
 local function pickEdge(lx, ly, radius)
   local ps = S.ps
   local bx, by = lx / ps, ly / ps
-  local best, bestD = nil, (radius or 8) / ps
-  for _, key in ipairs(M.edgeList(S.mesh, activeFilter())) do
-    local a, b = M.edgeVerts(key)
-    local d = R.edgeDistance(S.B, S.V, S.mesh.verts[a], S.mesh.verts[b], bx, by, S.xray)
-    if d < bestD then best, bestD = key, d end
-  end
-  return best
+  return R.pickEdge(S.B, S.V, S.mesh, M.edgeList(S.mesh, activeFilter()), bx, by, (radius or 8) / ps, S.xray)
 end
 
 local function toggle(set, key, shift)
@@ -5357,7 +5444,9 @@ local function setMouse(ev)
   S.lastShift = ev.shiftKey
 end
 
+-- the view gets coarser while it moves, but only when full frames are too slow
 local function lowresOn()
+  if S.fullMs and S.fullMs < 8 then return end
   if not S.lowres and S.pixelScale < 3 then S.lowres = true; S.sceneDirty = true end
 end
 

@@ -84,13 +84,15 @@ end
 local function paintBench(label)
   T.setMode("paint"); S.paintTool = "draw"; S.brush = 3; app.fgColor = Color { r = 200, g = 60, b = 60 }; paint()
   S.sceneDirty = true
-  T.move(ev(480, 300)); T.down(ev(480, 300))
-  drag(label .. ": stroke", 20, function(i) T.move(ev(480 + i * 4, 300 + i * 2)) end)
-  drag(label .. ": stroke end", 1, function() T.up(ev(560, 340)) end)
-  drag(label .. ": hover", 20, function(i) T.move(ev(480 + i * 4, 300)) end)
+  local cx, cy = CW // 2, CH // 2
+  T.move(ev(cx, cy)); T.down(ev(cx, cy))
+  drag(label .. ": stroke", 20, function(i) T.move(ev(cx + i * 4, cy + i * 2)) end)
+  drag(label .. ": stroke end", 1, function() T.up(ev(cx + 80, cy + 40)) end)
+  drag(label .. ": hover", 20, function(i) T.move(ev(cx + i * 4, cy)) end)
   T.setMode("object")
 end
-paintBench("16 spheres")
+S.active = #S.mesh.objects; T.setMode("edit"); key("Home"); T.setMode("object")   -- close to one of them
+paintBench("sphere up close")
 
 -- a big model: 3000+ faces, a 256x256 texture
 local function gridMesh(nu, nv, r)
@@ -127,6 +129,7 @@ drag("big model: G move", 8, function(i)
   T.move(ev(480 + i * 3, 300))
 end)
 T.key({ code = "Escape" }); paint()
+T.armLoopCut(); drag("big model: loop cut hover", 10, function(i) T.move(ev(440 + i * 3, 300)) end); S.loopCut = nil
 drag("big model: select", 8, function(i) S.sel.verts = { [i] = true }; S.sceneDirty = true end)
 T.setMode("object")
 paintBench("big model")

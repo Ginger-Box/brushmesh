@@ -304,56 +304,6 @@ local function clipNear(poly)
   return out
 end
 
--------------------------------------------------------------------------------
--- lines (Bresenham, depth tested) -- they come out as proper pixel-art lines
--------------------------------------------------------------------------------
-local function plot(B, x, y, z, col, bias)
-  if x < 0 or y < 0 or x >= B.w or y >= B.h then return end
-  local idx = y * B.w + x + 1
-  if z == nil or z <= B.depth[idx] + bias + z * 0.015 then B.color[idx] = col end
-end
-
-local function line2D(B, x0, y0, z0, x1, y1, z1, col, bias)
-  x0, y0, x1, y1 = floor(x0), floor(y0), floor(x1), floor(y1)
-  local dx, dy = math.abs(x1 - x0), -math.abs(y1 - y0)
-  local sx, sy = x0 < x1 and 1 or -1, y0 < y1 and 1 or -1
-  local err = dx + dy
-  local steps = max(dx, -dy)
-  if steps > 4000 then return end
-  local i = 0
-  while true do
-    local t = steps > 0 and i / steps or 0
-    local z = z0 and (z0 + (z1 - z0) * t) or nil
-    plot(B, x0, y0, z, col, bias)
-    if x0 == x1 and y0 == y1 then break end
-    local e2 = 2 * err
-    if e2 >= dy then err = err + dy; x0 = x0 + sx end
-    if e2 <= dx then err = err + dx; y0 = y0 + sy end
-    i = i + 1
-  end
-end
-
--- 3D line with near clipping; depth tested unless xray
-function R.line3D(B, V, p, q, col, xray, bias)
-  local ax, ay, az = R.toView(V, p)
-  local bx, by, bz = R.toView(V, q)
-  if not V.ortho then
-    if az < NEAR and bz < NEAR then return end
-    if az < NEAR then
-      local t = (NEAR - az) / (bz - az)
-      ax, ay, az = ax + (bx-ax)*t, ay + (by-ay)*t, NEAR
-    elseif bz < NEAR then
-      local t = (NEAR - bz) / (az - bz)
-      bx, by, bz = bx + (ax-bx)*t, by + (ay-by)*t, NEAR
-    end
-  end
-  local x0, y0, z0 = R.projectView(V, ax, ay, az)
-  local x1, y1, z1 = R.projectView(V, bx, by, bz)
-  if not x0 or not x1 then return end
-  if xray then z0, z1 = nil, nil end
-  line2D(B, x0, y0, z0, x1, y1, z1, col, bias or 0.15)
-end
-
 local function rgba(r, g, b, a) return ((a or 255) << 24) | (b << 16) | (g << 8) | r end
 R.rgba = rgba
 R.CHECKER = { 200, 185 }
@@ -775,7 +725,7 @@ function R.pickVertex(B, V, mesh, bx, by, radius, xray, allow)
       local sx, sy, z = R.project(V, p)
       if sx then
         local d = (sx - bx)^2 + (sy - by)^2
-        if d <= bestD and (xray or R.depthOK(B, sx, sy, z)) then best, bestD = i, d end
+        if d <= bestD and (xray or R.depthOK(B, sx, sy, z) or R.ownFaceAt(B, mesh, sx, sy, i)) then best, bestD = i, d end
       end
     end
   end
@@ -798,7 +748,7 @@ end
 function R.depthOK(B, sx, sy, z)
   local W, H, depth, V = B.w, B.h, B.depth, B.V
   local ix, iy = floor(sx), floor(sy)
-  local near = z - 2.5 * (V.ortho and 1 / V.k or z / V.focal)
+  local near = z - 1.5 * (V.ortho and 1 / V.k or z / V.focal)
   for y = max(0, iy - 1), min(H - 1, iy + 1) do
     for x = max(0, ix - 1), min(W - 1, ix + 1) do
       if near <= depth[y * W + x + 1] then return true end
@@ -853,8 +803,8 @@ end
 -- how far behind the surface (in view depth) a line may be and still count as
 -- lying on it: what one or two buffer pixels cover there. z -> z * k + a
 local function wireSlack(V)
-  if V.ortho then return 1, -2 / V.k end
-  return 1 - 2 / V.focal, 0
+  if V.ortho then return 1, -1 / V.k end
+  return 1 - 1 / V.focal, 0
 end
 
 -- Appends the visible parts of a projected segment to `out` as x0, y0, x1, y1
@@ -873,7 +823,11 @@ local function runs(B, persp, x0, y0, q0, x1, y1, q1, ps, xray, k, k2, a, f1, f2
   -- outside of what the model covers everything is visible
   local c0, c1
   local d = B.drawn
-  if d and not xray then c0, c1 = clipT(x0, y0, x1, y1, d[1], d[2], d[3] + 1, d[4] + 1) end
+  if d and not xray then
+    local l, t, r, b = d[1], d[2], d[3] + 1, d[4] + 1
+    if x0 >= l and x1 >= l and y0 >= t and y1 >= t and x0 <= r and x1 <= r and y0 <= b and y1 <= b then c0, c1 = 0, 1
+    else c0, c1 = clipT(x0, y0, x1, y1, l, t, r, b) end
+  end
   if c0 then
     if c0 < t0 then c0 = t0 end
     if c1 > t1 then c1 = t1 end
@@ -907,8 +861,10 @@ local function runs(B, persp, x0, y0, q0, x1, y1, q1, ps, xray, k, k2, a, f1, f2
       if not runA then runA = t end
       runB = t
     elseif runA then
-      out[o+1], out[o+2], out[o+3], out[o+4] = (x0 + dx * runA) * ps, (y0 + dy * runA) * ps, (x0 + dx * runB) * ps, (y0 + dy * runB) * ps
-      o = o + 4
+      if runB > runA then      -- (a single point is not a line)
+        out[o+1], out[o+2], out[o+3], out[o+4] = (x0 + dx * runA) * ps, (y0 + dy * runA) * ps, (x0 + dx * runB) * ps, (y0 + dy * runB) * ps
+        o = o + 4
+      end
       runA = nil
     end
   end
@@ -916,7 +872,7 @@ local function runs(B, persp, x0, y0, q0, x1, y1, q1, ps, xray, k, k2, a, f1, f2
     if not runA then runA = c1 end
     runB = t1
   end
-  if runA then
+  if runA and runB > runA then
     out[o+1], out[o+2], out[o+3], out[o+4] = (x0 + dx * runA) * ps, (y0 + dy * runA) * ps, (x0 + dx * runB) * ps, (y0 + dy * runB) * ps
   end
 end
@@ -1059,6 +1015,7 @@ function R.overlay(B, V, st, ps)
     end
     if act and st.sel.mode == "vert" then
       local seen, sel = {}, st.sel.verts
+      local W, H, depth = B.w, B.h, B.depth
       for i = 1, #E, 5 do
         for j = i, i + 1 do
           local vi = E[j]
@@ -1066,7 +1023,11 @@ function R.overlay(B, V, st, ps)
             seen[vi] = true
             if IZ[vi] then
               local x, y = SX[vi], SY[vi]
-              if xray or R.depthOK(B, x, y, Z[vi]) or R.ownFaceAt(B, mesh, x, y, vi) then
+              local vis = xray
+              if not vis and x >= 0 and y >= 0 and x < W and y < H then
+                vis = Z[vi] * k + a <= depth[(y // 1 * W + x // 1 | 0) + 1]
+              end
+              if vis or R.depthOK(B, x, y, Z[vi]) or R.ownFaceAt(B, mesh, x, y, vi) then
                 local t = sel[vi] and O.vertsSel or O.verts
                 t[#t+1] = { x * ps, y * ps }
               end
@@ -1174,6 +1135,30 @@ function R.edgeDistance(B, V, p, q, bx, by, xray)
     if not R.depthOK(B, px, py, z) then return math.huge end
   end
   return d
+end
+
+-- the visible edge nearest to a buffer point (within maxD buffer pixels), out of a list of edge keys
+function R.pickEdge(B, V, mesh, keys, bx, by, maxD, xray)
+  local sx, sy = {}, {}
+  local verts = mesh.verts
+  local best, bestD = nil, maxD
+  for i = 1, #keys do
+    local key = keys[i]
+    local a, b = key // 1048576, key % 1048576
+    local ax, cx = sx[a], sx[b]
+    if ax == nil then local x, y = R.project(V, verts[a]); ax = x or false; sx[a], sy[a] = ax, y end
+    if cx == nil then local x, y = R.project(V, verts[b]); cx = x or false; sx[b], sy[b] = cx, y end
+    if ax and cx then
+      -- the box around the edge is a quick no for nearly all of them
+      local ay, cy = sy[a], sy[b]
+      if not (ax < bx - bestD and cx < bx - bestD or ax > bx + bestD and cx > bx + bestD
+        or ay < by - bestD and cy < by - bestD or ay > by + bestD and cy > by + bestD) then
+        local d = R.edgeDistance(B, V, verts[a], verts[b], bx, by, xray)
+        if d < bestD then best, bestD = key, d end
+      end
+    end
+  end
+  return best
 end
 
 -------------------------------------------------------------------------------
