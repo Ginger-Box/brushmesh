@@ -2040,7 +2040,7 @@ local function startModal(kind, opts)
   end
   local set = transformSet()
   if next(set) == nil and anim then S.mesh = anim.rest end
-  if next(set) == nil then say(S.mode == "object" and "Select an object first" or "Select something first"); return false end
+  if next(set) == nil then say(S.mode == "object" and "Select an object first: click it, or A for all" or "Select something first: click it, or A for all"); return false end
   local orig = {}
   for vi in pairs(set) do local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
   local center = M.center(S.mesh, set)
@@ -3192,7 +3192,7 @@ function X.refDialog(view)
   local ref = {}
   for k, v in pairs(old or { path = "", size = 32, x = 0, y = 16, op = 60, over = false }) do ref[k] = v end
   if view == "top" and not old then ref.y = 0 end
-  setView(def.yaw, def.pitch)
+  X.setView(def.yaw, def.pitch)
   prefs.refsOff = nil
   S.refEdit = { view = view, ref = ref }
   local d = Dialog { title = "Reference: " .. def.label .. " View" }
@@ -3783,6 +3783,8 @@ local function setView(yaw, pitch)
   sceneChanged()
 end
 
+X.setView = setView
+
 function X.togglePersp()
   S.cam.ortho = not S.cam.ortho
   S.autoPersp = nil
@@ -3987,7 +3989,7 @@ end
 function Panel.newModelDialog()
   local d = Dialog { title = "New 3D Model" }
   d:combobox { id = "tex", label = "Texture", option = "64x64", options = { "32x32", "64x64", "128x128", "256x256" } }
-  d:combobox { id = "shape", label = "Start with", option = "cube", options = { "cube", "plane", "cylinder", "empty" } }
+  d:combobox { id = "shape", label = "Start with", option = "cube", options = { "cube", "plane", "cylinder", "sphere", "cone", "pyramid", "torus", "empty" } }
   d:number { id = "size", label = "Size (px)", text = "16", decimals = 0 }
   d:check { id = "fill", label = "Base color", text = "fill texture", selected = true }
   d:color { id = "color", color = Color { r = 180, g = 170, b = 150 } }
@@ -4052,9 +4054,9 @@ function Panel.importOBJ()
   local data = d.data
   if not data.ok or not data.path or data.path == "" then return end
   local text = readFile(data.path)
-  if not text then app.alert("Could not read " .. data.path) return end
+  if not text then app.alert { title = "Pixel 3D", text = { "Could not read " .. data.path, "If Aseprite asked for file access, allow it and import again." } } return end
   local parsed = M.parseOBJ(text)
-  if #parsed.objects == 0 then app.alert("No faces found in that OBJ file.") return end
+  if #parsed.objects == 0 then app.alert { title = "Pixel 3D", text = { "No faces found in that OBJ file.", "Export it again with the mesh selected (curves and empties have no faces)." } } return end
   local nfaces = 0
   for _, o in ipairs(parsed.objects) do nfaces = nfaces + #o.faces end
   if nfaces > 6000 then
@@ -4157,7 +4159,6 @@ X.HELP = {
     { "Ctrl + right drag", "zoom; so does the wheel, toward the mouse" },
     { "Num 2 4 6 8", "turn in steps, Num 9 = from behind" },
     { "` (under Esc)", "list of views at the mouse, no numpad needed" },
-    { "Ctrl + Num 1 3 7", "back, left, bottom" },
   },
   any = { title = "Everywhere",
     { "F3 or Ctrl+F", "find any command by name" },
@@ -4176,15 +4177,13 @@ X.HELP = {
     { "Alt+click", "whole loop" },
     { "G R S then X Y Z", "move, turn, scale along one axis" },
     { "Ctrl while moving", "no snapping" },
-    { "- and =", "smaller / bigger snap step" },
     { "Esc, right click", "cancel" },
   },
   paint = { title = "Texture Paint",
     { "Alt+click", "take the color under the mouse" },
     { "Shift+click", "straight line from the last point" },
     { "Shift + Fill", "replace the color on the whole face" },
-    { "[ and ]", "brush size, also Ctrl+wheel" },
-    { "Shift+X", "mirror painting" },
+    { "Ctrl+wheel", "brush size" },
   },
   uvedit = { title = "UV Editor",
     { "Drag a piece", "move it, its pixels come along" },
@@ -4341,7 +4340,7 @@ local function menuItems(name)
     return {
       { text = "All / None", key = "A", action = selectAll },
       { text = "Linked", key = "L", action = selectLinked },
-      { text = "Loop", key = "Alt+click", action = function() say("Alt+click an edge to select its loop") end },
+      { text = "Edge Loop", key = "Alt+click", action = function() setMode("edit"); say("Alt+click an edge in the view to select its whole loop") end },
       "-",
       { text = "Vertex", key = "1", check = function() return S.sel.mode == "vert" end, action = function() setSelMode("vert") end },
       { text = "Edge", key = "2", check = function() return S.sel.mode == "edge" end, action = function() setSelMode("edge") end },
@@ -4652,7 +4651,8 @@ local function drawHeader(gc)
       action = function() setMode(mode) end })
   end
   x = x + 6
-  if S.mesh and S.mode == "edit" then
+  -- (a very narrow panel leaves them to the Select menu)
+  if S.mesh and S.mode == "edit" and S.cw - x > 63 + 16 + 46 then
     for _, sm in ipairs({ { "vert", "vert", "vert" }, { "edge", "edge", "edgeMode" }, { "face", "face", "faceMode" } }) do
       local mode = sm[1]
       x = button(gc, x, y, 19, h, { icon = sm[2], style = "set", active = S.sel.mode == mode, tip = TIPS[sm[3]],
@@ -4676,10 +4676,13 @@ local function drawHeader(gc)
   rbutton(20, { icon = "burger", tip = TIPS.main, active = S.menu and S.menu.name == "main", menu = "main",
     action = function() openMenu("main", S.cw, HEADER_H) end })
   rx = rx - 2
-  rbutton(20, { icon = "find", tip = TIPS.find, active = S.find ~= nil, action = function() X.openFind() end })
-  rx = rx - 2
+  if rx - 22 - x > 16 then
+    rbutton(20, { icon = "find", tip = TIPS.find, active = S.find ~= nil, action = function() X.openFind() end })
+    rx = rx - 2
+  end
   local brushLabel = "Size " .. S.brush
   local brushW = (S.mesh and S.mode == "paint") and textW(gc, brushLabel) + 10 + 32 + 22 + 6 or 0
+  if rx - x - brushW < 16 then brushW = 0 end
   -- buttons that are also in the menus give way first
   local wSplit = textW(gc, "Split") + 12
   local wShade, wXray = textW(gc, "Shade") + 12, textW(gc, "X-Ray") + 12
@@ -4849,6 +4852,10 @@ local function drawStatus(gc)
       w = w + 14
       local h = #lines * lh + 7
       local bx, by = max(TOOL_W + 4, (S.cw - w) // 2), y - h - 4
+      -- beside the box in the bottom left corner, above it when there is no room
+      if S.cornerBox and bx < S.cornerBox.r + 6 then
+        if S.cornerBox.r + 6 + w <= S.cw - 4 then bx = S.cornerBox.r + 6 else by = S.cornerBox.y - h - 4 end
+      end
       part(gc, "tooltip", bx, by, w, h, T.tipFace)
       gc.color = S.msgError and T.error or T.tipText
       for i, l in ipairs(lines) do gc:fillText(l, bx + 7, by + 5 + (i - 1) * lh) end
@@ -5645,8 +5652,9 @@ function X.helpSections()
       local ok, items = pcall(menuItems, name:lower())
       for _, it in ipairs(ok and items or {}) do
         if it ~= "-" and it.sub then fromMenus(s, { it.sub }, seen)
-        elseif it ~= "-" and it.key and not seen[it.text] and not common[it.text] then
-          seen[it.text] = true
+        elseif it ~= "-" and it.key and not seen[it.key] and not common[it.key .. it.text] then
+          seen[it.key] = true
+          if seen == common then common[it.key .. it.text] = true end
           s[#s+1] = { it.key, (it.text:gsub(" %(into .*%)$", "")) }
         end
       end
@@ -5654,16 +5662,17 @@ function X.helpSections()
   end
   local keep = S.mode
   S.mode = "object"
-  fromMenus(view, { "View", "Render" }, common)
+  fromMenus(view, { "View" }, common)
   for _, md in ipairs(X.MODES) do
     S.mode = md[1]
     local h = X.HELP[md[1]]
     local s = sec(h.title)
     for _, l in ipairs(h) do s[#s+1] = l end
-    local seen = {}
+    local seen = { F12 = true }
+    for _, l in ipairs(s) do seen[l[1]] = true end
     fromMenus(s, X.MENUS[md[1]], seen)
     for _, it in ipairs(X.toolItems(md[1])) do
-      if it.key and not seen[it.text] then seen[it.text] = true; s[#s+1] = { it.key, it.text } end
+      if it.key and not seen[it.key] then seen[it.key] = true; s[#s+1] = { it.key, it.text } end
     end
   end
   S.mode = keep
@@ -5868,6 +5877,7 @@ function X.drawSteps(gc)
   gc:fillRect(Rectangle(x, y, w, 15))
   gc.color = T.tlActiveText
   gc:fillText("First steps", x + 5, y + (15 - textH(gc)) // 2)
+  S.cornerBox = { y = y, r = x + w }
   hit(x, y, w, h, function() end)
   button(gc, x + w - 16, y + 1, 15, 13, { label = "x", style = "flat",
     tip = { "Hide", nil, "Bring it back with Menu > First Steps." }, action = function() prefs.stepsDone = true end })
@@ -5891,11 +5901,12 @@ end
 -- UV editor: says what is what in the top left corner
 function X.drawUVInfo(gc, vx, vy, vw)
   local o = activeObj()
-  local txt = o and ("White outlines: where the faces of \"" .. o.name .. "\" sit on the texture") or "Pick an object in the list on the right"
+  local txt = o and ("Outlined: the faces of \"" .. o.name .. "\" on the texture") or "Pick an object in the list on the right"
   if o and #S.mesh.objects > 1 then txt = txt .. ".  Faint: the other objects" end
   local n = count(S.uvSel or {})
   if n > 0 then txt = n .. (n == 1 and " face" or " faces") .. " selected: drag to move, pixels come along" end
-  local room = vw - 20 - ((S.outlinerOpen and vw > 300) and X.outW() + 8 or 0)
+  local room = vw - 26 - (S.outlinerOpen and X.outW() + 8 or 0)
+  if room < 60 then return end
   txt = X.fit(gc, txt, room)
   gc.color = Color { r = 0, g = 0, b = 0, a = 110 }
   gc:fillRect(Rectangle(vx + 6, vy + 4, textW(gc, txt) + 10, textH(gc) + 6))
@@ -6631,6 +6642,7 @@ function X.drawAdjust(gc, vx, vy)
   local h = 20 + #specs * ADJ_ROW + 4
   local x = vx + 6
   local y = max(vy + 2, S.ch - STATUS_H - h - 6)
+  S.cornerBox = { y = y, r = x + w }
   hit(x, y, w, h, function() end)   -- clicks between the buttons stay here
   gc.color = T.border
   gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
@@ -6668,6 +6680,7 @@ local function onPaint(ev)
   gc.antialias = false
   S.cw, S.ch = gc.width, gc.height
   S.hits = {}
+  S.cornerBox = nil
 
   local vx, vy, vw, vh = viewport()
   if S.sprite and S.mesh and S.mode == "uvedit" then
@@ -7114,7 +7127,7 @@ function X.viewKey(k)
   elseif k == "numpadadd" then X.zoom(1 / 1.25)
   elseif k == "numpadsubtract" then X.zoom(1.25)
   elseif k == "f12" then X.renderSprites()
-  elseif k == "backquote" then
+  elseif k == "backquote" or k == "intlbackslash" then
     openMenu("viewpoint", S.mouse and S.mouse.x or 60, S.mouse and S.mouse.y or 60)
     S.menu.float = true
   else return false end

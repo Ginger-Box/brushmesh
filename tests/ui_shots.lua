@@ -21,14 +21,33 @@ local function paint(save)
     for _, p in ipairs(UI.problems(CW, CH)) do print("  "..save.." "..p) end end
   if S and S.msg and S.msgError then print("  ERR:", S.msg); S.msg=nil end
 end
-local spr = Sprite(64,64,ColorMode.RGB)
+local function check(c, m) if not c then error("FAIL: "..m, 2) end print("ok  "..m) end
+local function ev(x,y,btn,extra) local e={x=x,y=y,button=btn or MouseButton.LEFT}; for k,v in pairs(extra or {}) do e[k]=v end; return e end
+local function key(code, extra) local e={code=code}; for k,v in pairs(extra or {}) do e[k]=v end; T.key(e) end
+
+prefs.pixelScale = 2
 assert(pcall(P.open)); S = P._state()
-paint("empty")
-T.buildModel(spr, "cube", 16, app.pixelColor.rgba(180,170,150)); T.attach(spr, true)
-paint("object")
-T.setMode("edit"); paint("edit")
-T.openMenu("view", 200, 22); paint("edit_view"); S.menu=nil
-T.setMode("paint"); paint("paint")
-T.setMode("uvedit"); paint("uv")
-CW,CH=380,260
-for _,m in ipairs{"object","edit","paint","uvedit"} do T.setMode(m); paint("s_"..m) end
+if app.sprite then app.sprite:close() end
+paint("empty_nosprite")
+local spr = Sprite(64,64,ColorMode.RGB); T.attach(spr, true)
+paint("empty"); CW,CH=380,260; paint("empty_s"); CW,CH=200,160; paint("empty_xs")
+T.buildModel(spr, "empty", 16); T.attach(spr, true)
+CW,CH=640,400; paint("noobjects")
+T.add("cube"); paint("object_steps")
+S.msg = nil; prefs.stepsDone = true; S.adjust = nil
+
+local names = { "Cube", "Left hand with a very long name", "Hat", "Sword", "Shield", "Boots", "Belt", "Hair", "Eye", "Eye 2", "Cape", "Scarf", "Lamp", "Rope", "Bag" }
+local sizes = { {380,260}, {640,400}, {1200,700}, {260,200}, {300,600} }
+for _, sz in ipairs(sizes) do
+  CW,CH = sz[1],sz[2]
+  local id = CW.."x"..CH
+  for _,m in ipairs{"object","edit","paint","uvedit"} do T.setMode(m); S.adjust=nil; S.msg=nil; paint(id.."_"..m)
+    for _, name in ipairs(T.X.MENUS[m]) do T.openMenu(name:lower(), 100, 22); paint(id.."_"..m.."_m"..name); S.menu=nil end
+  end
+  T.setMode("object"); T.openMenu("main", CW, 22); paint(id.."_main"); S.menu=nil
+  key("F1"); paint(id.."_help"); key("Escape")
+  key("F3"); paint(id.."_find"); key("KeyD"); key("KeyI"); key("KeyT"); paint(id.."_find_dit"); key("Escape")
+end
+CW,CH=640,400
+for i = 2, #names do T.add(i % 2 == 0 and "sphere" or "cube"); S.mesh.objects[#S.mesh.objects].name = names[i] end
+paint("many"); CW,CH=380,260; paint("many_s"); T.setMode("uvedit"); paint("many_uv_s"); CW,CH=640,400; S.uvView=nil; paint("many_uv")
