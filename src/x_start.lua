@@ -794,7 +794,12 @@ function X.createObjLayer(oi)
   return l
 end
 function X.sharePaint()
-  local list, spr = fresh, E.S().sprite
+  local spr, list = E.S().sprite, {}
+  -- (a layer made outside a model change may be undone or deleted by now)
+  for _, l in ipairs(fresh) do
+    local ok, own = pcall(function() return l.sprite end)
+    if ok and own == spr then list[#list+1] = l end
+  end
   fresh = {}
   if #list == 0 or #spr.frames < 2 then return end
   local shared, new = false, {}
