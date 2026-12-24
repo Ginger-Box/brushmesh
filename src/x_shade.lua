@@ -564,9 +564,15 @@ return function(X)
     end)
     S.lastLayer, S.syncedActive = app.layer, active
     S.layerSig = nil
-    if o.flatView and S.shading then S.shading = false; E.sceneChanged() end
+    if o.flatView and S.shading then S.shading, S.shadeOff = false, S.sprite; E.sceneChanged() end
     return #list, os.clock() - t0
   end
+
+  -- the view's own Shading was turned off for that model only
+  X.on("attach", function()
+    local S = st8()
+    if S.shadeOff and S.shadeOff ~= S.sprite then S.shadeOff = nil; S.shading = true end
+  end)
 
   -- a picture of the result on the model, nothing is written yet
   function X.shadePreview(opts, cache)

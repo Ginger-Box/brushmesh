@@ -1,7 +1,7 @@
 -- Two things about living inside Aseprite's window:
--- 1. On a Mac the keys S, F, P and C never reach the panel: they belong to
+-- 1. On a Mac the keys S, F, P, C and Enter never reach the panel: they belong to
 --    items of the system menu bar (Edit > Stroke, Edit > Fill, Frame >
---    Properties, Sprite > Canvas Size). Aseprite tells about the command before
+--    Properties, Sprite > Canvas Size, Frame > Play Animation). Aseprite tells about the command before
 --    it runs it: with the mouse over the panel it was the key, and the panel
 --    gets it. (To click the menu itself the mouse has to leave the panel.)
 -- 2. With the panel on one half, the texture is brought into the free half.
@@ -9,7 +9,7 @@ return function(X)
 local E = X.E
 local floor, max, min = math.floor, math.max, math.min
 
-X.MENU_KEYS = { Stroke = "KeyS", Fill = "KeyF", FrameProperties = "KeyP", CanvasSize = "KeyC" }
+X.MENU_KEYS = { Stroke = "KeyS", Fill = "KeyF", FrameProperties = "KeyP", CanvasSize = "KeyC", PlayAnimation = "Enter" }
 local LETTER = { KeyS = "s", KeyF = "f", KeyP = "p", KeyC = "c" }
 
 function X.mouseOnPanel()
@@ -49,9 +49,10 @@ function X.stolenKey(ev)
   -- (a script's own call names its options, this plugin's too)
   if type(ev.params) == "table" and ev.params.ui ~= nil then return end
   if not X.mouseOnPanel() then return end
-  ev:stopPropagation()
-  E.onKeyDown { code = code, key = LETTER[code], shiftKey = false, ctrlKey = false, altKey = false, metaKey = false, stopPropagation = function() end }
-  X.held[LETTER[code]] = nil
+  local used = code ~= "Enter"   -- Enter still plays when the panel has no use for it
+  E.onKeyDown { code = code, key = LETTER[code] or "", shiftKey = false, ctrlKey = false, altKey = false, metaKey = false, stopPropagation = function() used = true end }
+  if used then ev:stopPropagation() end
+  X.held[LETTER[code] or "enter"] = nil
   E.requestPaint()
 end
 

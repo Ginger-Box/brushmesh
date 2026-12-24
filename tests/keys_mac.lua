@@ -10,6 +10,7 @@ local on = true; X.mouseOnPanel = function() return on end
 local function cmd(name, params) local ev = { name = name, params = params or {}, stopPropagation = function(e) e.stopped = true end }; X.stolenKey(ev); L.paint(); return ev.stopped end
 T.setMode("object"); S.objSel = { [1] = true }; S.active = 1; S.mouse = { x = 200, y = 150, lx = 174, ly = 128 }
 L.check(cmd("Stroke") and S.modal and S.modal.kind == "scale", "S = scale"); T.key { code = "Escape" }
+cmd("Stroke"); L.check(cmd("PlayAnimation") and not S.modal, "Enter confirms"); L.check(not cmd("PlayAnimation"), "Enter with nothing to confirm plays")
 on = false; L.check(not cmd("Stroke") and not S.modal, "mouse elsewhere: Aseprite's own"); on = true
 L.check(not cmd("CanvasSize", { ui = false }), "a script's command passes")
 L.check(not cmd("Undo"), "other commands pass")

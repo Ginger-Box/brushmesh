@@ -171,6 +171,10 @@ do local n = 0; for _, c in ipairs(X.commands()) do if (c.text == "Shade for Me"
   for _, w in ipairs({ "light", "shadow", "ambient occlusion" }) do local hitc = false; for _, e in ipairs(X.findMatches(X.commands(), w)) do if (e.c or e).text == "Shade for Me" then hitc = true end end check(hitc, "found with \"" .. w .. "\"") end end
 CW, CH = 640, 400; T.setMode("paint"); T.openMenu("brush", 100, 22); paint("brush"); S.menu = nil; T.openMenu("layer", 100, 22); paint("layer"); S.menu = nil
 
+---- the view's Shading stays off for this model only
+do local a = model("cube", 64, 64, 16); S.shading = true; X.shadeModel({ flatView = true }); check(S.shading == false, "own Shading off on the shaded model"); local keep = {}; X.keepView(S)
+local b = X.newSprite(64, 64); T.buildModel(b, "cube", 16, app.pixelColor.rgba(180,170,150)); app.sprite = b; T.attach(b, true); check(S.shading == true, "the next model is shaded by the view") end
+
 ---- speed
 model("cube", 128, 128, 38); T.add("sphere"); S.adjust = nil; paint(); do local t = os.clock(); X.shadeModel({ corners = "Strong", size = 8 }); t = os.clock() - t; print(string.format("  %dx%d: %.2f s", spr.width, spr.height, t)); check(t < 1, "128x128 in under a second") end
 model("sphere", 1024, 1024, 150); S.primSize = 100; T.add("cube"); S.adjust = nil; paint(); check(#S.mesh.faces > 20, "big model: " .. #S.mesh.faces .. " faces"); do local t = os.clock(); X.shadeModel({ corners = "Strong", size = 8 }); t = os.clock() - t; print(string.format("  %dx%d: %.2f s", spr.width, spr.height, t)); check(t < 5, "1024x1024 in a few seconds")

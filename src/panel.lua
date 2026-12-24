@@ -1253,6 +1253,9 @@ local function onSiteChange()
   if not S then return end
   X.fire("site")
   if app.sprite ~= S.sprite then attachSprite(app.sprite)
+  elseif S.busy then S.texDirty = true
+    -- (the panel's own step is making layers: a new one has no name tag yet and
+    -- would pass for paint of the object below it, and select that)
   elseif S.sprite then
     X.followLayer()
     if S.texFrame ~= app.frame then S.texDirty = true end
@@ -6681,7 +6684,7 @@ function X.menuItems0(name)
       { text = "Navigation", sub = "navigation" },
       "-",
       { text = "X-Ray", key = "Z", check = function() return S.xray end, action = function() S.xray = not S.xray; sceneChanged() end },
-      { text = "Shading", check = function() return S.shading end, action = function() S.shading = not S.shading; sceneChanged() end },
+      { text = "Shading", check = function() return S.shading end, action = function() S.shading, S.shadeOff = not S.shading, nil; sceneChanged() end },
       { text = "Floor grid", check = function() return S.grid end, action = function() S.grid = not S.grid; sceneChanged() end },
       { text = "Object list", check = function() return S.outlinerOpen end, action = function() S.outlinerOpen = not S.outlinerOpen; sceneChanged() end },
       { text = "Edges while painting", check = function() return S.paintWire end, action = function() S.paintWire = not S.paintWire; sceneChanged() end },
@@ -6738,7 +6741,7 @@ function X.menuItems0(name)
       { text = "Snapshot View to New Sprite", action = snapshot },
       "-",
       { text = "Scene: Background & Light...", action = X.sceneDialog },
-      { text = "Shading", check = function() return S.shading end, action = function() S.shading = not S.shading; sceneChanged() end },
+      { text = "Shading", check = function() return S.shading end, action = function() S.shading, S.shadeOff = not S.shading, nil; sceneChanged() end },
     }
   elseif name == "context" then
     return X.contextItems()
@@ -7252,7 +7255,7 @@ local function drawHeader(gc)
   end
   if S.mesh and S.mode ~= "uvedit" and rx - wShade - wXray - x - need - brushW > 6 then
     rbutton(wShade, { label = "Shade", style = "set", active = S.shading, tip = TIPS.shade,
-      action = function() S.shading = not S.shading; sceneChanged() end })
+      action = function() S.shading, S.shadeOff = not S.shading, nil; sceneChanged() end })
     rbutton(wXray, { label = "X-Ray", style = "set", active = S.xray, tip = TIPS.xray,
       action = function() S.xray = not S.xray; sceneChanged() end })
   end
@@ -10222,6 +10225,7 @@ X.KEEP = { "shading", "grid", "snap", "gridStep", "paintWire", "onion", "primSiz
 function X.keepView(st)
   local t = {}
   for _, k in ipairs(X.KEEP) do t[k] = st[k] end
+  if st.shadeOff then t.shading = true end   -- off for one model (Shade for Me)
   prefs.view = t
 end
 function X.restoreView(st)
