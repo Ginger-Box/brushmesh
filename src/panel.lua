@@ -1199,6 +1199,7 @@ local function attachSprite(spr, force)
     S.frameSigs, S.follow, S.pendingFrames = X.readFrameSigs(), {}, nil
     frameModel()
     X.fire("attach")
+    S.noKeys = true
   end
   sceneChanged()
 end
@@ -7359,6 +7360,9 @@ local function statusHint()
   end
   local h = X.HINTS[S.mode] or {}
   local id = currentTool()
+  -- after another tab was in front the keyboard is Aseprite's, and a script
+  -- cannot take it back: say how
+  if S.noKeys then return "Click the view for its keys to work (right click paints nothing) | " .. (h[id] or "") end
   return h[id] or (TIPS[id] and TIPS[id][1] .. " | Right drag orbits") or "Right drag orbits"
 end
 
@@ -9626,6 +9630,7 @@ end
 
 local function onMouseDown(ev)
   setMouse(ev)
+  S.noKeys = nil
   hideTip()
   if S.page then S.page.down(ev); return end
   local x, y = ev.x, ev.y
@@ -9993,6 +9998,9 @@ local function keyName(ev)
   if d then return d end
   local n = code:match("^Numpad(%d)$")
   if n then return "num" .. n end
+  -- a Mac says NumpadDivide for the "/" key too, when it goes down, but Slash
+  -- when it is let go
+  if code == "NumpadDivide" then return "slash" end
   if code ~= "" and code ~= "Unidentified" then return code:lower() end
   return (ev.key or ""):lower()
 end
@@ -10045,6 +10053,7 @@ local function onKeyDown(ev)
   local alt = ev.altKey
   local shift = ev.shiftKey
   local handled = true
+  S.noKeys = nil
   hideTip()
   if S.page then
     if S.page.key(k, shift, ctrl, alt, ev) then pcall(function() ev:stopPropagation() end) end
@@ -10090,7 +10099,7 @@ local function onKeyDown(ev)
       if kind ~= m.kind then X.switchModal(kind) end
     else handled = not modKey and not ctrl end
   elseif S.mesh and X.keyHook(k, shift, ctrl, alt, ev) then -- a module's key
-  elseif k == "f1" or (k == "slash" and shift) then X.openHelp()
+  elseif k == "f1" or (k == "slash" and shift) or (ev.key == "?" and not ctrl) then X.openHelp()
   elseif ctrl and shift and not alt and k == "r" then X.renderSprites()
   elseif k == "f3" or (ctrl and k == "f") or (k == "slash" and not ctrl) or k == "numpaddivide" then X.openFind()
   elseif ctrl and k == "z" then if shift then redo() else undo() end

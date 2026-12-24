@@ -269,6 +269,13 @@ CW, CH = 900, 520; paint("after")
 F.closeFinished(); local n = 0; for _, s in ipairs(app.sprites) do if s == flat then n = 1 end end; check(n == 0 and app.sprite == spr, "finished drawings close")
 for _, m in ipairs({ "view", "brush", "mesh", "object", "context", "picture", "flatoptions" }) do assert(#T.menuItems(m) > 0) end
 T.openMenu("brush", 200, 22); paint("menu"); S.menu = nil
+do -- pixels selected on the texture before do not cut the drawing
+  local spr = model("cube"); T.frame(); view(0, 0); paint()
+  spr.selection:select(Rectangle(0, 0, 1, 1))
+  local flat = F.drawView(); paint(); draw(flat, function(im) im:clear(RED) end); paint(); put()
+  check(count(RED) > 100, "an old selection does not cut the drawing: " .. count(RED)); check(not S.pxFree, "painting stays masked after")
+  spr.selection:deselect()
+end
 print("speed"); local spr = X.newSprite(256, 256); T.buildModel(spr, "sphere", 60, BASE); T.attach(spr, true); T.setMode("paint"); T.frame(); view(30, 20)
 local t0 = os.clock(); local flat = F.drawView(); paint(); local t1 = os.clock(); draw(flat, function(im) im:clear(RED) end); local t2 = os.clock(); paint(); local t3 = os.clock(); put()
 print(string.format("  open %.0f ms, a stroke shows after %.0f ms, put on %.0f ms (%dx%d, %d faces)", (t1-t0)*1000, (t3-t2)*1000, (os.clock()-t3)*1000, flat.width, flat.height, #S.mesh.faces))

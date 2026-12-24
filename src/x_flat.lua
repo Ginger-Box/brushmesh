@@ -927,7 +927,12 @@ function F.apply(link, auto)
   link.wroteRev, link.wroteW = s.rev, tw
   E.beginStroke()
   s.stroke.raw = true   -- exactly the drawn colors, whatever the current tool does
+  -- the preview showed all of it: pixels selected on the texture before do not
+  -- cut the drawing
   local changed, n, locked, skipped = {}, 0, {}, 0
+  local wasFree = s.pxFree
+  s.pxFree = true
+  local wrote, werr = pcall(function()
   local free = {}
   local function open(fi)
     local o = faces[fi].o
@@ -956,18 +961,22 @@ function F.apply(link, auto)
       link.wrote[key] = w
     end
   end
+  end)
+  s.pxFree = wasFree
   E.endStroke("Put Drawing on the Model")
+  if not wrote then error(werr, 0) end
   if #locked == 0 then link.applied, link.skip = link.state, nil else link.skip = link.state end
   E.sceneChanged()
   local text
   if #locked > 0 then text = "Locked, not painted: " .. table.concat(locked, ", ") .. ". Unlock the layer and put it on again"
   elseif n > 0 then
-    text = "Your drawing is on the model (" .. n .. " px). Ctrl+Z takes it off, its tab stays open"
+    text = "Your drawing is on the model (" .. n .. " px). " .. X.K.undo .. " takes it off, its tab stays open"
     if missed > 0 then text = text .. ". " .. missed .. " px were beside the model" end
+  elseif skipped > 0 then text = "Nothing changed"
   elseif next(want) then text = "The model already looks like your drawing"
   elseif missed > 0 then text = "Nothing changed: what you drew is beside the model"
   else text = "Nothing was drawn, the model stays as it is" end
-  if skipped > 0 then text = text .. ". Only the selected part of the model took paint" end
+  if skipped > 0 then text = text .. ". Only the selected faces took paint: Brush > Paint only selected faces is on" end
   E.say(text, #locked > 0)
   return n > 0
 end

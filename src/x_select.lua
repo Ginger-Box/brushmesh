@@ -163,6 +163,7 @@ end
 -------------------------------------------------------------------------------
 -- the mask: all painting stays inside the selection
 -------------------------------------------------------------------------------
+local PUT_MSG = "Click puts the pixels down"
 local can0 = X.canTexel
 function X.canTexel(fi, x, y)
   if not can0(fi, x, y) then return false end
@@ -743,7 +744,7 @@ function X.pastePixels()
   local back = s.float and s.float.back or s.paintTool
   s.paintTool = "movepix"
   s.float = { pts = pts, frame = X.curFrame(), back = back }
-  E.say("Click puts the pixels down")
+  E.say(PUT_MSG)
   E.requestPaint()
 end
 
@@ -870,6 +871,7 @@ local function endMove(ev, lx, ly)
   if not fl then return end
   local hit = floatHit(fl)
   s.float = nil
+  if s.msg == PUT_MSG then s.msg = nil end
   local f = fl.from
   if not hit or (hit.face == f.face and hit.tx == f.tx and hit.ty == f.ty and not fl.turned) then return end
   X.placePixels(fl, hit, fl.copy and "Copy Pixels" or "Move Pixels")

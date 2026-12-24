@@ -21,6 +21,10 @@ if S.modal then T.key { code = "Enter" } end
 L.check(cmd("Cut") and #S.mesh.objects == 2 and S.msg:find("delete"), "Cmd+X in Object Mode never cuts the texture")
 T.setMode("edit"); L.check(cmd("Cut"), "nor in Edit Mode")
 T.setMode("paint"); on = false; X.clip.outside = nil; cmd("Copy"); L.check(X.clip.outside, "a copy on the canvas is noticed"); on = true
+T.setMode("paint"); S.find, S.help = nil, nil
+T.key { code = "NumpadDivide", key = "/" }; L.check(S.find, "/ finds"); S.find = nil
+T.key { code = "NumpadDivide", key = "/", shiftKey = true }; L.check(S.help and not S.find, "Shift+/ on a Mac: help"); S.help = nil
+T.key { code = "Digit7", key = "?", shiftKey = true }; L.check(S.help, "? of another keyboard layout"); S.help = nil
 -- the ready walk
 while app.sprite do app.sprite:close() end
 X.readyModel("character", true); S = P._state(); L.S = S; L.paint()
