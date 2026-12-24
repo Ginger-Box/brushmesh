@@ -4918,6 +4918,12 @@ function X.bakeViews(o)
   return yaws, names
 end
 
+-- one pose turned around (no animation in the result)
+function X.bakeSpins(o)
+  local yaws, names = X.bakeViews(o)
+  return #names == 0 and #yaws > 1
+end
+
 -- The palette option only stays when the user picked it: it recolors a model
 -- that was not painted with the palette.
 function X.bakeColorsDefault(saved)
@@ -5057,10 +5063,16 @@ function X.bakeSprites(o)
   end
   -- the light: older settings ("Smooth light ...") still work
   local light = o.light or X.BAKE_LIGHT[1]
+  -- (kept between the previews of one dialog, see X.renderSprites)
+  local keep = o.cache or {}
+  if keep.colors ~= o.colors then
+    keep.colors = o.colors
+    keep.match = (pal and R.paletteMatcher(pal)) or (o.colors == X.BAKE_COLORS[3] and R.rampMatcher()) or nil
+  end
   local smooth = o.smooth
   if smooth == nil then smooth = light:match("^Smooth") ~= nil or light:match("^Sprite") ~= nil end
   local bake = {
-    match = (pal and R.paletteMatcher(pal)) or (o.colors == X.BAKE_COLORS[3] and R.rampMatcher()) or nil,
+    match = keep.match, buffer = keep.buffer,
     dither = (o.dither == X.BAKE_DITHER[2] and 2) or (o.dither == X.BAKE_DITHER[3] and 4) or 0,
     clean = o.clean, lines = o.lines, corners = o.corners, smooth = smooth, ss = k >= 2.5 and 2 or 4,
     outline = outlined and "outside" or (ol == X.BAKE_OUTLINE[4] and "inside") or nil,
@@ -5074,7 +5086,8 @@ function X.bakeSprites(o)
     if not o.previewAll then shots = { #frames > 1 and X.curFrame() or frames[1] } end
   else for i in ipairs(yaws) do views[i] = i end end
 
-  local texCache, out, durations, tags = {}, {}, {}, {}
+  keep.tex = keep.tex or {}
+  local texCache, out, durations, tags = keep.tex, {}, {}, {}
   local bx0, by0, bx1, by1 = size.w, size.h, -1, -1
   local srcTags = {}
   if #frames > 1 and not o.previewOnly then
@@ -5126,6 +5139,7 @@ function X.bakeSprites(o)
       bake.anchor = anchor
       local c, x0, y0, x1, y1 = R.bakeFrame({ mesh = { verts = verts, faces = mesh.faces, objects = mesh.objects },
         MeshLib = M, hidden = hid, texOf = function(oi) return byObj[oi] or tex end }, V, bake)
+      keep.buffer = bake.buffer
       -- (its pixels are packed right away: the next frame reuses the list)
       local got = c and { x0 = x0, y0 = y0, x1 = x1, y1 = y1 } or {}
       if c then
@@ -5141,6 +5155,14 @@ function X.bakeSprites(o)
       durations[#out] = S.sprite.frames[fr].duration
       -- the part every frame uses (frames stay aligned when cropped)
       if c then bx0, by0, bx1, by1 = min(bx0, x0), min(by0, y0), max(bx1, x1), max(by1, y1) end
+      -- rounding to whole pixels may add one to a wanted size: then a touch smaller
+      if fit and c and max(bx1 - bx0, by1 - by0) >= fit and (o.shrink or 1) > 0.7 then
+        local again = {}
+        for key, v in pairs(o) do again[key] = v end
+        again.shrink = (o.shrink or 1) * 0.97
+        return X.bakeSprites(again)
+      end
+      if o.tick then o.tick(#out, #views * #shots) end
     end
     local name = names[vi]
     if name and not o.previewOnly then
@@ -5155,13 +5177,6 @@ function X.bakeSprites(o)
   -- the frame every image is cut to
   local W, H, cx, cy = size.w, size.h, 0, 0
   if fit then
-    -- rounding to whole pixels may add one: then a touch smaller
-    if max(bx1 - bx0, by1 - by0) >= fit and (o.shrink or 1) > 0.7 then
-      local again = {}
-      for key, v in pairs(o) do again[key] = v end
-      again.shrink = (o.shrink or 1) * 0.97
-      return X.bakeSprites(again)
-    end
     W, H = fit, fit
     cx, cy = floor(ox) - fit // 2, by1 + 1 - fit
     if bx0 < cx then cx = bx0 elseif bx1 >= cx + fit then cx = bx1 + 1 - fit end
@@ -5196,6 +5211,50 @@ function X.bakeSprites(o)
            previewName = o.previewOnly and names[views[1]] or nil }
 end
 
+-- fn(tick) in slices, so Aseprite stays alive: quick jobs just run, longer
+-- ones get a small window with a bar and Cancel. fn calls tick(done, all) now
+-- and then. Returns what fn returns; nil, false when cancelled.
+function X.withProgress(title, fn)
+  local co = coroutine.create(function() return fn(function(n, all) coroutine.yield(n, all) end) end)
+  local done, all, res, n = 0, 1, nil, 0
+  local function step(seconds)
+    local t0 = os.clock()
+    while coroutine.status(co) ~= "dead" and os.clock() - t0 < seconds do
+      local r = table.pack(coroutine.resume(co))
+      if not r[1] then error(r[2], 0) end
+      if coroutine.status(co) == "dead" then res = table.pack(table.unpack(r, 2, r.n)) else done, all = r[2], r[3] end
+    end
+    return coroutine.status(co) == "dead"
+  end
+  if step(0.4) then return table.unpack(res, 1, res.n) end
+  local err, stop, timer
+  local d = Dialog { title = title, onclose = function()
+    if timer then timer:stop() end
+    if not res and not err then stop = true end
+  end }
+  d:canvas { id = "bar", width = 200, height = 12, onpaint = function(ev)
+    local gc = ev.context
+    local w, h = gc.width or 200, gc.height or 12
+    gc.color = T.editorFace; gc:fillRect(Rectangle(0, 0, w, h))
+    gc.color = T.selected; gc:fillRect(Rectangle(1, 1, floor((w - 2) * done / max(1, all)), h - 2))
+  end }
+  d:button { id = "cancel", text = "Cancel", onclick = function() stop = true; d:close() end }
+  timer = Timer { interval = 0.01, ontick = function()
+    if stop or res or err then return end
+    local ok, e = pcall(step, 0.05)
+    if not ok then err = e end
+    n = n + 1
+    if res or err then timer:stop(); d:close() elseif n % 2 == 0 then d:repaint() end
+  end }
+  timer:start()
+  d:show()
+  timer:stop()
+  if stop then return nil, false end
+  if not err and not res then step(math.huge) end
+  if err then error(err, 0) end
+  return table.unpack(res, 1, res.n)
+end
+
 function X.renderSprites(preset)
   if not needModel() then return end
   local last = {}
@@ -5204,9 +5263,13 @@ function X.renderSprites(preset)
   last.colors = X.bakeColorsDefault(last.colors)
   if not o then
     local d
-    local pv = { view = 1, at = 1 }
-    local timer
-    d = Dialog { title = "Render Sprites", onclose = function() if timer then timer:stop() end end }
+    local pv = { view = 1, at = 1, z = 1, x = 0, y = 0 }
+    local timer, worker
+    local cache = {}
+    d = Dialog { title = "Render Sprites", onclose = function()
+      if timer then timer:stop() end
+      if worker then worker:stop() end
+    end }
     local function pick(t, v) for _, x in ipairs(t) do if x == v then return v end end return t[1] end
     local PW, PH = 260, 170
     local function gather()
@@ -5218,21 +5281,47 @@ function X.renderSprites(preset)
       g.ms = tonumber(data.ms) or 100
       return g
     end
-    local function refresh()
-      local g = gather()
-      g.previewOnly = true
-      g.previewView = pv.view
-      g.previewAll = #S.sprite.frames <= 24      -- one direction, all its frames
-      if g.bg then g.bg = R.BG | 0xff000000 end
-      local ok, res, err = pcall(X.bakeSprites, g)
+    local function show(ok, res, err)
       pv.res = ok and res or nil
       local text = "Preview"
       if pv.res then
         text = (res.previewName and ("Preview: " .. res.previewName) or "Preview") .. string.format("  %dx%d", res.w, res.h)
-        if g.size and g.size ~= X.BAKE_SIZE[1] then text = text .. string.format(", %.2f px per unit", res.k) end
+        if pv.size and pv.size ~= X.BAKE_SIZE[1] then text = text .. string.format(", %.2f px per unit", res.k) end
       else text = tostring((not ok) and res or err) end
-      pcall(function() d:modify { id = "pvlabel", text = text } end)
+      -- (the exact size is known once every frame is drawn)
+      if not pv.res or not pv.part then pcall(function() d:modify { id = "pvlabel", text = text } end) end
       d:repaint()
+    end
+    -- the frame you see at once, the others of the animation when there is time
+    local function refresh()
+      local g = gather()
+      g.previewOnly = true
+      g.previewView = pv.view
+      g.cache, pv.size = cache, g.size
+      if g.bg then g.bg = R.BG | 0xff000000 end
+      if worker then worker:stop() end
+      pv.job = nil
+      local n = (g.anim ~= X.BAKE_ANIM[2]) and #S.sprite.frames or 1
+      pv.part = n > 1 and n <= 60 and not X.bakeSpins(g)
+      show(pcall(X.bakeSprites, g))
+      if not pv.part or not pv.res then pv.part = false; return end
+      g.previewAll = true
+      g.tick = coroutine.yield
+      pv.job = coroutine.create(X.bakeSprites)
+      worker = worker or Timer { interval = 0.02, ontick = function()
+        local t0 = os.clock()
+        while pv.job and os.clock() - t0 < 0.02 do
+          local ok, res, err = coroutine.resume(pv.job, pv.args)
+          pv.args = nil
+          if coroutine.status(pv.job) == "dead" then
+            pv.job, pv.part = nil, false
+            worker:stop()
+            show(ok, res, err)
+          end
+        end
+      end }
+      pv.args = g
+      worker:start()
     end
     d:canvas { id = "pv", width = PW, height = PH,
       onpaint = function(ev)
@@ -5243,9 +5332,16 @@ function X.renderSprites(preset)
         local imgs = pv.res and pv.res.images
         local img = imgs and imgs[(pv.at - 1) % #imgs + 1]
         if img then
-          local z = max(1, min(floor(PW / img.width), floor(PH / img.height), 6))
+          -- while only one frame is ready it stays where the whole
+          -- animation had it, so nothing jumps
+          local z, p = pv.z, pv.res.pivot
+          if not pv.part or not pv.placed then
+            z = max(1, min(floor(PW / img.width), floor(PH / img.height), 6))
+            pv.z, pv.placed = z, true
+            pv.x, pv.y = (PW - img.width * z) // 2 + p.x * z, (PH - img.height * z) // 2 + p.y * z
+          end
           local w, h = img.width * z, img.height * z
-          gc:drawImage(img, Rectangle(0, 0, img.width, img.height), Rectangle((PW - w) // 2, (PH - h) // 2, w, h))
+          gc:drawImage(img, Rectangle(0, 0, img.width, img.height), Rectangle(pv.x - p.x * z, pv.y - p.y * z, w, h))
         end
       end,
       onmousedown = function(ev)
@@ -5307,6 +5403,8 @@ function X.renderSprites(preset)
     end
     X.showWithCanvas(d)
     if timer then timer:stop() end
+    if worker then worker:stop() end
+    pv.job = nil
     local data = d.data
     if not data or not data.ok or not S or not S.mesh then return end
     o = gather()
@@ -5320,7 +5418,8 @@ function X.renderSprites(preset)
   for key, v in pairs(given) do o[key] = v end
   o.scale = max(0.25, min(8, o.scale or 1))
   if o.bg == true then o.bg = R.BG | 0xff000000 end
-  local res, err = X.bakeSprites(o)
+  local res, err = X.withProgress("Rendering...", function(tick) o.tick = tick; return X.bakeSprites(o) end)
+  if err == false then say("Rendering cancelled"); return end
   if not res then say(err, true); return end
   local name = (S.sprite.filename ~= "" and app.fs.fileTitle(S.sprite.filename)) or "model"
   local sheet = o.layout == X.BAKE_LAYOUT[2]
