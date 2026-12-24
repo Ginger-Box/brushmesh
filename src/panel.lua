@@ -6619,7 +6619,7 @@ function X.menuItems0(name)
         action = function() prefs.autoGrow = (prefs.autoGrow == false) end },
     }
   elseif name == "brush" then
-    local items = X.toolItems("paint")
+    local items = { { text = "Tool", sub = "tools" } }
     for _, it in ipairs({ "-",
       { text = "Smaller Brush", key = "[", action = function() X.setBrushSize(S.brush - 1) end, keep = true },
       { text = "Bigger Brush", key = "]", action = function() X.setBrushSize(S.brush + 1) end, keep = true },
