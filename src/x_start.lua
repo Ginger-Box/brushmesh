@@ -793,6 +793,7 @@ function X.createObjLayer(oi)
   fresh[#fresh+1] = l
   return l
 end
+function X.freshLayer(l) fresh[#fresh+1] = l end
 function X.sharePaint()
   local spr, list = E.S().sprite, {}
   -- (a layer made outside a model change may be undone or deleted by now)
@@ -867,6 +868,11 @@ local function names(list) local t = {} for i, e in ipairs(list) do t[i] = e[1] 
 local function pick(list, v, col) for _, e in ipairs(list) do if e[col or 1] == v then return e end end return list[1] end
 
 -- the drawings to choose from: open sprites that are no models, the clipboard
+-- (looked at only when it is chosen: Aseprite asks the user for permission)
+local function copied()
+  local ok, img = pcall(function() return app.clipboard.hasImage and app.clipboard.image end)
+  return ok and img or nil
+end
 local function pictures()
   local out = {}
   local function add(s)
@@ -881,8 +887,7 @@ local function pictures()
   end
   add(app.sprite)
   for _, s in ipairs(app.sprites) do add(s) end
-  local ok, img = pcall(function() return app.clipboard.hasImage and app.clipboard.image end)
-  if ok and img then out[#out+1] = { name = "Copied picture (clipboard)", image = img } end
+  out[#out+1] = { name = "Copied picture (clipboard)", clip = true }
   return out
 end
 
@@ -930,8 +935,9 @@ end
 
 function X.spriteDialog()
   local pics = pictures()
-  if #pics == 0 then
-    app.alert { title = "Pixel 3D", text = { "Open or draw a picture first, or copy one (Ctrl+C).", "Then choose this again: it becomes a 3D object." } }
+  if pics[1].clip then pics[1].image = copied() end
+  if pics[1].clip and not pics[1].image then
+    app.alert { title = "Pixel 3D", text = { "Open or draw a picture first, or copy one (" .. X.K.mod .. "+C).", "Then choose this again: it becomes a 3D object." } }
     return
   end
   local targets = models()
@@ -1013,7 +1019,15 @@ function X.spriteDialog()
     d:combobox { id = "pic", label = "Picture", option = cur.name, options = (function() local t = {} for i, e in ipairs(pics) do t[i] = e.name end return t end)(),
       onchange = function()
         if busy then return end
-        for _, e in ipairs(pics) do if e.name == d.data.pic then load(e) end end
+        for _, e in ipairs(pics) do if e.name == d.data.pic then
+          if e.clip then e.image = copied() end
+          if e.clip and not e.image then
+            modify { id = "pic", option = cur.name }
+            app.alert { title = "Pixel 3D", text = "No picture was copied yet." }
+            return
+          end
+          load(e)
+        end end
         refresh(); rebuild()
       end }
   end
@@ -1183,7 +1197,7 @@ function Panel.newModelDialog()
   d:color { id = "color", color = base, onchange = function() base = d.data.color; d:repaint() end }
   d:combobox { id = "tex", label = "Texture", option = "64x64", options = { "32x32", "64x64", "128x128", "256x256" } }
   d:button { id = "ok", text = "Create", focus = true }
-  if #pictures() > 0 then d:button { id = "sprite", text = "Make 3D from a Sprite..." } end
+  d:button { id = "sprite", text = "Make 3D from a Sprite..." }
   d:button { id = "cancel", text = "Cancel" }
   if not E.T.text then pcall(Panel._loadTheme) end
   X.showWithCanvas(d)

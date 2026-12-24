@@ -1314,6 +1314,7 @@ end
 local function toggleSplit()
   if (prefs.split or 0) > 0 then prefs.split = 0 else prefs.split = 0.4 end
   applyBounds()
+  if X.showCanvas then X.showCanvas() end
 end
 
 local function resetPosition()
@@ -4015,13 +4016,13 @@ function X.copyObjects()
     end
   end
   CLIP = clip
-  say("Copied " .. #clip.objects .. " object(s) - Ctrl+V pastes (here or in another model)")
+  say("Copied " .. #clip.objects .. " object(s) - " .. X.K.mod .. "+V pastes (here or in another model)")
 end
 
 function X.pasteObjects()
   if not needModel() then return end
   local clip = CLIP
-  if not clip then say("Nothing copied yet (Ctrl+C in Object Mode)"); return end
+  if not clip then say("Nothing copied yet (" .. X.K.mod .. "+C in Object Mode)"); return end
   local mesh = S.mesh
   if S.mode ~= "object" then setMode("object") end
   local newObj = {}
@@ -6542,9 +6543,9 @@ end
 do
   local ok, mac = pcall(function() return app.os.macos end)
   X.MAC = ok and mac or false
-  X.K = X.MAC and { find = "/", mirror = "Shift+M", delkey = "Shift+I", reset = "Alt+Shift+G/R/S", rename = "Ctrl+Shift+N",
+  X.K = X.MAC and { mod = "Cmd", find = "/", mirror = "Shift+M", delkey = "Shift+I", reset = "Alt+Shift+G/R/S", rename = "Ctrl+Shift+N",
       help = "?", render = "Ctrl+Shift+R", frame = "Ctrl+N", undo = "Cmd+Z", redo = "Cmd+Shift+Z" }
-    or { find = "F3", mirror = "Shift+X", delkey = "Alt+I", reset = "Alt+G/R/S", rename = "F2",
+    or { mod = "Ctrl", find = "F3", mirror = "Shift+X", delkey = "Alt+I", reset = "Alt+G/R/S", rename = "F2",
       help = "F1", render = "F12", frame = "Alt+N", undo = "Ctrl+Z", redo = "Ctrl+Shift+Z" }
 end
 
@@ -6824,8 +6825,8 @@ function X.menuItems0(name)
       { text = "Scale", key = "S", action = function() startModal("scale", { label = "Scale" }) end },
       "-",
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
-      { text = "Copy", key = "Ctrl+C", action = function() X.copyObjects() end },
-      { text = "Paste (also into another model)", key = "Ctrl+V", action = function() X.pasteObjects() end },
+      { text = "Copy", key = X.K.mod .. "+C", action = function() X.copyObjects() end },
+      { text = "Paste (also into another model)", key = X.K.mod .. "+V", action = function() X.pasteObjects() end },
       { text = "Set Parent (follow the active object)", key = "Ctrl+P", action = X.setParent },
       { text = "Clear Parent", key = "Alt+P", action = X.clearParent },
       { text = "Set Pivot...", key = "Ctrl+Shift+Alt+C", action = X.openPivotMenu },
@@ -7412,7 +7413,7 @@ local function drawStatus(gc)
       for _, l in ipairs(lines) do w = max(w, textW(gc, l)) end
       w = w + 14
       local h = #lines * lh + 7
-      local bx, by = max(TOOL_W + 4, (S.cw - w) // 2), y - h - 4
+      local bx, by = max(TOOL_W + 4, (S.cw - w) // 2), y - (S.stripH or 0) - h - 4
       -- beside the box in the bottom left corner, above it when there is no room
       if S.cornerBox and bx < S.cornerBox.r + 6 then
         if S.cornerBox.r + 6 + w <= S.cw - 4 then bx = S.cornerBox.r + 6 else by = S.cornerBox.y - h - 4 end
@@ -10225,6 +10226,7 @@ local function cleanup(st)
   pcall(X.keepView, st)
   if X.rememberFrames then X.rememberFrames(st) end
   pcall(function() if st.siteListener then app.events:off(st.siteListener) end end)
+  if X.keysOff then X.keysOff() end
   pcall(function() if st.resizeListener then app.window.events:off(st.resizeListener) end end)
   pcall(function() if st.sprite and st.spriteListener then st.sprite.events:off(st.spriteListener) end end)
   pcall(function() if st.timer then st.timer:stop() end end)
@@ -10323,6 +10325,7 @@ function Panel.open()
   end)
   S.siteListener = app.events:on("sitechange", safe(onSiteChange))
   pcall(function() S.resizeListener = app.window.events:on("resize", safe(function() applyBounds(); requestPaint() end)) end)
+  if X.keysOn then X.keysOn() end   -- (x_keys.lua)
   dlg:show { wait = false, bounds = panelBounds() }
   attachSprite(app.sprite, true)
 end
@@ -10351,6 +10354,7 @@ function Panel.init(meshLib, renderLib, plugin, host)
   E.updateDisplay, E.drawStatus, E.drawTooltip, E.drawGizmo, E.applyBounds = updateDisplay, drawStatus, drawTooltip, drawGizmo, applyBounds
   E.hitAt, E.inViewport, E.lowresOn, E.lowresOffLater, E.clearSel = hitAt, inViewport, lowresOn, lowresOffLater, emptySel
   E.HEADER_H, E.TOOL_W, E.STATUS_H = HEADER_H, TOOL_W, STATUS_H
+  E.onKeyDown, E.workspaceRect = onKeyDown, workspaceRect
   -- the modules sit next to this file (tests give the folder as a parameter)
   local dir = plugin and plugin.path or app.params.src
   if dir and not Panel._noModules then

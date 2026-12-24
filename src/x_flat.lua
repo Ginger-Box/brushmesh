@@ -1396,11 +1396,13 @@ end
 function F.pictureItems()
   local s = S()
   local items = { { text = "Picture from a File...", action = F.pickFile } }
-  local ok, has = pcall(function() return app.clipboard.hasImage end)
-  if ok and has then
-    items[#items+1] = { text = "What You Copied", tip = "The last thing copied with " .. (X.MAC and "Cmd" or "Ctrl") .. "+C in any sprite",
-      action = function() F.setPicture(Image(app.clipboard.image), "Copied") end }
-  end
+  -- (the clipboard is looked at only on a click: Aseprite asks for permission)
+  items[#items+1] = { text = "What You Copied", tip = "The last thing copied with " .. (X.MAC and "Cmd" or "Ctrl") .. "+C in any sprite",
+    action = function()
+      local ok, img = pcall(function() return app.clipboard.hasImage and app.clipboard.image end)
+      if not ok or not img then E.say("No picture to paste: copy one first, and allow the clipboard when Aseprite asks", true); return end
+      F.setPicture(Image(img), "Copied")
+    end }
   if s.sprite and app.sprite == s.sprite and not s.sprite.selection.isEmpty then
     items[#items+1] = { text = "The Selected Part of the Texture", action = function() F.setPicture(visiblePart(s.sprite), "Selection") end }
   end

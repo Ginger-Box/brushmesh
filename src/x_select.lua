@@ -416,9 +416,13 @@ end
 -- from the grabbed pixel, src = texels they were cut from, restore = what the
 -- last move had covered }
 -------------------------------------------------------------------------------
--- Aseprite's clipboard; the plugin's own when there is none
+-- Copying uses Aseprite's own Copy command, and pasting what was copied on the
+-- model the picture kept here: a script that touches the clipboard itself makes
+-- Aseprite ask the user. It is only read for something copied elsewhere (the
+-- command is seen in x_keys.lua).
 X.clip = {
   get = function()
+    if X.clip.own and not X.clip.outside then return X.clip.own end
     local ok, img, sel = pcall(function()
       local c = app.clipboard.content
       return c and c.image or app.clipboard.image, c and c.selection
@@ -427,8 +431,10 @@ X.clip = {
     return X.clip.own
   end,
   set = function(img)
-    X.clip.own = img
-    pcall(function() app.clipboard.image = img end)
+    X.clip.own, X.clip.outside = img, nil
+    X.clip.busy = true
+    pcall(function() app.command.Copy() end)
+    X.clip.busy = nil
   end,
 }
 
@@ -705,7 +711,7 @@ function X.copyPixels(cut)
   if cut then
     X.placePixels({ pts = {}, src = src }, nil, "Cut Pixels")
     E.say("Cut " .. #pts .. " pixels" .. part)
-  else E.say("Copied " .. #pts .. " pixels" .. part .. ", Ctrl+V pastes them anywhere on the model") end
+  else E.say("Copied " .. #pts .. " pixels" .. part .. ", " .. X.K.mod .. "+V pastes them anywhere on the model") end
 end
 
 function X.pastePixels()
@@ -931,7 +937,7 @@ local MODS = " | Shift adds, Alt takes away"
 selTool({ id = "selrect", theme = "tool_rectangular_marquee", after = "",
   icon = { "##.###.##", "#.......#", ".........", "#.......#", "#.......#", "#.......#", ".........", "#.......#", "##.###.##" },
   tip = { "Select Pixels", "S", "Drag a rectangle of pixels on the model; it goes on around the edges. Started beside the model it takes everything you see in the box. Paint then stays inside the selection, here and on the flat canvas. Drag selected pixels to move them." },
-  hint = "Drag selects" .. MODS .. " | drag the selection to move it | Ctrl+C X V | Esc = none",
+  hint = "Drag selects" .. MODS .. " | drag the selection to move it | " .. X.K.mod .. "+C X V | Esc = none",
   down = function() end,
   move = function(ev, lx, ly)
     local d = drag
@@ -1137,9 +1143,9 @@ X.menuAdd("pixels", function()
     { text = "Invert Pixel Selection", key = "Ctrl+I", action = X.invertPixels },
     { text = "Select Pixels of Edit Mode's Faces", action = X.selectEditFaces },
     "-",
-    { text = "Cut Pixels", key = "Ctrl+X", action = function() X.copyPixels(true) end },
-    { text = "Copy Pixels", key = "Ctrl+C", action = function() X.copyPixels() end },
-    { text = "Paste Pixels", key = "Ctrl+V", action = X.pastePixels },
+    { text = "Cut Pixels", key = X.K.mod .. "+X", action = function() X.copyPixels(true) end },
+    { text = "Copy Pixels", key = X.K.mod .. "+C", action = function() X.copyPixels() end },
+    { text = "Paste Pixels", key = X.K.mod .. "+V", action = X.pastePixels },
     { text = "Clear Pixels", key = "Del", action = function() X.fillPixels(true) end },
     { text = "Fill Selected Pixels", key = "F", action = function() X.fillPixels() end },
     "-",

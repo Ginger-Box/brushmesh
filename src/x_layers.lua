@@ -543,6 +543,23 @@ return function(X)
     return (name or "Paint") .. " " .. n
   end
 
+  -- (inside a transaction) one picture for all frames: a stroke on any of them
+  -- shows on all
+  function X.shareCels(l)
+    local S = st8()
+    local n, layer, frame, frames = #S.sprite.frames, app.layer, app.frame, {}
+    for i = 1, n do
+      frames[i] = i
+      if not l:cel(i) then S.sprite:newCel(l, i, Image(S.sprite.width, S.sprite.height, ColorMode.RGB), Point(0, 0)) end
+    end
+    l.isContinuous = true
+    app.layer = l
+    app.range.layers, app.range.frames = { l }, frames
+    app.command.LinkCels()
+    app.range:clear()
+    if layer then app.layer = layer end
+    if frame then app.frame = frame end
+  end
   function X.addPaintLayer(oi, name, opts)
     local S = st8()
     opts = opts or {}
@@ -566,6 +583,9 @@ return function(X)
           local img = type(opts.image) == "table" and opts.image[i] or type(opts.image) ~= "table" and opts.image
           if img then X.setCelImage(made, fr, Image(img)) end
         end
+      elseif base.isContinuous and not opts.tag and #S.sprite.frames > 1 then
+        -- the object's paint is the same on every frame (a ready walk): so is this
+        X.shareCels(made)
       end
       if opts.select == false and keep then pcall(function() app.layer = keep end) end
     end)
@@ -620,6 +640,7 @@ return function(X)
         if over then X.placeAbove(n, top); top = n else X.placeBelow(n, dst) end
         copy(l, n, rects, clear, keepClear)
         celLooks(l, n)
+        if l.isContinuous and X.freshLayer then X.freshLayer(n) end
       end
     end
     if clear then for _, l in ipairs(stack or {}) do
