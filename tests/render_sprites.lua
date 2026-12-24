@@ -39,10 +39,10 @@ end
 
 
 check(#spr.layers == 1 and layerOf(1) == spr.layers[1], "model layer tagged for Cube ("..spr.layers[1].name..")")
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
 paint()
 -- a little scene: cube + sphere + cylinder, palette with ramps
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
 T.add("sphere"); T.add("cylinder")
 T.setMode("object")
 local function strip(spr, name, zoom)

@@ -109,6 +109,13 @@ function init(plugin)
     group = "pixel3d_group",
     onclick = run("newModelDialog"),
   }
+  plugin:newCommand {
+    id = "Pixel3DFromSprite",
+    title = "Make 3D from This Sprite...",
+    group = "pixel3d_group",
+    onclick = run("spriteDialog"),
+    onenabled = function() return app.sprite ~= nil end,
+  }
 end
 
 function exit(plugin)

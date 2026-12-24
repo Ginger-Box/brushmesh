@@ -922,6 +922,7 @@ local function commitMesh(label, extra, unwrapMode, size)
     if fillFrom then X.fillFromSurface(fillFrom, uinfo.placedFaces) end
     if extra then extra(uinfo) end
     if S.afterCommit then local f = S.afterCommit; S.afterCommit = nil; f(uinfo) end
+    if X.sharePaint then X.sharePaint() end
     -- object names follow into their layers
     local map = X.layerMap()
     for _, o in ipairs(S.mesh.objects) do
@@ -6039,36 +6040,7 @@ local function buildModel(spr, shape, size, fillColor)
   return ok
 end
 
-function Panel.newModelDialog()
-  local d = Dialog { title = "New 3D Model" }
-  d:combobox { id = "tex", label = "Texture", option = "64x64", options = { "32x32", "64x64", "128x128", "256x256" } }
-  d:combobox { id = "shape", label = "Start with", option = "cube", options = { "cube", "plane", "cylinder", "sphere", "cone", "pyramid", "torus", "empty" } }
-  d:number { id = "size", label = "Size (px)", text = "16", decimals = 0 }
-  d:check { id = "fill", label = "Base color", text = "fill texture", selected = true }
-  d:color { id = "color", color = Color { r = 180, g = 170, b = 150 } }
-  d:button { id = "ok", text = "Create" }
-  d:button { id = "cancel", text = "Cancel" }
-  d:show()
-  if not d.data.ok then return end
-  local tw = tonumber(d.data.tex:match("^(%d+)")) or 64
-  local size = max(1, floor(tonumber(d.data.size) or 16))
-  local spr = X.newSprite(tw, tw)
-  pcall(function() spr.layers[1].name = "Texture" end)
-  local fill = d.data.fill and d.data.color.rgbaPixel or nil
-  -- a shape that does not fit gets a bigger texture
-  local ok = buildModel(spr, d.data.shape, size, fill)
-  while not ok and spr.width < 1024 do
-    spr:crop(0, 0, spr.width * 2, spr.height * 2)
-    ok = buildModel(spr, d.data.shape, size, fill)
-  end
-  if not ok then
-    spr:close()
-    app.alert { title = "Pixel 3D", text = { "A shape of " .. size .. " px needs a texture bigger than 1024 px.", "Pick a smaller size." } }
-    return
-  end
-  Panel.open()
-  if S then attachSprite(spr, true) end
-end
+-- Panel.newModelDialog: see x_start.lua
 
 local function readFile(path)
   local f = io.open(path, "rb")
@@ -6476,7 +6448,7 @@ function X.menuItems0(name)
   elseif name == "add" then
     local into = S.mode == "edit" and activeObj() and (" (into " .. activeObj().name .. ")") or ""
     return {
-      { text = "Cube" .. into, key = "Shift+A", action = function() opAddPrimitive("cube") end },
+      { text = "Cube" .. into, action = function() opAddPrimitive("cube") end },
       { text = "Plane" .. into, action = function() opAddPrimitive("plane") end },
       { text = "Cylinder" .. into, action = function() opAddPrimitive("cylinder") end },
       { text = "Sphere" .. into, action = function() opAddPrimitive("sphere") end },
@@ -6631,7 +6603,7 @@ function X.menuItems0(name)
   elseif name == "main" then
     return {
       { text = "New 3D Model...", action = function() Panel.newModelDialog() end },
-      { text = "Use This Sprite as Model", action = convertSprite },
+      { text = "Use This Sprite as Texture...", action = convertSprite },
       "-",
       { text = "Import OBJ...", action = function() Panel.importOBJ() end },
       { text = "Export Model (OBJ, glTF, STL, PLY)...", action = exportOBJ },
@@ -7224,7 +7196,7 @@ X.MENU_TIPS = {
   ["Snapshot"] = "The view exactly as you see it, without the grid, as a new sprite",
   ["Pixel Size"] = "Bigger pixels draw faster and look closer to a small sprite",
   ["Reference Images"] = "A picture behind the model in front / side / top view, to model after a drawing",
-  ["Use This Sprite"] = "The open sprite becomes the texture of a new model",
+  ["Use This Sprite"] = "The open sprite becomes the texture of a new model with a cube in it",
   ["Split"] = "Leaves room on the left for Aseprite's own canvas (the flat texture)",
   ["Isometric"] = "45 degrees, 2:1 pixel lines, flat projection",
   ["Orbit Around"] = "Off = turn around the middle of the view",
@@ -8007,7 +7979,8 @@ function X.drawChoices(gc, title, rows)
   local x = vx + max(8, (vw - w) // 2)
   local y = vy + max(24, (vh - #rows * 26 - 20) // 2)
   gc.color = T.onView
-  gc:fillText(X.fit(gc, title, vw - 16), min(x, vx + vw - textW(gc, title) - 8), y - 16)
+  title = X.fit(gc, title, vw - 16)
+  gc:fillText(title, max(vx + 8, min(x, vx + vw - textW(gc, title) - 8)), y - 16)
   for _, r in ipairs(rows) do
     button(gc, x, y, bw, 20, { label = r[1], action = r[3], tip = { r[1], nil, r[2] } })
     if dw > 0 then
@@ -8033,13 +8006,8 @@ function X.drawEmpty(gc)
       end
     end
   end
-  local rows = { { "New 3D Model...", "a new sprite with a shape on it, ready to model and paint", function() Panel.newModelDialog() end } }
-  if spr then
-    local name = app.fs.fileTitle(spr.filename or "")
-    rows[#rows+1] = { "Use This Sprite...", (name ~= "" and name or "the open sprite") .. " becomes the texture of a cube", convertSprite }
-  end
-  rows[#rows+1] = { "Import OBJ...", "a model from Blender, Blockbench and others", function() Panel.importOBJ() end }
-  X.drawChoices(gc, spr and "This sprite has no 3D model yet" or "No sprite is open", rows)
+  local rows, title = X.emptyRows()
+  X.drawChoices(gc, title, rows)
 end
 
 function X.stepDone(id)
@@ -8050,17 +8018,10 @@ function X.stepDone(id)
   prefs.steps = t
 end
 
-X.STEPS = {
-  { "orbit", "Look around: drag with the right mouse button" },
-  { "add", "Add a shape", function() if S.mode ~= "object" then setMode("object") end; openMenu("add", TOOL_W + 6, HEADER_H + 20) end },
-  { "edit", "Change its form in Edit Mode (Tab)", function() setMode("edit") end },
-  { "paint", "Paint on it in Paint mode", function() setMode("paint") end },
-  { "render", "Turn it into game sprites (F12)", function() X.renderSprites() end },
-  { "find", "Looking for something? " .. X.K.find .. " finds any command", function() X.openFind() end },
-}
+X.STEPS = {}   -- filled in x_start.lua
 
 function X.drawSteps(gc)
-  if prefs.stepsDone or not S.mesh or S.mode == "uvedit" or S.adjust or S.modal or S.loopCut then return end
+  if prefs.stepsDone or #X.STEPS == 0 or not S.mesh or S.mode == "uvedit" or S.adjust or S.modal or S.loopCut then return end
   local vx, vy, vw, vh = viewport()
   S.stepObjects = S.stepObjects or #S.mesh.objects
   if #S.mesh.objects > S.stepObjects then X.stepDone("add") end
@@ -9115,6 +9076,8 @@ local function onPaint(ev)
     if #S.mesh.objects == 0 then
       X.drawChoices(gc, "This model is empty", {
         { "Add Cube", "the classic start", function() opAddPrimitive("cube") end },
+        { "Ready Models...", "a character, a tree, a chest: paint them or change their shape", function()
+          openMenu("ready", S.mouse and S.mouse.x or 60, S.mouse and S.mouse.y or 60); S.menu.float = true end },
         { "Add Another Shape...", "sphere, cylinder, cone, torus, lathe...", function()
           if S.mode ~= "object" then setMode("object") end
           openMenu("add", S.mouse and S.mouse.x or 60, S.mouse and S.mouse.y or 60); S.menu.float = true end } })
@@ -9709,7 +9672,6 @@ local function onKeyDown(ev)
     elseif k == "x" or k == "delete" or k == "backspace" then opDelete()
     elseif k == "a" and alt and S.mode == "object" then X.togglePlay()
     elseif k == "n" and alt and S.mode == "object" then X.newFrame()
-    elseif k == "a" and shift then opAddPrimitive("cube")
     elseif k == "a" then selectAll()
     elseif k == "f12" then X.renderSprites()
     elseif k == "n" then opFlip()
@@ -9875,6 +9837,8 @@ function Panel.init(meshLib, renderLib, plugin, host)
   E.beginStroke, E.endStroke, E.strokePixel, E.paintDab, E.fillAt = beginStroke, endStroke, strokePixel, paintDab, fillAt
   E.pickAt, E.pickColor, E.viewport, E.effScale, E.renderState, E.renderScene = pickAt, pickColor, viewport, effScale, renderState, renderScene
   E.openMenu, E.menuItems, E.button, E.hit, E.textW, E.textH, E.drawIcon, E.part = openMenu, menuItems, button, hit, textW, textH, drawIcon, part
+  E.growCanvas, E.newPlacement = growCanvas, newPlacement
+  Panel._loadTheme = loadTheme
   E.strokeSegs, E.undo, E.redo, E.frameModel, E.setView, E.currentTool = strokeSegs, undo, redo, frameModel, setView, currentTool
   -- the modules sit next to this file (tests give the folder as a parameter)
   local dir = plugin and plugin.path or app.params.src

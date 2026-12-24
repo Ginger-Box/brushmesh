@@ -39,7 +39,7 @@ end
 
 
 check(#spr.layers == 1 and layerOf(1) == spr.layers[1], "model layer tagged for Cube ("..spr.layers[1].name..")")
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
 paint()
 T.add("sphere"); T.add("cylinder"); T.add("torus"); T.setMode("object")
 app.transaction("frames", function() spr:newFrame(1); spr:newFrame(2); spr:newFrame(3) end)

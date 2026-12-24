@@ -40,7 +40,7 @@ end
 
 
 check(#spr.layers == 1 and layerOf(1) == spr.layers[1], "model layer tagged for Cube ("..spr.layers[1].name..")")
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
 key("Home"); paint()
 -- where the time goes: wrap the renderer's stages
 local stage = {}

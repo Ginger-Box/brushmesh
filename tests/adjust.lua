@@ -39,7 +39,7 @@ end
 
 
 check(#spr.layers == 1 and layerOf(1) == spr.layers[1], "model layer tagged for Cube ("..spr.layers[1].name..")")
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
 paint()
 local nObj0, nL0 = #S.mesh.objects, #spr.layers
 T.add("sphere"); paint("adj.png")

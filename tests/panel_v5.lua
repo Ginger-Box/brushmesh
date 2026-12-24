@@ -39,7 +39,7 @@ end
 
 
 check(#spr.layers == 1 and layerOf(1) == spr.layers[1], "model layer tagged for Cube ("..spr.layers[1].name..")")
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
 local function screenOf(p) local sx, sy = R.project(S.V, p); return 26 + sx*S.ps, 22 + sy*S.ps end
 paint()
 key("Home"); paint()

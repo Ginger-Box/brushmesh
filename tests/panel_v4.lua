@@ -39,8 +39,8 @@ end
 
 paint()
 check(#spr.layers == 1 and layerOf(1) == spr.layers[1], "model layer tagged for Cube ("..spr.layers[1].name..")")
-key("KeyA", {shiftKey=true})
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
+key("KeyA", {shiftKey=true}); key("Enter")
 print("  msg:", S.msg, "tex", spr.width, spr.height)
 check(#S.mesh.objects == 3 and #spr.layers == 3, "3 cubes -> 3 layers: "..spr.layers[2].name..", "..spr.layers[3].name)
 for oi=1,3 do local op,tot = opaqueIn(layerOf(oi), oi); check(op==tot and tot>0, "object "..oi.." fully filled on its layer ("..op.."/"..tot..")") end

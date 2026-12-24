@@ -210,9 +210,9 @@ end)
 case("an error in the middle of a commit restores the model", function()
   local spr = model(); local f, rev = flat(S.mesh), S.rev
   local old = X.fillNewFaces; X.fillNewFaces = function() error("boom") end
-  T.setMode("object"); key("KeyA", {shiftKey=true}); X.fillNewFaces = old
+  T.setMode("object"); key("KeyA", {shiftKey=true}); key("Enter"); X.fillNewFaces = old
   check(S.msgError, "no message"); agree(); check(flat(S.mesh) == f and #spr.layers == 1, "changed")
-  key("KeyA", {shiftKey=true}); check(#S.mesh.objects == 2, "does not work afterwards"); agree("after")
+  key("KeyA", {shiftKey=true}); key("Enter"); check(#S.mesh.objects == 2, "does not work afterwards"); agree("after")
 end)
 case("an error during an animated move restores the model", function()
   local spr = model(); spr:newFrame(1); app.frame = spr.frames[1]; T.siteChange(); S.autoKey = true
@@ -231,7 +231,7 @@ case("commit while another tab is active", function()
   -- (the moment before Aseprite tells the panel about the switch)
   local a = model(); local f = flat(S.mesh); app.events:off(S.siteListener)
   local b = Sprite(16,16); check(S.sprite == a, "still on a")
-  handlers.onkeydown{code="KeyA", shiftKey=true, stopPropagation=function() end}
+  handlers.onkeydown{code="KeyA", shiftKey=true, stopPropagation=function() end}; handlers.onkeydown{code="Enter", stopPropagation=function() end}
   check(S.msgError, "no message"); app.sprite = a; paint(); agree(); check(flat(S.mesh) == f, "changed")
   P.close(); P.open(); S = P._state()
 end)
@@ -285,7 +285,7 @@ for _, md in ipairs{ {"indexed", ColorMode.INDEXED, "indexed"}, {"grayscale", Co
     app.command.ChangePixelFormat { ui = false, format = md[3] }
     check(spr.colorMode == md[2], "not converted"); T.siteChange(); paint()
     local function sane() for _, c in ipairs(spr.cels) do check(c.image.colorMode == md[2], "an image of the wrong color mode was put into the sprite") end end
-    key("KeyA", {shiftKey=true}); sane(); agree("add"); check(S.msg:find("RGB"), "no hint: " .. tostring(S.msg)); S.msg, S.msgError = nil, nil
+    key("KeyA", {shiftKey=true}); key("Enter"); sane(); agree("add"); check(S.msg:find("RGB"), "no hint: " .. tostring(S.msg)); S.msg, S.msgError = nil, nil
     S.objSel = {[1]=true}; S.active = 1; moveModal(); handlers.onmousedown(ev(460,300)); paint(); sane(); agree("move")
     check(not S.msgError, "a plain move must work: " .. tostring(S.msg))
     T.setMode("paint"); paint(); handlers.onmousedown(ev(450,300)); handlers.onmouseup(ev(450,300)); paint(); sane(); agree("paint")

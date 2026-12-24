@@ -39,7 +39,7 @@ end
 
 
 check(#spr.layers == 1 and layerOf(1) == spr.layers[1], "model layer tagged for Cube ("..spr.layers[1].name..")")
-key("KeyA", {shiftKey=true})
+key("KeyA", {shiftKey=true}); key("Enter")
 paint()
 local X = T.X
 -- BEVEL from Edit Mode, all edges of the cube, then adjust the width
