@@ -781,7 +781,7 @@ return function(X)
     if not l then return end
     local d = Dialog { title = "Rename paint layer" }
     d:entry { id = "name", label = "Name", text = l.name, focus = true }
-    d:button { id = "ok", text = "OK" }
+    d:button { id = "ok", text = "OK", focus = true }
     d:button { id = "cancel", text = "Cancel" }
     d:show()
     local name = d.data.ok and d.data.name

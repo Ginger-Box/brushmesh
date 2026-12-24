@@ -34,4 +34,13 @@ local l = X.addPaintLayer(1, "Details"); L.paint()
 L.check(l.isContinuous and #l.cels == 8, "a new paint layer reaches all frames")
 local img = Image(spr.width, spr.height, ColorMode.RGB); img:drawPixel(3, 3, 0xff0000ff)
 app.transaction(function() X.setCelImage(l, spr.frames[2], img) end)
+for _, m in ipairs { "paint", "edit", "object" } do
+  T.setMode(m); app.frame = 2; L.paint()
+  local kept; T.key { code = "ArrowRight", stopPropagation = function() kept = true end }
+  L.check(kept and app.frame.frameNumber == 3, "arrow key steps in " .. m)
+  kept = nil; T.key { code = "ArrowUp", stopPropagation = function() kept = true end }; L.check(kept, "arrow up stays here in " .. m)
+end
+T.setMode("paint")
+app.frame = 1; L.paint(); L.check(cmd("GotoNextFrame") and app.frame.frameNumber == 2, "arrow: the panel steps, so it keeps the keyboard")
+L.check(cmd("GotoPreviousFrame") and app.frame.frameNumber == 1, "and back")
 for i = 1, 8 do L.check(l:cel(i).image:getPixel(3, 3) == 0xff0000ff, "painted once, seen on frame " .. i) end

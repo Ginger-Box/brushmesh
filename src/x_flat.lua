@@ -1380,7 +1380,7 @@ end
 function F.pickFile()
   local d = Dialog { title = "Put a Picture on the Model" }
   d:file { id = "file", label = "Picture", open = true, filetypes = { "png", "aseprite", "ase", "gif", "jpg", "jpeg", "bmp", "webp", "tga", "pcx", "qoi" } }
-  d:button { id = "ok", text = "OK" }
+  d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   if d.data.ok and (d.data.file or "") ~= "" then F.loadFile(d.data.file) end

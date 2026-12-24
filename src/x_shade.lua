@@ -678,7 +678,7 @@ return function(X)
     d:combobox { id = "colors", label = "Colors", options = COLORS, option = o.colors, onchange = changed }
     d:combobox { id = "who", label = "Shade", options = WHO, option = o.who, onchange = changed }
     d:check { id = "flatView", label = "View", text = "turn its own Shading off", selected = o.flatView, onclick = changed }
-    d:button { id = "ok", text = "Shade" }
+    d:button { id = "ok", text = "Shade", focus = true }
     d:button { id = "cancel", text = "Cancel" }
     timer = Timer { interval = 0.2, ontick = function() timer:stop(); E.safe(show)() end }
     E.safe(show)()

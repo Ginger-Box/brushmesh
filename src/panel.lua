@@ -1337,7 +1337,7 @@ function X.positionDialog()
   d:number { id = "r", label = "Right", text = tostring(m.r), decimals = 0 }
   d:number { id = "b", label = "Bottom", text = tostring(m.b), decimals = 0 }
   d:slider { id = "split", label = "Canvas on the left %", min = 0, max = 70, value = floor((prefs.split or 0) * 100) }
-  d:button { id = "ok", text = "OK" }
+  d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "reset", text = "Defaults" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
@@ -4259,7 +4259,7 @@ function X.latheDialog(given)
       end }
     d:number { id = "seg", label = "Sides", text = tostring(seg), decimals = 0 }
     X.note(d, "Click adds a point, drag moves it, right click deletes it. Green = the axis it spins around. 1 square = 1 pixel.")
-    d:button { id = "ok", text = "Create" }
+    d:button { id = "ok", text = "Create", focus = true }
     d:button { id = "cancel", text = "Cancel" }
     X.showWithCanvas(d)
     local data = d.data
@@ -4593,7 +4593,7 @@ local function opRename(oi)
   if not o then X.needSel("rename it"); return end
   local d = Dialog { title = "Rename Object" }
   d:entry { id = "name", label = "Name", text = o.name, focus = true }
-  d:button { id = "ok", text = "OK" }
+  d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   local name = d.data.ok and d.data.name
@@ -4672,7 +4672,7 @@ function X.baseColorDialog()
   local c = X.baseColor()
   d:color { id = "color", label = "Base color",
     color = Color { r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff, a = (c >> 24) & 0xff } }
-  d:button { id = "ok", text = "OK" }
+  d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "fg", text = "Use Foreground" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
@@ -4757,7 +4757,7 @@ function X.sceneDialog()
   d:slider { id = "ambient", label = "Shadow lightness %", min = 0, max = 100, value = floor(sc.ambient or 55), onchange = live }
   d:slider { id = "bands", label = "Shade steps (0 = smooth)", min = 0, max = 6, value = floor(sc.bands or 0), onchange = live }
   X.note(d, "Sun with 2-4 steps gives flat pixel-art shading that stays put while you turn the view.")
-  d:button { id = "ok", text = "OK" }
+  d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   if not S then return end
@@ -4957,7 +4957,7 @@ function X.refDialog(view)
   d:slider { id = "op", label = "Opacity %", min = 5, max = 100, value = ref.op, onchange = live }
   d:check { id = "over", text = "in front of the model", selected = ref.over == true, onclick = live }
   X.note(d, "You see it in the " .. def.label .. " view (Num " .. (view == "front" and 1 or view == "side" and 3 or 7) .. ") and mirrored from the other side.")
-  d:button { id = "ok", text = "OK" }
+  d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "remove", text = "Remove" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
@@ -5529,7 +5529,7 @@ function X.renderSprites(preset)
     d:number { id = "ms", label = "Frame time (ms)", text = tostring(last.ms or 100), decimals = 0 }
     d:label { text = "Each direction becomes a tag; S faces you." }
     d:endtabs { id = "tabs", selected = "tabview" }
-    d:button { id = "ok", text = "Render" }
+    d:button { id = "ok", text = "Render", focus = true }
     d:button { id = "cancel", text = "Cancel" }
     pcall(refresh)
     if #S.sprite.frames > 1 then
@@ -5593,6 +5593,7 @@ function X.renderSprites(preset)
     slice.pivot = Point(res.pivot.x, res.pivot.y)
   end)
   app.refresh()
+  if X.showCanvas then X.defer(function() X.showCanvas(spr) end) end
   say(sheet and string.format("Sheet: %d x %d cells of %dx%d (set as the grid)", cols, rows, res.w, res.h)
     or ("Rendered " .. #res.images .. " frame(s), " .. res.w .. "x" .. res.h .. ", into a new sprite"))
   return spr
@@ -6215,7 +6216,7 @@ local function exportOBJ()
     d:check { id = "pose", label = "Pose", text = "OBJ, STL, PLY: as on this frame", selected = true }
   end
   X.note(d, "glTF is the best choice for Godot, Unity and Blender: crisp pixels, parts, parents and animation.")
-  d:button { id = "ok", text = "Export" }
+  d:button { id = "ok", text = "Export", focus = true }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   local data = d.data
@@ -6385,7 +6386,7 @@ function Panel.importOBJ()
   d:check { id = "floor", label = "Place", text = "stand it on the floor", selected = true }
   X.note(d, (isModel(app.sprite) and "It is added to the open model." or "It becomes a new sprite.")
     .. " In Blender: File > Export > Wavefront (.obj), with its default axes.")
-  d:button { id = "ok", text = "Import" }
+  d:button { id = "ok", text = "Import", focus = true }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   local data = d.data
@@ -6641,7 +6642,7 @@ local TIPS = {
   mirror = { "Mirror X", X.K.mirror, "Everything you do on one side also happens on the other: shape and painting." },
   magnet = { "Snap", "Ctrl inverts", "Moves snap to the grid step (- and = change it). Hold Ctrl to do the opposite of this button." },
   xray = { "X-Ray", "Z", "See through the model: lets you select vertices and edges on the back side." },
-  shade = { "Shading", nil, "Simple lighting so the shape reads in 3D. Turn it off to see the texture's exact colors." },
+  viewshade = { "Shading", nil, "Simple lighting so the shape reads in 3D. Turn it off to see the texture's exact colors." },
   split = { "Split", nil, "Shrinks the panel to the right so Aseprite's canvas (the flat UV texture) stays visible on the left." },
   main = { "Menu", nil, "New model, import, export, render sprites, scene and light, panel position, help." },
   close = { "Close panel", nil, "Hides the 3D panel. Your model stays inside the sprite." },
@@ -7254,7 +7255,7 @@ local function drawHeader(gc)
     rx = rx - 4
   end
   if S.mesh and S.mode ~= "uvedit" and rx - wShade - wXray - x - need - brushW > 6 then
-    rbutton(wShade, { label = "Shade", style = "set", active = S.shading, tip = TIPS.shade,
+    rbutton(wShade, { label = "Shade", style = "set", active = S.shading, tip = TIPS.viewshade,
       action = function() S.shading, S.shadeOff = not S.shading, nil; sceneChanged() end })
     rbutton(wXray, { label = "X-Ray", style = "set", active = S.xray, tip = TIPS.xray,
       action = function() S.xray = not S.xray; sceneChanged() end })
@@ -7357,7 +7358,7 @@ local function statusHint()
     local t = S.hoverTip
     return t[1] .. (t[2] and ("  (" .. t[2] .. ")") or "")
   end
-  if not S.mesh then return "Start with one of the buttons above" end
+  if not S.mesh then return app.sprite and "This tab has no 3D model yet" or "Start with one of the buttons above" end
   if S.mode == "uvedit" then
     return S.modalInfo or "Click selects, L = connected | Drag moves | R rotate | X Y flip | = - scale | Wheel zooms, right drag moves the view"
   end
@@ -10198,6 +10199,13 @@ local function onKeyDown(ev)
   -- Space turns the view here (see onMouseDown); it must not switch Aseprite
   -- to its hand tool behind the panel
   if k == "space" then handled = true end
+  -- arrows with nothing else to do go through the frames; let through, they
+  -- would move the keyboard to another part of Aseprite's window
+  if not handled and S and S.sprite and k:match("^arrow") and not modKey then
+    local d = k == "arrowright" and 1 or k == "arrowleft" and -1
+    if d and #S.sprite.frames > 1 then X.stepFrame(d) end
+    handled = true
+  end
   if handled then
     X.held[k] = true
     pcall(function() ev:stopPropagation() end)

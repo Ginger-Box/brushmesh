@@ -1,5 +1,5 @@
 -- Two things about living inside Aseprite's window:
--- 1. On a Mac the keys S, F, P, C and Enter never reach the panel: they belong to
+-- 1. On a Mac the keys S, F, P, C, Enter and the arrows never reach the panel: they belong to
 --    items of the system menu bar (Edit > Stroke, Edit > Fill, Frame >
 --    Properties, Sprite > Canvas Size, Frame > Play Animation). Aseprite tells about the command before
 --    it runs it: with the mouse over the panel it was the key, and the panel
@@ -9,7 +9,8 @@ return function(X)
 local E = X.E
 local floor, max, min = math.floor, math.max, math.min
 
-X.MENU_KEYS = { Stroke = "KeyS", Fill = "KeyF", FrameProperties = "KeyP", CanvasSize = "KeyC", PlayAnimation = "Enter" }
+X.MENU_KEYS = { Stroke = "KeyS", Fill = "KeyF", FrameProperties = "KeyP", CanvasSize = "KeyC", PlayAnimation = "Enter",
+  GotoNextFrame = "ArrowRight", GotoPreviousFrame = "ArrowLeft" }
 local LETTER = { KeyS = "s", KeyF = "f", KeyP = "p", KeyC = "c" }
 
 function X.mouseOnPanel()
@@ -49,10 +50,13 @@ function X.stolenKey(ev)
   -- (a script's own call names its options, this plugin's too)
   if type(ev.params) == "table" and ev.params.ui ~= nil then return end
   if not X.mouseOnPanel() then return end
-  local used = code ~= "Enter"   -- Enter still plays when the panel has no use for it
+  -- Enter still plays and arrows step when the panel has no use for them
+  local used = LETTER[code] ~= nil
   E.onKeyDown { code = code, key = LETTER[code] or "", shiftKey = false, ctrlKey = false, altKey = false, metaKey = false, stopPropagation = function() used = true end }
+  -- (Aseprite's own step would take the keyboard away from the panel)
+  if not used and S.sprite and ev.name:match("Frame$") and #S.sprite.frames > 1 then X.stepFrame(code == "ArrowRight" and 1 or -1); used = true end
   if used then ev:stopPropagation() end
-  X.held[LETTER[code] or "enter"] = nil
+  X.held[LETTER[code] or code:lower()] = nil
   E.requestPaint()
 end
 
@@ -66,11 +70,12 @@ function X.keysOn()
 end
 
 -- the texture in the free part beside the panel; left alone when it is seen
-function X.showCanvas()
+function X.showCanvas(rendered)
   local S = E.S()
-  if not S or not S.sprite or S.page or (X.prefs.split or 0) <= 0 then return end
+  local spr = rendered or S and S.sprite
+  if not spr or S.page or (X.prefs.split or 0) <= 0 then return end
   pcall(function()
-    local ed, spr, b = app.editor, S.sprite, S.dlg.bounds
+    local ed, b = app.editor, S.dlg.bounds
     if not ed or ed.sprite ~= spr then return end
     local x, y, w, h = E.workspaceRect()
     w = b.x - x
