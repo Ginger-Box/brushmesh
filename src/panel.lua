@@ -468,6 +468,8 @@ function X.menuAdd(name, items, where)
   l[#l+1] = { items = items, after = where and where.after, before = where and where.before }
 end
 
+-- An object's texture can have several layers (x_layers.lua): never read or
+-- write only X.objLayer(oi) for pixels that move with the faces.
 -- fn(k, shift, ctrl, alt, ev) -> true when it used the key (before the
 -- panel's own keys of the mode, not while an edit runs)
 function X.onKey(fn) X.keyHooks[#X.keyHooks+1] = fn end
@@ -527,14 +529,6 @@ function X.objLayer(oi, map)
   return (map or X.layerMap())[o.uid]
 end
 
-function X.objectOfLayer(layer)
-  if not layer or not S.mesh then return nil end
-  local uid = X.layerUid(layer)
-  if not uid then return nil end
-  for oi, o in ipairs(S.mesh.objects) do if o.uid == uid then return oi end end
-  return nil
-end
-
 -- full-canvas copy of a layer's cel in a frame
 function X.celImage(layer, frame)
   local img = Image(S.sprite.width, S.sprite.height, ColorMode.RGB)
@@ -592,6 +586,9 @@ function X.createObjLayer(oi)
   l.name = o.name
   l.properties(LKEY).obj = o.uid
   l.isVisible = not o.hidden
+  -- (its own layer was lost: back under its paint layers)
+  local paint = X.paintLayersOf(oi)[1]
+  if paint then X.placeBelow(l, paint) end
   return l
 end
 
@@ -629,7 +626,7 @@ function X.remapPixels(remap)
   end
   local map = X.layerMap()
   for oi, list in pairs(byObj) do
-    local layer = X.ensureObjLayer(oi, map)
+    X.ensureObjLayer(oi, map)
     -- pixels under faces that stay (cut faces share the pixels on the cut)
     local stay = {}
     for _, f in ipairs(S.mesh.faces) do
@@ -639,10 +636,11 @@ function X.remapPixels(remap)
         end
       end
     end
+    for _, layer in ipairs(X.firmStack(oi)) do   -- its own and all paint layers
     local srcs, linked = X.celImages(layer), {}
     for fri, fr in ipairs(S.sprite.frames) do
      local src = srcs[fri]
-     if not linked[src] then
+     if not linked[src] and (layer:cel(fr) or X.layerUid(layer)) then
       linked[src] = true
       local out = Image(src)
       local W, H = src.width, src.height
@@ -672,6 +670,7 @@ function X.remapPixels(remap)
       end
       X.setCelImage(layer, fr, out)
      end
+    end
     end
   end
 end
@@ -721,16 +720,16 @@ function X.fillFromSurface(from, placed)
       end
     end
   end
-  for _, fr in ipairs(S.sprite.frames) do
-    local img = X.celImage(layer, fr)
+  for _, l in ipairs(X.firmStack(from.obj)) do for _, fr in ipairs(S.sprite.frames) do if l == layer or l:cel(fr) then
+    local img = X.celImage(l, fr)
     local W, H = img.width, img.height
     local vals = {}
     for i, q in ipairs(plan) do
       vals[i] = q[3] >= 0 and q[4] >= 0 and q[3] < W and q[4] < H and img:getPixel(q[3], q[4]) or 0
     end
     for i, q in ipairs(plan) do if vals[i] >> 24 > 0 then img:drawPixel(q[1], q[2], vals[i]) end end
-    X.setCelImage(layer, fr, img)
-  end
+    X.setCelImage(l, fr, img)
+  end end end
 end
 
 -- (inside a transaction) paint freshly unwrapped faces with the base color
@@ -753,6 +752,17 @@ function X.fillNewFaces(fis)
       for _, r in ipairs(rects) do X.fillRect(img, r, color) end
       X.setCelImage(layer, fr, img)
     end
+    -- what older faces left there on the paint layers would show up again
+    for _, l in ipairs(X.paintLayersOf(oi)) do
+      for _, fr in ipairs(S.sprite.frames) do
+        local was = l:cel(fr) and X.celImage(l, fr)
+        local img = was and Image(was)
+        if img then
+          for _, r in ipairs(rects) do X.fillRect(img, r, 0) end
+          if not img:isEqual(was) then X.firm(l, S.mesh.objects[oi].uid); X.setCelImage(l, fr, img) end
+        end
+      end
+    end
   end
 end
 
@@ -761,7 +771,7 @@ end
 function X.copyRects(src, dst, rectPairs, clear, keepClear)
   local srcs = X.celImages(src)
   local dsts = dst ~= src and X.celImages(dst) or nil
-  for fri, fr in ipairs(S.sprite.frames) do
+  for fri, fr in ipairs(S.sprite.frames) do if src:cel(fr) or dst:cel(fr) then
     local orig = srcs[fri]
     local a = Image(orig)
     local b = dsts and Image(dsts[fri]) or a
@@ -783,7 +793,7 @@ function X.copyRects(src, dst, rectPairs, clear, keepClear)
       X.setCelImage(src, fr, a)
     end
     if dst ~= src then X.setCelImage(dst, fr, b) end
-  end
+  end end
 end
 
 function X.rectsOf(objs)
@@ -812,7 +822,7 @@ local function hiddenSet()
       local l = map[o.uid]
       -- an object's layer visibility (timeline eye) decides; no layer: its flag
       if l then
-        if not l.isVisible then h[i] = true end
+        if not X.layerShown(l) then h[i] = true end
       elseif o.hidden then h[i] = true end
     end
   end
@@ -824,7 +834,7 @@ function X.layerSignature()
   if not S.sprite then return "" end
   local parts = {}
   for _, l in ipairs(X.allLayers(S.sprite)) do
-    parts[#parts+1] = (l.isVisible and "1" or "0") .. l.name
+    parts[#parts+1] = (l.isVisible and "1" or "0") .. (l.opacity or "") .. l.name
   end
   return table.concat(parts, "|")
 end
@@ -1018,15 +1028,14 @@ local function refreshTexture()
   S.tex = setmetatable({ w = spr.width, h = spr.height, sprite = spr, frame = frame.frameNumber }, flatTex)
   -- each object samples its own layer
   S.texByObj = {}
-  local map = X.layerMap()
+  local stacks = X.layerStacks()
   local old, cache = S.texCache or {}, {}
   if old.sprite ~= spr then old = {} end
   cache.sprite = spr
   for oi, o in ipairs(S.mesh and S.mesh.objects or {}) do
-    local l = map[o.uid]
-    if l then
+    if stacks[o.uid] then
       cache[o.uid] = old[o.uid]
-      S.texByObj[oi] = X.syncPixels(cache, o.uid, X.celImage(l, frame))
+      S.texByObj[oi] = X.syncPixels(cache, o.uid, X.objTexture(oi, frame, nil, stacks))
     end
   end
   S.texCache, S.texTouched = cache, nil
@@ -1109,7 +1118,7 @@ function X.linkLayers()
   local base
   if next(map) == nil then
     for _, l in ipairs(X.allLayers(S.sprite)) do
-      if l.isImage and not l.isTilemap and not X.layerUid(l) then base = l end  -- topmost plain image layer
+      if l.isImage and not l.isTilemap and not X.layerUid(l) and l.properties(LKEY).over == nil then base = l end  -- topmost plain image layer
     end
   end
   S.busy = true
@@ -1147,8 +1156,9 @@ local function attachSprite(spr, force)
     loadMesh()
     if S.mesh.objects[1] then S.active = 1 end
     pcall(X.linkLayers)
+    S.paintAt = nil
     local oi = X.objectOfLayer(app.layer)
-    if oi then S.active = oi; S.objSel = { [oi] = true } end
+    if oi then S.active = oi; S.objSel = { [oi] = true }; X.rememberLayer(oi, app.layer) end
     S.lastLayer, S.syncedActive = app.layer, S.active
     pcall(X.pullLayers)
     S.texDirty = true
@@ -1167,6 +1177,7 @@ function X.followLayer()
   if l == S.lastLayer then return end
   S.lastLayer = l
   local oi = X.objectOfLayer(l)
+  if oi then X.rememberLayer(oi, l) end
   if not oi or oi == S.active or S.modal or S.stroke then return end
   S.active, S.syncedActive = oi, oi
   if S.mode == "edit" then
@@ -1186,7 +1197,7 @@ function X.pullLayers()
   for _, o in ipairs(S.mesh.objects) do
     local l = map[o.uid]
     if l then
-      o.hidden = not l.isVisible
+      o.hidden = not X.layerShown(l)
       if l.name ~= o.name and l.name ~= "" then o.name = l.name end
     end
   end
@@ -1198,7 +1209,7 @@ end
 function X.pushActiveLayer()
   if not S.sprite or S.active == S.syncedActive or app.sprite ~= S.sprite then return end
   S.syncedActive = S.active
-  local l = S.active and X.objLayer(S.active)
+  local l = S.active and X.activePaintLayer(S.active)
   if l then
     S.lastLayer = l
     if app.layer ~= l then pcall(function() app.layer = l end) end
@@ -2319,6 +2330,7 @@ end
 local function recolorTexels(changed, faces)
   local B = S.B
   if not B or not S.tex then return end
+  X.flushTexels()
   local tw = S.tex.w
   -- the painted rows no longer match what was read from the layers
   local tx0, ty0, tx1, ty1 = math.huge, math.huge, -1, -1
@@ -2417,17 +2429,6 @@ function X.faceLayer(fi)
   if st and f and st.layerOf and st.layerOf[f.o] then return st.layerOf[f.o] end
   local l = X.faceLayer_(f)
   if st and f then st.layerOf = st.layerOf or {}; st.layerOf[f.o] = l end
-  return l
-end
-
-function X.faceLayer_(f)
-  local l = f and X.objLayer(f.o)
-  if not l then
-    l = app.layer
-    if not l or l.sprite ~= S.sprite then error("select a layer of the model") end
-  end
-  if not l.isImage then error("select an image layer to paint on") end
-  if not l.isEditable then error("layer \"" .. l.name .. "\" is locked") end
   return l
 end
 
@@ -2628,10 +2629,10 @@ function X.putTexel(x, y, value, fi, changed)
   local okey = tostring(layer) .. ":" .. ti
   local st = S.stroke
   if st.orig[okey] == nil then
-    st.orig[okey] = { layer = layer, x = x, y = y, ti = ti, v = img:getPixel(x, y), tex = texFor(fi) }
+    st.orig[okey] = { layer = layer, x = x, y = y, ti = ti, v = img:getPixel(x, y), tex = texFor(fi), oi = f.o }
   end
   img:drawPixel(x, y, value)
-  texFor(fi).pix[ti + 1] = value
+  X.showTexel(f.o, texFor(fi), ti, value, layer)
   changed[ti] = true
   st.changed = true
 end
@@ -2824,7 +2825,7 @@ function X.restoreTexel(x, y, fi, changed)
   local o = st.orig[key]
   if not o then return end
   st.layers[o.layer].img:drawPixel(o.x, o.y, o.v)
-  o.tex.pix[o.ti + 1] = o.v
+  X.showTexel(o.oi, o.tex, o.ti, o.v, o.layer)
   changed[o.ti] = true
   st.orig[key] = nil
 end
@@ -2940,7 +2941,7 @@ function X.updateShape(lx, ly, shift)
   local changed = {}
   for key, o in pairs(st.orig) do
     st.layers[o.layer].img:drawPixel(o.x, o.y, o.v)
-    o.tex.pix[o.ti + 1] = o.v
+    X.showTexel(o.oi, o.tex, o.ti, o.v, o.layer)
     changed[o.ti] = true
   end
   st.orig = {}
@@ -2974,15 +2975,18 @@ function X.updateShape(lx, ly, shift)
 end
 
 local function endStroke()
+  X.flushTexels()
   local st = S.stroke
   S.stroke = nil
   if not st or not st.changed then return end
   S.busy = true
   local ok, err = pcall(app.transaction, "Paint 3D", function()
+    for oi in pairs(st.comp or {}) do X.firmStack(oi) end
     for layer, e in pairs(st.layers) do X.setCelImage(layer, st.frame, e.img) end
   end)
   S.busy = false
   if not ok then error(err, 0) end
+  X.strokeDone(st)
   S.texDirty = true
   app.refresh()
   sceneChanged()
@@ -3012,7 +3016,7 @@ local function fillAt(hit, global)
   if not f or not f.uv or not hit.tx then return end
   if not X.canPaint(hit.face) then X.maskNote(); return end
   beginStroke()
-  local target = X.getTexel(hit.tx, hit.ty, hit.face)
+  local target = X.seenTexel(hit.tx, hit.ty, hit.face)
   local value = app.fgColor.rgbaPixel
   if target == value then S.stroke = nil return end
   local changed = {}
@@ -3029,7 +3033,7 @@ local function fillAt(hit, global)
     for fi in pairs(patch) do
       for k in pairs(X.faceCells(fi)) do
         local x, y = k % 65536, k // 65536
-        if X.getTexel(x, y, fi) == target then todo[#todo+1] = { x, y, fi } end
+        if X.seenTexel(x, y, fi) == target then todo[#todo+1] = { x, y, fi } end
       end
     end
   else
@@ -3041,7 +3045,7 @@ local function fillAt(hit, global)
       if not seen[k] then
         seen[k] = true
         if X.faceCells(fi)[y * 65536 + x] then
-          if X.getTexel(x, y, fi) == target then
+          if X.seenTexel(x, y, fi) == target then
             todo[#todo+1] = p
             stack[#stack+1] = { x + 1, y, fi }; stack[#stack+1] = { x - 1, y, fi }
             stack[#stack+1] = { x, y + 1, fi }; stack[#stack+1] = { x, y - 1, fi }
@@ -3881,16 +3885,14 @@ function X.copyObjects()
   if next(objs) == nil then say("Select objects to copy"); return end
   local mesh = S.mesh
   local frame = X.frameNow()
-  local map = X.layerMap()
   local clip = { objects = {}, verts = {}, faces = {} }
   local objIdx, vmap = {}, {}
   local order = {}
   for oi in pairs(objs) do order[#order+1] = oi end
   table.sort(order)
   for _, oi in ipairs(order) do
-    local layer = map[mesh.objects[oi].uid]
     clip.objects[#clip.objects+1] = { name = mesh.objects[oi].name,
-      img = layer and Image(X.celImage(layer, frame)) or nil,
+      layers = X.clipStack(oi, frame),
       keys = X.animData().objs[tostring(mesh.objects[oi].uid)],
       pivot = mesh.objects[oi].pivot, sprite = S.sprite, parentUid = mesh.objects[oi].parent }
     objIdx[oi] = #clip.objects
@@ -3944,7 +3946,7 @@ function X.pasteObjects()
     local f = { v = {}, o = newObj[cf.o] }
     for k, vi in ipairs(cf.v) do f.v[k] = base + vi end
     mesh.faces[#mesh.faces+1] = f
-    pasted[#pasted+1] = { fi = #mesh.faces, old = cf.uv, img = clip.objects[cf.o].img }
+    pasted[#pasted+1] = { fi = #mesh.faces, old = cf.uv, clip = clip.objects[cf.o].layers }
   end
   S.objSel = {}
   for _, oi in ipairs(newObj) do S.objSel[oi] = true end
@@ -3956,40 +3958,16 @@ function X.pasteObjects()
       if o.keys then adata.objs[tostring(mesh.objects[newObj[i]].uid)] = o.keys; anyKeys = true end
     end
     if anyKeys then X.animStore(adata) end
-    local map = X.layerMap()
-    local byLayer, order = {}, {}
+    local byObj = {}
     for _, e in ipairs(pasted) do
       local f = mesh.faces[e.fi]
-      local fn = e.old and e.img and f.uv and M.uvAffine(f.uv, e.old)
+      local fn = e.old and f.uv and M.uvAffine(f.uv, e.old)
       if fn then
-        local uid = mesh.objects[f.o].uid
-        if not byLayer[uid] then
-          byLayer[uid] = { layer = X.ensureObjLayer(f.o, map), list = {} }
-          order[#order+1] = uid
-        end
-        table.insert(byLayer[uid].list, { f = f, fn = fn, img = e.img })
+        byObj[f.o] = byObj[f.o] or { layers = e.clip }
+        table.insert(byObj[f.o], { f = f, fn = fn })
       end
     end
-    for _, uid in ipairs(order) do
-      local L = byLayer[uid]
-      for _, fr in ipairs(S.sprite.frames) do
-        local out = X.celImage(L.layer, fr)
-        local W, H = out.width, out.height
-        for _, e in ipairs(L.list) do
-          local iw, ih = e.img.width, e.img.height
-          for _, r in ipairs(M.faceCover(e.f)) do
-            for x = r.x, r.x + r.w - 1 do
-              local u, v = e.fn(x + 0.5, r.y + 0.5)
-              local sx, sy = floor(u), floor(v)
-              if sx >= 0 and sy >= 0 and sx < iw and sy < ih and x >= 0 and r.y >= 0 and x < W and r.y < H then
-                out:drawPixel(x, r.y, e.img:getPixel(sx, sy))
-              end
-            end
-          end
-        end
-        X.setCelImage(L.layer, fr, out)
-      end
-    end
+    for _, oi in ipairs(newObj) do if byObj[oi] then X.pasteStack(oi, byObj[oi].layers, byObj[oi]) end end
   end
   local ok = commitMesh("Paste objects")
   if ok then say("Pasted " .. #newObj .. " object(s) in the same place - G moves them") end
@@ -4263,7 +4241,7 @@ local function opDuplicate()
     local ids, faceMap, srcOf = M.duplicateObjects(S.mesh, S.objSel)
     S.afterCommit = function()
       -- the copies get their own layers with the originals' pixels
-      local map = X.layerMap()
+      local stacks, map = X.layerStacks()
       local byNew = {}
       for nfi, sfi in pairs(faceMap) do
         local nf, sf = S.mesh.faces[nfi], S.mesh.faces[sfi]
@@ -4273,9 +4251,8 @@ local function opDuplicate()
         end
       end
       for no, src in pairs(srcOf) do
-        local dst = X.ensureObjLayer(no, map)
-        local sl = map[S.mesh.objects[src] and S.mesh.objects[src].uid]
-        if sl and byNew[no] then X.copyRects(sl, dst, byNew[no], false) end
+        local uid = S.mesh.objects[src] and S.mesh.objects[src].uid
+        X.copyStack(byNew[no] and stacks[uid], byNew[no] and map[uid], no, byNew[no] or {}, false)
       end
     end
     S.objSel = {}
@@ -4317,12 +4294,9 @@ local function opDelete()
   if not needModel() then return end
   if S.mode == "object" then
     if next(S.objSel) == nil then return end
-    local map = X.layerMap()
+    local stacks = X.layerStacks()
     local gone = {}
-    for oi in pairs(S.objSel) do
-      local l = map[S.mesh.objects[oi].uid]
-      if l then gone[#gone+1] = l end
-    end
+    for oi in pairs(S.objSel) do gone[S.mesh.objects[oi].uid] = true end
     local data = X.animData()
     X.unhook(data, S.objSel)
     local remap = M.deleteObjects(S.mesh, S.objSel)
@@ -4330,12 +4304,13 @@ local function opDelete()
     fixActiveAfterRemap(remap)
     commitMesh("Delete objects", function()
       X.animStore(data)
-      for _, l in ipairs(gone) do pcall(function() S.sprite:deleteLayer(l) end) end
+      for uid in pairs(gone) do X.dropStack(stacks[uid], uid) end
     end)
     return
   end
   local sel = S.sel
   if next(sel.verts) == nil and next(sel.faces) == nil and next(sel.edges) == nil then return end
+  local stacks = X.layerStacks()
   M.delete(S.mesh, sel)
   sel.verts, sel.edges, sel.faces = {}, {}, {}
   local before = {}
@@ -4344,8 +4319,7 @@ local function opDelete()
   for _, o in ipairs(S.mesh.objects) do before[o.uid] = nil end
   fixActiveAfterRemap(remap)
   commitMesh("Delete", function()
-    local map = X.layerMap()
-    for uid in pairs(before) do if map[uid] then pcall(function() S.sprite:deleteLayer(map[uid]) end) end end
+    for uid in pairs(before) do X.dropStack(stacks[uid], uid) end
   end)
   if not S.active then S.mode = "object" end
 end
@@ -4383,14 +4357,11 @@ end
 -- (inside a transaction) faces that moved from object src to the objects in
 -- ids take their pixels along to new layers
 function movePiecesToLayers(src, ids)
-  local map = X.layerMap()
-  local from = map[S.mesh.objects[src] and S.mesh.objects[src].uid]
+  local uid = S.mesh.objects[src] and S.mesh.objects[src].uid
   for _, no in ipairs(ids) do
-    local dst = X.ensureObjLayer(no, map)
-    if from then
-      X.copyRects(from, dst, X.rectsOf({ [no] = true }), true,
-        function(r) return X.rectOverlaps(r, { [src] = true }) end)
-    end
+    local stacks, map = X.layerStacks()
+    X.copyStack(stacks[uid], map[uid], no, X.rectsOf({ [no] = true }), true,
+      function(r) return X.rectOverlaps(r, { [src] = true }) end)
   end
 end
 
@@ -4398,7 +4369,12 @@ function syncLayerVisibility()
   local map = X.layerMap()
   for _, o in ipairs(S.mesh.objects) do
     local l = map[o.uid]
-    if l and l.isVisible == (o.hidden and true or false) then l.isVisible = not o.hidden end
+    if l and not o.hidden and not X.layerShown(l) then X.showLayer(l) end
+  end
+  -- (after a group was opened: the others in it stay hidden)
+  for _, o in ipairs(S.mesh.objects) do
+    local l = map[o.uid]
+    if l and o.hidden and X.layerShown(l) then l.isVisible = false end
   end
 end
 
@@ -4449,13 +4425,13 @@ local function opJoin()
   if count(S.objSel) < 2 then say("Select 2+ objects (the active one receives the rest)"); return end
   S.objSel[S.active] = true
   -- the joined objects' pixels move into the active object's layer
-  local map = X.layerMap()
+  local stacks, map = X.layerStacks()
   local into = map[S.mesh.objects[S.active].uid]
   local moves = {}
   for oi in pairs(S.objSel) do
     if oi ~= S.active then
-      local l = map[S.mesh.objects[oi].uid]
-      if l then moves[#moves+1] = { layer = l, rects = X.rectsOf({ [oi] = true }) } end
+      local uid = S.mesh.objects[oi].uid
+      if stacks[uid] then moves[#moves+1] = { layer = map[uid], stack = stacks[uid], rects = X.rectsOf({ [oi] = true }) } end
     end
   end
   local data, gone = X.animData(), {}
@@ -4468,8 +4444,9 @@ local function opJoin()
     X.animStore(data)
     into = into or X.ensureObjLayer(target)
     for _, mv in ipairs(moves) do
-      X.copyRects(mv.layer, into, mv.rects, false)
-      pcall(function() S.sprite:deleteLayer(mv.layer) end)
+      if mv.layer then X.copyRects(mv.layer, into, mv.rects, false) end
+      X.joinStack(mv.stack, mv.layer, target, mv.rects)
+      if mv.layer then pcall(function() S.sprite:deleteLayer(mv.layer) end) end
     end
   end)
 end
@@ -4890,10 +4867,9 @@ function X.texturesAt(frame)
   img:drawSprite(spr, frame.frameNumber)
   local tex = { w = spr.width, h = spr.height, pix = X.readPixels(img) }
   local byObj = {}
-  local map = X.layerMap()
+  local stacks = X.layerStacks()
   for oi, o in ipairs(S.mesh.objects) do
-    local l = map[o.uid]
-    if l then byObj[oi] = { w = spr.width, h = spr.height, pix = X.readPixels(X.celImage(l, frame)) } end
+    if stacks[o.uid] then byObj[oi] = { w = spr.width, h = spr.height, pix = X.readPixels(X.objTexture(oi, frame, nil, stacks)) } end
   end
   return tex, byObj
 end
@@ -5968,8 +5944,7 @@ local function exportOBJ()
     end
   end
   local W, H = S.sprite.width, S.sprite.height
-  local tex = Image(W, H, ColorMode.RGB)
-  tex:drawSprite(S.sprite, X.curFrame())
+  local tex = X.exportTexture(mesh, X.frameNow())
   local function write(p, text)
     local f = assert(io.open(p, "wb")); f:write(text); f:close()
   end
@@ -6276,7 +6251,7 @@ X.HELP = {
 }
 X.HELP_ABOUT = {
   "One sprite = one model. Its canvas is the texture: what you draw there shows on the model, and the other way round.",
-  "Every object is a layer with the same name. An object's faces take their pixels from its own layer.",
+  "Every object is a layer with the same name. An object's faces take their pixels from it and from the paint layers above it.",
   "UV = which part of the texture each face shows. New shapes are laid out for you; the UV button lets you move the pieces.",
   "Animation uses Aseprite's frames: go to a frame, press I to remember where objects are.",
 }
@@ -6995,7 +6970,7 @@ local function drawStatus(gc)
   if S.mesh then
     local o = activeObj()
     local size = S.tex and (S.tex.w .. "x" .. S.tex.h) or ""
-    local name = o and (o.name .. " | ") or ""
+    local name = o and (X.activeName(o) .. " | ") or ""
     local function n(label, total, sel) return label .. " " .. (sel and sel .. "/" or "") .. total end
     local ed = S.mode == "edit" and S.sel.mode
     local info = "Objects " .. #S.mesh.objects
@@ -7124,7 +7099,7 @@ local function outlinerRect()
   local ow = X.outW()
   local x = vx + vw - ow - 6
   local y = S.mode == "uvedit" and vy + 6 or gy + GIZMO_R + 26
-  local rows = S.mesh and #S.mesh.objects or 0
+  local rows = S.mesh and #X.outRows() or 0
   local maxRows = max(0, floor((vy + vh - y - 8) / ROW_H))
   local shown = S.outlinerOpen and min(rows, maxRows) or 0
   return x, y, ow, shown * ROW_H, maxRows
@@ -7153,14 +7128,15 @@ local function drawOutliner(gc)
   if maxRows < 1 then return end
   local objs = S.mesh.objects
   local hid = hiddenSet()
-  S.outScroll = max(0, min(S.outScroll or 0, #objs - maxRows))
+  local tree = X.outRows()   -- objects, and the paint layers of the active one
+  S.outScroll = max(0, min(S.outScroll or 0, #tree - maxRows))
   local first = S.outScroll + 1
-  local bar = #objs > maxRows and 5 or 0
+  local bar = #tree > maxRows and 5 or 0
   gc.color = T.border
   gc:fillRect(Rectangle(x - 1, y - 1, w + 2, h + 2))
   local ry = y
-  local tree = M.objectTree(S.mesh)
   for row = first, min(#tree, first + maxRows - 1) do
+    if tree[row].layer then X.drawLayerRow(gc, tree[row], x, ry, w - bar, ROW_H); ry = ry + ROW_H; goto nextRow end
     local oi, indent = tree[row][1], min(tree[row][2], 6) * 7
     local o = objs[oi]
     local active = oi == S.active
@@ -7183,7 +7159,8 @@ local function drawOutliner(gc)
       gc:fillRect(Rectangle(x + 13 + indent, ry + 2, 1, ROW_H // 2 - 1))
       gc:fillRect(Rectangle(x + 13 + indent, ry + ROW_H // 2, 4, 1))
     end
-    gc:fillText(X.fit(gc, o.name, w - 22 - bar - indent), x + 18 + indent + (indent > 0 and 1 or 0), ry + (ROW_H - textH(gc)) // 2)
+    local plus = X.outPlus(oi)
+    gc:fillText(X.fit(gc, o.name, w - 22 - bar - indent - (plus and 13 or 0)), x + 18 + indent + (indent > 0 and 1 or 0), ry + (ROW_H - textH(gc)) // 2)
     hit(x + 16, ry, w - 16, ROW_H, function() X.pickRow(oiC) end, { tip = TIPS.outliner, dbl = function() opRename(oiC) end,
       ctx = function()
         if S.mode ~= "object" then setMode("object") end
@@ -7191,15 +7168,17 @@ local function drawOutliner(gc)
         S.active = oiC
         sceneChanged()
       end })
+    if plus then X.drawOutPlus(gc, x, ry, w - bar, ROW_H, col) end
     ry = ry + ROW_H
+    ::nextRow::
   end
   if bar > 0 then
     -- scroll bar: more objects than rows
     gc.color = T.tlFace
     gc:fillRect(Rectangle(x + w - bar, y, bar, h))
-    local kh = max(6, floor(h * maxRows / #objs))
+    local kh = max(6, floor(h * maxRows / #tree))
     gc.color = T.disabled
-    gc:fillRect(Rectangle(x + w - bar + 1, y + floor((h - kh) * S.outScroll / max(1, #objs - maxRows)), bar - 2, kh))
+    gc:fillRect(Rectangle(x + w - bar + 1, y + floor((h - kh) * S.outScroll / max(1, #tree - maxRows)), bar - 2, kh))
   end
 end
 
@@ -8461,10 +8440,8 @@ function X.uvApply(kind, a, b)
   local shared = false
   local labels = { move = "Move UVs", rot = "Rotate UVs", flipx = "Flip UVs", flipy = "Flip UVs", scale = "Scale UVs" }
   commitMesh(labels[kind], function()
-    local map = X.layerMap()
     for oi in pairs(objs) do
-      local layer = map[S.mesh.objects[oi].uid]
-      if layer then
+      for _, layer in ipairs(X.firmStack(oi)) do   -- its own and all paint layers
         local rects = srcRects[oi]
         local srcSet, others = {}, {}
         for _, r in ipairs(rects) do for x = r.x, r.x + r.w - 1 do srcSet[r.y * 65536 + x] = true end end
@@ -8492,7 +8469,7 @@ function X.uvApply(kind, a, b)
         local srcs, linked = X.celImages(layer), {}
         for fri, fr in ipairs(S.sprite.frames) do
          local src = srcs[fri]
-         if not linked[src] then
+         if not linked[src] and (layer:cel(fr) or X.layerUid(layer)) then
           linked[src] = true
           local out = Image(src)
           -- (dropped onto other faces: the old pixels stay where they were)
@@ -9097,6 +9074,10 @@ local function onPaint(ev)
   S.stripH = X.stripHeight()
 
   local vx, vy, vw, vh = viewport()
+  -- (deleting frames can move the active one without a site event)
+  if S.sprite and S.mesh and S.tex and not S.stroke and S.tex.frame ~= X.frameNow().frameNumber then
+    S.texDirty, S.sceneDirty = true, true
+  end
   if S.sprite and S.mesh and S.mode == "uvedit" then
     X.uvDraw(gc, vx, vy, vw, vh)
     X.drawUVInfo(gc, vx, vy, vw)
@@ -9265,8 +9246,7 @@ local function onMouseDown(ev)
 
   if not inViewport(x, y) or not S.mesh then return end
   if h and h.ctx and ev.button == MouseButton.RIGHT then
-    h.ctx()
-    X.openContext(x, y)
+    if h.ctx(x, y) then requestPaint() else X.openContext(x, y) end
     return
   end
   if h and h.id ~= "gizmo" and ev.button == MouseButton.RIGHT then return end
@@ -9287,6 +9267,10 @@ local function onMouseDown(ev)
 
   local lx, ly = S.mouse.lx, S.mouse.ly
   if S.loopCut then X.doLoopCut(lx, ly); requestPaint(); return end
+  if S.mode == "paint" and not ev.altKey and S.paintTool ~= "pick" then
+    local p = pickAt(lx, ly)
+    if p and X.paintOn(p.face) == false then requestPaint(); return end
+  end
   local td = X.toolDefs[S.mode .. ":" .. tostring(currentTool())]
   if td and td.down and not (S.mode == "paint" and ev.altKey and not td.noPick) then
     if td.down(ev, lx, ly) then S.drag = { kind = "tool", def = td } end
@@ -9875,6 +9859,7 @@ function Panel.init(meshLib, renderLib, plugin, host)
   E.beginStroke, E.endStroke, E.strokePixel, E.paintDab, E.fillAt = beginStroke, endStroke, strokePixel, paintDab, fillAt
   E.pickAt, E.pickColor, E.viewport, E.effScale, E.renderState, E.renderScene = pickAt, pickColor, viewport, effScale, renderState, renderScene
   E.openMenu, E.menuItems, E.button, E.hit, E.textW, E.textH, E.drawIcon, E.part = openMenu, menuItems, button, hit, textW, textH, drawIcon, part
+  E.themeImage = themeImage
   E.strokeSegs, E.undo, E.redo, E.frameModel, E.setView, E.currentTool = strokeSegs, undo, redo, frameModel, setView, currentTool
   -- the modules sit next to this file (tests give the folder as a parameter)
   local dir = plugin and plugin.path or app.params.src

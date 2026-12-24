@@ -1308,20 +1308,24 @@ end
 
 -- the same without a palette: every painted color gets a small ramp of its
 -- own (steps of light, shadows a bit cooler and richer)
+-- color p with s times the light: darker = cooler and richer, lighter = warmer
+function R.shadeColor(p, s)
+  local L, a, b = oklab(rgbOf(p))
+  local L2 = L * s ^ SHADE_L
+  if s > 1 then L2 = min(L2, L + (1 - L) * 0.5) end
+  local C = sqrt(a * a + b * b)
+  local k = (s < 1 and 0.92 or 0.85) * (L2 / max(L, 0.01)) ^ 0.5
+  local drift = min(0.02, C * 0.25) * (1 - s)
+  return fromOklab(L2, a * k + drift * 0.35, b * k - drift * 0.94)
+end
+
 local STEPS = { 0.3, 0.5, 0.68, 0.84, 1, 1.17 }
 function R.rampMatcher()
   local cache, made = {}, {}
   local function shadeOf(p, s)
     if s == 1 then return p | 0xff000000 end
     local key = (p & 0xffffff) * 8 + floor(s * 5)
-    if made[key] then return made[key] end
-    local L, a, b = oklab(rgbOf(p))
-    local L2 = L * s ^ SHADE_L
-    if s > 1 then L2 = min(L2, L + (1 - L) * 0.5) end
-    local C = sqrt(a * a + b * b)
-    local k = (s < 1 and 0.92 or 0.85) * (L2 / max(L, 0.01)) ^ 0.5
-    local drift = min(0.02, C * 0.25) * (s < 1 and (1 - s) or (1 - s))
-    made[key] = fromOklab(L2, a * k + drift * 0.35, b * k - drift * 0.94)
+    if not made[key] then made[key] = R.shadeColor(p, s) end
     return made[key]
   end
   return function(tex, shade)
