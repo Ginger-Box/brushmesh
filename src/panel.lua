@@ -459,6 +459,10 @@ local X = {}
 X.E = {}
 X.menuHooks, X.toolDefs, X.keyHooks, X.overlays, X.events = {}, {}, {}, {}, {}
 
+-- the modeling operations the panel's commands run: M's own, or what a module
+-- puts here instead (src/x_mirror.lua: the same on both sides)
+X.MM = setmetatable({}, { __index = function(_, k) return M[k] end })
+
 -- items: a list or a function returning one; where: { after = "text" } or
 -- { before = "text" } (start of an item's text), nil = at the end.
 -- A name without items of its own makes a new (sub)menu.
@@ -904,6 +908,7 @@ local function loadMesh()
   S.mesh = M.deserialize(p.mesh)
   S.rev = tonumber(p.rev) or 0
   S.layerSig = nil   -- names and eyes come from the layers again
+  S.mirCache, S.mirDone, S.mirPend, S.mirPost, S.mirFor = nil, nil, nil, nil, nil
   -- models animated before pivots were stored: pin them where they were
   X.freezePivots(X.readAnim())
   sanitizeSel()
@@ -932,6 +937,7 @@ local function commitMesh(label, extra, unwrapMode, size)
   if app.sprite ~= S.sprite then Panel._recover(); error("switch to the model's tab first", 0) end
   local refit, fillFrom = S.refit, S.fillFrom
   S.refit, S.fillFrom = nil, nil
+  if X.mirBeforeCommit then X.mirBeforeCommit(label) end
   local uok, uinfo, nw, nh = fitUnwrap(S.mesh, S.sprite, S.gap, unwrapMode or "new", size, refit)
   if refit and uok then
     for _, e in ipairs(uinfo.remap) do e.anchor = refit.anchor[e.fi] end
@@ -946,7 +952,10 @@ local function commitMesh(label, extra, unwrapMode, size)
     if nw then growCanvas(S.sprite, max(nw, S.sprite.width), max(nh, S.sprite.height)) end
     X.remapPixels(uinfo.remap)
     X.fillNewFaces(uinfo.placedFaces)
-    if fillFrom then X.fillFromSurface(fillFrom, uinfo.placedFaces) end
+    if fillFrom then
+      X.fillFromSurface(fillFrom, uinfo.placedFaces)
+      if fillFrom.twin then X.fillFromSurface({ mesh = fillFrom.mesh, obj = fillFrom.twin, faces = fillFrom.faces }, uinfo.placedFaces) end
+    end
     if extra then extra(uinfo) end
     if S.afterCommit then local f = S.afterCommit; S.afterCommit = nil; f(uinfo) end
     if X.sharePaint then X.sharePaint() end
@@ -2463,6 +2472,7 @@ end
 local function beginStroke()
   if app.sprite ~= S.sprite then error("switch to the model's tab first") end
   if S.sprite.colorMode ~= ColorMode.RGB then error("painting needs an RGB sprite") end
+  if X.beforeStroke then X.beforeStroke() end   -- (x_mirror.lua)
   local frame = X.frameNow()
   S.stroke = { frame = frame, layers = {}, changed = false, orig = {}, frames = {}, mirrors = {}, rects = {} }
   X.stepDone("paint")
@@ -2500,10 +2510,13 @@ function X.faceCells(fi)
 end
 
 -- "Paint only selected faces" (M): Edit Mode's face selection is the mask
-function X.canPaint(fi)
+-- (x_mirror.lua adds the twins of the selected faces)
+function X.inMask(fi)
   if not S.paintMask or next(S.sel.faces) == nil then return true end
   return S.sel.faces[fi] == true
 end
+-- (x_layers.lua adds closed layers)
+function X.canPaint(fi) return X.inMask(fi) end
 
 -- may this texel be painted? (x_select.lua adds the pixel selection)
 function X.canTexel(fi, x, y) return X.canPaint(fi) end
@@ -3449,18 +3462,11 @@ local function startModal(kind, opts)
       if not set[vi] then set[vi] = true; local v = S.mesh.verts[vi]; orig[vi] = { v[1], v[2], v[3] } end
     end
   end
-  -- mirror X: the twins of moved vertices follow, mirrored (with both sides
-  -- selected the +X side leads); vertices in the middle stay in the middle
-  local twins, middle
-  if S.mirror and S.mode == "edit" and S.active and kind ~= "inset" then
-    twins, middle = {}, {}
-    local map = M.mirrorMap(S.mesh, M.objectVerts(S.mesh, { [S.active] = true }), 1)
-    for vi in pairs(set) do
-      local t = map[vi]
-      if t == vi then middle[vi] = true
-      elseif t and (not set[t] or orig[vi][1] > 0) then twins[vi] = t end
-    end
-  end
+  -- mirror: the twins of moved vertices follow (with both sides selected the
+  -- + side leads); vertices in the middle stay in the middle
+  local twins, middle, mir
+  if S.mirror and X.mirTwins and S.mode == "edit" and S.active and kind ~= "inset" then twins, middle, mir = X.mirTwins(set, orig) end
+  if anim and S.mirror and X.mirObjects and not opts.backup then anim.twins = X.mirObjects() end
   local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
   local csx, csy, cz = R.project(V, center)
   local ps = S.ps
@@ -3470,7 +3476,7 @@ local function startModal(kind, opts)
     csx = (csx or S.B.w / 2) * ps, csy = (csy or S.B.h / 2) * ps, cz = cz or S.cam.dist,
     sx = mx, sy = my, -- all in viewport UI coordinates
     backup = opts.backup, label = opts.label or kind, drag = opts.drag,
-    axis = opts.axis, axisName = opts.axisName, twins = twins, middle = middle, anim = anim,
+    axis = opts.axis, axisName = opts.axisName, twins = twins, middle = middle, mir = mir, anim = anim,
     normal = opts.axisName == "normal" and opts.axis or X.selNormal(),
   }
   if twins then
@@ -3651,13 +3657,7 @@ local function updateModal(lx, ly, ctrl)
   if m.anim and m.op then X.previewModal(m) end
   if m.num then m.info = m.info .. "   typed: " .. m.num .. "_" end
   -- mirror twins follow
-  if m.twins then
-    for vi in pairs(m.middle) do mesh.verts[vi][1] = m.orig[vi][1] end
-    for vi, t in pairs(m.twins) do
-      local p = mesh.verts[vi]
-      mesh.verts[t] = { -p[1], p[2], p[3] }
-    end
-  end
+  if m.twins then X.mirFollow(m) end
   sceneChanged()
 end
 
@@ -3778,6 +3778,7 @@ local function confirmModal()
     sceneChanged()
     return
   end
+  if X.mirConfirm then X.mirConfirm(m) end
   if m.kind ~= "inset" then S.refit = X.resizedFaces(m) end
   commitMesh(m.label)
   say(nil)
@@ -3816,7 +3817,7 @@ function X.startSlide()
       if vs[a] and vs[b] then keys[k] = true end
     end
   end
-  local rig, why = M.slideRig(S.mesh, keys, activeFilter())
+  local rig, why = X.MM.slideRig(S.mesh, keys, activeFilter())
   if not rig then say("Edge Slide: " .. why); return end
   -- the vertex closest to the mouse decides how far
   local ps, V = S.ps, S.V or R.setup(S.cam, S.B.w, S.B.h)
@@ -4080,7 +4081,7 @@ local function opAddPrimitive(kind, params, place)
   local lr = 0
   for _, q in ipairs(params.profile or {}) do lr = max(lr, q[1] * 2 * (params.wpct or 100) / 100) end
   place = place or newPlacement(max(params.w or 0, params.d or 0, (params.r or 0) * 2, ((params.R or 0) + (params.tube or 0)) * 2, lr, 1))
-  local added = M.addPrimitive(mesh, kind, S.primSize, oi, place, params)
+  local added = X.MM.addPrimitive(mesh, kind, S.primSize, oi, place, params)
   if #added == 0 then
     if S.mode ~= "edit" or not S.mesh.objects[S.active] or oi ~= S.active then table.remove(mesh.objects, oi) end
     say("Nothing to spin: the outline needs a point away from the axis")
@@ -4320,7 +4321,7 @@ local function opExtrude(drag)
   if sel.mode == "face" then
     if next(sel.faces) == nil then say("Select faces to extrude"); return end
     local backup = M.copy(S.mesh)
-    local nsel, dir = M.extrude(S.mesh, sel)
+    local nsel, dir = X.MM.extrude(S.mesh, sel)
     if not nsel then return end
     sel.faces = nsel
     opts.backup, opts.axis, opts.axisName = backup, dir, dir and "normal" or nil
@@ -4328,7 +4329,7 @@ local function opExtrude(drag)
     local keys = sel.mode == "edge" and sel.edges or edgesFromVerts(sel.verts)
     if next(keys) == nil then say("Select edges (or two connected vertices) to extrude"); return end
     local backup = M.copy(S.mesh)
-    local nedges, nverts = M.extrudeEdges(S.mesh, keys, S.active)
+    local nedges, nverts = X.MM.extrudeEdges(S.mesh, keys, S.active)
     if sel.mode == "edge" then sel.edges = nedges else sel.verts = nverts end
     opts.backup = backup
   end
@@ -4343,18 +4344,19 @@ local function opDuplicate()
     local ids, faceMap, srcOf = M.duplicateObjects(S.mesh, S.objSel)
     S.afterCommit = function()
       -- the copies get their own layers with the originals' pixels
-      local stacks, map = X.layerStacks()
+      local map = X.layerMap()
       local byNew = {}
       for nfi, sfi in pairs(faceMap) do
         local nf, sf = S.mesh.faces[nfi], S.mesh.faces[sfi]
         if nf and sf and nf.uv and sf.uv and not M.isForeignUV(sf) then
           byNew[nf.o] = byNew[nf.o] or {}
-          table.insert(byNew[nf.o], { from = M.uvRect(sf), to = M.uvRect(nf) })
+          table.insert(byNew[nf.o], { fi = nfi, old = sf.uv, src = S.mesh.objects[sf.o], dst = S.mesh.objects[nf.o] })
         end
       end
-      for no, src in pairs(srcOf) do
-        local uid = S.mesh.objects[src] and S.mesh.objects[src].uid
-        X.copyStack(byNew[no] and stacks[uid], byNew[no] and map[uid], no, byNew[no] or {}, false)
+      for no in pairs(srcOf) do
+        X.ensureObjLayer(no, map)
+        -- (pixel by pixel: the originals may lie turned or stretched on the texture)
+        if byNew[no] then X.mirCopyPixels(byNew[no]) end
       end
     end
     S.objSel = {}
@@ -4380,7 +4382,7 @@ local function opDuplicate()
   if S.sel.mode ~= "face" then setSelMode("face") end
   if next(S.sel.faces) == nil then say("Select faces to duplicate"); return end
   local backup = M.copy(S.mesh)
-  S.sel.faces = M.duplicate(S.mesh, S.sel)
+  S.sel.faces = X.MM.duplicate(S.mesh, S.sel)
   startModal("grab", { backup = backup, label = "Duplicate" })
 end
 
@@ -4413,7 +4415,7 @@ local function opDelete()
   local sel = S.sel
   if not X.needSel("delete it") then return end
   local stacks = X.layerStacks()
-  M.delete(S.mesh, sel)
+  X.MM.delete(S.mesh, sel)
   sel.verts, sel.edges, sel.faces = {}, {}, {}
   local before = {}
   for _, o in ipairs(S.mesh.objects) do before[o.uid] = true end
@@ -4428,8 +4430,9 @@ end
 
 local function opMerge()
   if not needActive() or S.mode ~= "edit" then return end
-  if M.merge(S.mesh, M.selectedVerts(S.mesh, S.sel)) then
-    S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
+  local ok, vi = X.MM.merge(S.mesh, M.selectedVerts(S.mesh, S.sel))
+  if ok then
+    X.setSel("vert", { [vi or 0] = vi and true })
     commitMesh("Merge")
   else say("Select 2+ vertices to merge") end
 end
@@ -4437,7 +4440,7 @@ end
 local function opMakeFace()
   if not needActive() or S.mode ~= "edit" then return end
   local V = S.V or R.setup(S.cam, S.B.w, S.B.h)
-  local ok, why = M.makeFace(S.mesh, M.selectedVerts(S.mesh, S.sel), V.f, S.active)
+  local ok, why = X.MM.makeFace(S.mesh, M.selectedVerts(S.mesh, S.sel), V.f, S.active)
   if ok then commitMesh("Make face")
   else say(why or "Select 3+ vertices (or 2 edges) to make a face") end
 end
@@ -4452,7 +4455,7 @@ local function opFlip()
     for fi, f in ipairs(S.mesh.faces) do if objs[f.o] then faces[fi] = true end end
   end
   if next(faces) == nil then X.needSel("turn its faces around"); return end
-  M.flip(S.mesh, { faces = faces })
+  X.MM.flip(S.mesh, { faces = faces })
   commitMesh("Flip normals")
 end
 
@@ -4496,13 +4499,17 @@ local function opSeparate()
     end
   end
   if next(faces) == nil then say("Select the faces to separate"); return end
-  local src = S.active
-  local no = M.addObject(S.mesh, S.mesh.objects[S.active].name)
-  M.separateFaces(S.mesh, faces, no)
-  X.inheritParent(src, no)
+  local src, no = S.active, nil
+  local list = X.mirSeparate and X.mirSeparate(S.mesh, faces, src) or { { faces, src, S.mesh.objects[src].name } }
+  for _, e in ipairs(list) do
+    e.no = M.addObject(S.mesh, e[3])
+    M.separateFaces(S.mesh, e[1], e.no)
+    X.inheritParent(e[2], e.no)
+    no = no or e.no
+  end
   S.sel.verts, S.sel.edges, S.sel.faces = {}, {}, {}
-  commitMesh("Separate", function() movePiecesToLayers(src, { no }) end)
-  say("Separated into " .. S.mesh.objects[no].name)
+  commitMesh("Separate", function() for _, e in ipairs(list) do movePiecesToLayers(e[2], { e.no }) end end)
+  say("Separated into " .. S.mesh.objects[no].name .. (list[2] and " and " .. S.mesh.objects[list[2].no].name or ""))
 end
 
 local function opSeparateLoose()
@@ -5613,7 +5620,7 @@ function X.loopCutHover(lx, ly)
   lc.segs = {}
   if not key then return end
   local ps = S.ps
-  for _, sg in ipairs(M.loopCutPreview(S.mesh, key, activeFilter(), lc.cuts)) do
+  for _, sg in ipairs(X.MM.loopCutPreview(S.mesh, key, activeFilter(), lc.cuts)) do
     local ax, ay = R.project(S.V, sg[1])
     local bx, by = R.project(S.V, sg[2])
     if ax and bx then lc.segs[#lc.segs+1] = { ax * ps, ay * ps, bx * ps, by * ps } end
@@ -5628,7 +5635,7 @@ function X.doLoopCut(lx, ly)
   if not key then say("No edge there"); return end
   local backup = M.copy(S.mesh)
   local filter = activeFilter()
-  local edges = M.loopCut(S.mesh, key, filter, cuts)
+  local edges = X.MM.loopCut(S.mesh, key, filter, cuts)
   if not edges or next(edges) == nil then say("That edge has no quads to cut across"); return end
   setSelMode("edge")
   S.sel.edges = edges
@@ -5666,7 +5673,7 @@ function X.slideMove(lx, ly, ctrl)
   if t == sl.t then return end
   sl.t = t
   S.mesh = M.copy(sl.backup)
-  local edges = M.loopCut(S.mesh, sl.key, sl.filter, 1, t)
+  local edges = X.MM.loopCut(S.mesh, sl.key, sl.filter, 1, t)
   S.sel.edges = edges or {}
   S.sel.verts = {}
   S.modalInfo = string.format("Slide: %.0f%%", t * 100)
@@ -5690,7 +5697,7 @@ function X.slideEnd(keep)
   end
   if not keep then
     S.mesh = M.copy(sl.backup)
-    S.sel.edges = M.loopCut(S.mesh, sl.key, sl.filter, 1, 0.5) or {}
+    S.sel.edges = X.MM.loopCut(S.mesh, sl.key, sl.filter, 1, 0.5) or {}
   end
   commitMesh("Loop cut")
   say("Loop cut - painted pixels stay where they were")
@@ -5729,7 +5736,7 @@ function X.opInset()
   local faces = X.selectedFaces()
   if next(faces) == nil then say("Select faces to inset"); return end
   local backup = M.copy(S.mesh)
-  local inner, rig = M.inset(S.mesh, faces)
+  local inner, rig = X.MM.inset(S.mesh, faces)
   setSelMode("face")
   S.sel.faces = inner
   startModal("inset", { backup = backup, label = "Inset" })
@@ -5764,14 +5771,14 @@ function X.opBevel(width, selCopy, segs)
   width = width or S.bevelWidth or 2
   local before = M.copy(S.mesh)
   segs = segs or S.bevelSegs or 1
-  local added, used = M.bevel(S.mesh, keys, width, activeFilter(), segs)
+  local added, used, both, twin = X.MM.bevel(S.mesh, keys, width, activeFilter(), segs)
   if not added then say("Nothing to bevel there (edges need a face on both sides)"); return end
   S.bevelWidth, S.bevelSegs = width, segs
   setSelMode("face")
   S.sel.faces = added
   S.sel.verts, S.sel.edges = {}, {}
   -- the new strips continue the painting of the faces they cut
-  S.fillFrom = { mesh = before, obj = S.active, faces = added }
+  S.fillFrom = { mesh = before, obj = S.active, faces = both or added, twin = twin }
   local ok = commitMesh("Bevel")
   if ok then
     S.adjust = { title = "Adjust Bevel", specs = { { "w", "Width (px)", 0.5, 64, 0.5 }, { "segs", "Segments", 1, 6 } },
@@ -5790,7 +5797,7 @@ function X.opSubdivide()
   if next(faces) == nil then
     for fi, f in ipairs(S.mesh.faces) do if f.o == S.active then faces[fi] = true end end
   end
-  local out = M.subdivide(S.mesh, faces)
+  local out = X.MM.subdivide(S.mesh, faces)
   setSelMode("face")
   S.sel.faces = out
   commitMesh("Subdivide")
@@ -5801,7 +5808,7 @@ function X.opTriangulate()
   if not needActive() or S.mode ~= "edit" then return end
   local faces = X.selectedFaces()
   if next(faces) == nil then say("Select faces to triangulate"); return end
-  S.sel.faces = M.triangulate(S.mesh, faces)
+  S.sel.faces = X.MM.triangulate(S.mesh, faces)
   commitMesh("Triangulate")
 end
 
@@ -5872,7 +5879,7 @@ function X.opBridge(params, saved)
   params = params or { segs = 1, twist = 0 }
   saved = X.copySel()
   local sel = S.sel.mode == "face" and S.sel or { mode = "edge", edges = X.selectedEdges() }
-  local added, why = M.bridge(S.mesh, sel, activeFilter(), params)
+  local added, why = X.MM.bridge(S.mesh, sel, activeFilter(), params)
   if not added then say("Bridge: " .. why); return end
   X.setSel("face", added)
   if commitMesh("Bridge") then
@@ -5889,7 +5896,7 @@ function X.opDissolve()
   local n, out
   if mode == "vert" then
     if not next(sel.verts) then say("Select vertices to dissolve"); return end
-    n, out = M.dissolveVerts(S.mesh, sel.verts, activeFilter())
+    n, out = X.MM.dissolveVerts(S.mesh, sel.verts, activeFilter())
   else
     local keys = {}
     if mode == "edge" then keys = sel.edges
@@ -5899,7 +5906,7 @@ function X.opDissolve()
       end
     end
     if not next(keys) then say(mode == "edge" and "Select edges to dissolve" or "Select two or more faces that touch"); return end
-    n, out = M.dissolve(S.mesh, keys, activeFilter())
+    n, out = X.MM.dissolve(S.mesh, keys, activeFilter())
   end
   if n == 0 then say("Those cannot be dissolved into one clean face"); return end
   X.setSel(mode, mode == "face" and out or nil)
@@ -5910,7 +5917,7 @@ end
 function X.opConnect()
   if not X.editReady("Connect") then return end
   if S.sel.mode ~= "vert" then say("Connect: select two vertices (1), then press J"); return end
-  local new, why = M.connect(S.mesh, S.sel.verts, activeFilter())
+  local new, why = X.MM.connect(S.mesh, S.sel.verts, activeFilter())
   if not new then say(why); return end
   commitMesh("Connect vertices")
   say("Connected - painted pixels stay where they were")
@@ -5934,7 +5941,7 @@ function X.opSolidify(params, saved)
   if not needActive() then return end
   params = params or { t = S.solidT or 1 }
   saved = X.copySel()
-  local added, why = M.solidify(S.mesh, X.opFaces(), params.t, S.mode == "edit" and activeFilter() or nil)
+  local added, why = X.MM.solidify(S.mesh, X.opFaces(), params.t, S.mode == "edit" and activeFilter() or nil)
   if not added then say(why); return end
   S.solidT = params.t
   if S.mode == "edit" then X.setSel("face", added) end
@@ -5957,7 +5964,7 @@ function X.opArray(params, saved)
     params = { n = 3, x = max(1, ceil(mx[1] - mn[1] - 1e-6)), y = 0, z = 0 }
   end
   if count(faces) * params.n > 6000 then say("That would be more than 6000 faces"); return end
-  local added = M.array(S.mesh, faces, params.n, { params.x, params.y, params.z })
+  local added = X.MM.array(S.mesh, faces, params.n, { params.x, params.y, params.z })
   if S.mode == "edit" then
     for fi in pairs(faces) do added[fi] = true end
     X.setSel("face", added)
@@ -6626,7 +6633,7 @@ local TIPS = {
   spray = { "Spray", "Shift+B", "Sprinkles random pixels of the foreground color around the cursor." },
   inset = { "Inset", "I", "Makes a smaller copy of each selected face inside it, with a ring of new faces around. Move the mouse or type the width in pixels, click to confirm. Painted pixels stay in place." },
   loopcut = { "Loop Cut", "Ctrl+R", "Hover an edge to see the cut, mouse wheel sets how many cuts, click to cut. A single cut then slides with the mouse (whole pixels, Ctrl = free); click again to place it. Painted pixels stay in place." },
-  mirror = { "Mirror X", X.K.mirror, "Symmetry across the red X axis: moving vertices moves their mirror twins, painting paints both sides." },
+  mirror = { "Mirror X", X.K.mirror, "Everything you do on one side also happens on the other: shape and painting." },
   magnet = { "Snap", "Ctrl inverts", "Moves snap to the grid step (- and = change it). Hold Ctrl to do the opposite of this button." },
   xray = { "X-Ray", "Z", "See through the model: lets you select vertices and edges on the back side." },
   shade = { "Shading", nil, "Simple lighting so the shape reads in 3D. Turn it off to see the texture's exact colors." },
@@ -7815,7 +7822,7 @@ function X.contextItems()
     if next(S.objSel) then
       items = X.pick("object", { "Move", "Rotate", "Scale", "-", "Duplicate", "Copy", "Paste" })
       if count(S.objSel) > 1 then X.pick("object", { "Join" }, items) end
-      X.pick("object", { "Rename", "Hide", "Delete", "-" }, items)
+      X.pick("object", { "Mirror", "Set Pivot", "Rename", "Hide", "Delete", "-" }, items)
       X.pick("animate", { "Insert Keyframe" }, items)
       X.pick("view", { "Frame Selected" }, items)
       items[#items+1] = "-"
@@ -7832,10 +7839,10 @@ function X.contextItems()
   elseif S.mode == "edit" then
     local m = S.sel.mode
     items = X.pick("mesh", { "Move", "Rotate", "Scale", "-" })
-    if m == "face" then X.pick("mesh", { "Extrude", "Inset", "Subdivide", "Triangulate", "Duplicate", "Separate", "Flip Normals" }, items)
-    elseif m == "edge" then X.pick("mesh", { "Extrude", "Bevel", "Loop Cut", "Make Face" }, items)
-    else X.pick("mesh", { "Merge", "Make Face", "Bevel", "Loop Cut" }, items) end
-    X.pick("mesh", { "Delete", "-" }, items)
+    if m == "face" then X.pick("mesh", { "Extrude", "Inset", "Subdivide", "Triangulate", "Duplicate", "Separate", "Flip Normals", "Solidify", "Array" }, items); X.pick("edge", { "Bridge" }, items)
+    elseif m == "edge" then X.pick("mesh", { "Extrude", "Bevel", "Loop Cut" }, items); X.pick("edge", { "Edge Slide", "Bridge" }, items); X.pick("mesh", { "Make Face" }, items)
+    else X.pick("mesh", { "Extrude", "Merge", "Connect", "Make Face", "Bevel", "Loop Cut" }, items) end
+    X.pick("mesh", { "Dissolve", "Delete", "-", "Mirror", "Set Pivot", "-" }, items)
     X.pick("select", { "All / None", "Linked" }, items)
     X.pick("view", { "Frame Selected" }, items)
     items[#items+1] = "-"
@@ -8660,7 +8667,6 @@ local function drawOverlay(gc, vx, vy)
   fillDots(gc, O.verts, T.vert, 4, vx, vy)
   fillDots(gc, O.vertsSel, T.orange, 5, vx, vy)
   if S.loopCut and S.loopCut.segs then strokeSegs(gc, S.loopCut.segs, T.loopCut, 2, vx, vy) end
-  if S.mirror and S.mode ~= "object" then strokeSegs(gc, O.mirrorLine, T.axisX, 2, vx, vy) end
   if clipped then pcall(function() gc:restore() end) end
 end
 

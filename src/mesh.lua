@@ -270,6 +270,9 @@ local function splitRepeats(ids, uv)
   return out
 end
 
+-- (for src/x_mirror.lua)
+M.poly = { newell = newell, lerp2 = lerp2, cleanUV = cleanUV, fanStart = fanStart, rotated = rotated, splitRepeats = splitRepeats }
+
 -- Repairs the faces listed in `touched` after vertices were joined: splits
 -- polygons that pinch, drops the ones without area, and removes faces that
 -- ended up on top of each other (back to back: both; twice the same: one).
@@ -1470,15 +1473,29 @@ function M.delete(mesh, sel)
 end
 
 -- splits the given faces (set of face indices) into triangles (also concave
--- ones); UVs are kept, so the texture does not move
-function M.triangulate(mesh, faceSet)
+-- ones); UVs are kept, so the texture does not move. taken = { [edge] = true }:
+-- more edges that must not be made
+function M.triangulate(mesh, faceSet, taken)
   local out = {}
   local add = {}
   local list = {}
   for fi in pairs(faceSet) do if mesh.faces[fi] then list[#list+1] = fi end end
-  table.sort(list)
+  -- faces with a dent have less choice where to cut: they go first
+  local dent = {}
+  for _, fi in ipairs(list) do
+    local v = mesh.faces[fi].v
+    local N, n = newell(mesh.verts, v), #v
+    for k = 1, n do
+      if n > 3 and dot(triCross(mesh.verts, v[k], v[k % n + 1], v[(k + 1) % n + 1]), N) <= 1e-9 then dent[fi] = true break end
+    end
+  end
+  table.sort(list, function(a, b)
+    if (dent[a] or false) ~= (dent[b] or false) then return dent[a] or false end
+    return a < b
+  end)
   local exists = {}
   for _, key in ipairs(M.edgeList(mesh)) do exists[key] = true end
+  for key in pairs(taken or {}) do exists[key] = true end
   local function avoid(a, b) return exists[M.ekey(a, b)] end
   for _, fi in ipairs(list) do
     local f = mesh.faces[fi]
@@ -1515,7 +1532,8 @@ function M.flip(mesh, sel)
   end
 end
 
--- Merge selected vertices at their center (or each group of a list of sets).
+-- Merge selected vertices at their center. Returns true and the vertex they
+-- became (nil when no face uses it any more).
 function M.merge(mesh, set)
   local ids = {}
   for vi in pairs(set) do if mesh.verts[vi] then ids[#ids+1] = vi end end
@@ -1545,8 +1563,7 @@ function M.merge(mesh, set)
     end
   end
   M.tidyFaces(mesh, touched)
-  M.cleanup(mesh)
-  return true
+  return true, M.cleanup(mesh)[target]
 end
 
 -- Make a face from selected vertices. Open edges between them give the order
@@ -1883,7 +1900,7 @@ function M.snapFace(mesh, f)
         local ll = dx * dx + dy * dy
         local j = k % n + 1
         while j ~= k2 do
-          local t = ((raw[j][1] - raw[k][1]) * dx + (raw[j][2] - raw[k][2]) * dy) / ll
+          local t = ll > 1e-12 and ((raw[j][1] - raw[k][1]) * dx + (raw[j][2] - raw[k][2]) * dy) / ll or 0
           out[j] = { P[1] + (Q[1] - P[1]) * t, P[2] + (Q[2] - P[2]) * t }
           j = j % n + 1
         end
@@ -2507,7 +2524,13 @@ local function turnPiece(p)
   local t = { parts = {}, rects = {}, w = p.h, h = p.w, o = p.o, n = p.n, first = p.first }
   for i, e in ipairs(p.parts) do
     local v = turned(e[1], 1)
-    t.parts[i] = { v, p.h - e[3] - e[1].h, e[2] }
+    if v.w ~= e[1].h or v.h ~= e[1].w then
+      -- (off the pixel grid: it covers other pixels when turned, so the parts
+      -- of a row would not fit next to each other any more)
+      if #p.parts > 1 then p.turn = p; return p end
+      t.w, t.h = v.w, v.h
+    end
+    t.parts[i] = { v, t.w - e[3] - v.w, e[2] }
     for _, r in ipairs(v.rects) do
       t.rects[#t.rects+1] = { x = r.x + t.parts[i][2], y = r.y + e[2], w = r.w, h = 1 }
     end
@@ -3474,7 +3497,8 @@ function M.edgeRing(mesh, start, faceFilter)
   return edges, faces
 end
 
--- extrude edges into new quads; returns the new edge keys and their vertices
+-- extrude edges into new quads; returns the new edge keys, their vertices and
+-- { [old vertex] = its copy }
 function M.extrudeEdges(mesh, keys, defaultObj)
   local dup, nedges, nverts = {}, {}, {}
   local function d(vi)
@@ -3513,7 +3537,7 @@ function M.extrudeEdges(mesh, keys, defaultObj)
       nedges[M.ekey(da, db)] = true
     end
   end
-  return nedges, nverts
+  return nedges, nverts, dup
 end
 
 -- Loop cut: split the ring of quads that crosses edge `start` in the middle.
@@ -3521,8 +3545,9 @@ end
 -- Returns the new loop's edge keys (or nil).
 -- slide (0..1, single cut only): where the cut sits between the two sides
 -- of the loop; 0.5 = middle. Every rung is measured from the same side.
+-- (a list: one cut at each of these places, smallest first)
 function M.loopCut(mesh, start, faceFilter, cuts, slide)
-  cuts = math.max(1, math.floor(cuts or 1))
+  cuts = type(slide) == "table" and #slide or math.max(1, math.floor(cuts or 1))
   local ringEdges, ringFaces = M.edgeRing(mesh, start, faceFilter)
   if not next(ringFaces) then return nil end
   local function orient(f)
@@ -3567,7 +3592,7 @@ function M.loopCut(mesh, start, faceFilter, cuts, slide)
     end
   end
   local fracs = {}
-  for k = 1, cuts do fracs[k] = (cuts == 1 and slide) and slide or k / (cuts + 1) end
+  for k = 1, cuts do fracs[k] = type(slide) == "table" and slide[k] or (cuts == 1 and slide) and slide or k / (cuts + 1) end
   -- pts[key] = { {vid, frac from the origin}, ... } in order from the origin
   local pts = {}
   local function along(a, b)
@@ -3788,7 +3813,7 @@ function M.inset(mesh, faceSet)
         local c = dot(dp, dn)
         local s = 1 - c * c
         local u = f.uv[k]
-        if s > 0.02 then
+        if s > 0.02 and lp > 1e-9 and ln > 1e-9 then
           local a, b = dot(D, dp), dot(D, dn)
           local x, y = (a - b * c) / s / lp, (b - a * c) / s / ln
           local up, un = f.uv[kp], f.uv[kn]

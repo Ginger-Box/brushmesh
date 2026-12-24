@@ -192,7 +192,7 @@ return function(X)
   function X.paintOn(fi)
     local S = st8()
     local f = S.mesh.faces[fi]
-    if not f or (S.paintMask and next(S.sel.faces) and not S.sel.faces[fi]) then return end
+    if not f or not X.inMask(fi) then return end
     local l = X.activePaintLayer(f.o)
     if l and f.o ~= S.active then X.setPaintLayer(l) end
     return X.canPaint(fi, true)
@@ -240,15 +240,20 @@ return function(X)
 
   -- a locked or hidden layer takes no paint (and says so); looked up once per
   -- stroke and object
-  local masked = X.canPaint
   function X.canPaint(fi, tell)
-    if not masked(fi) then return false end
+    if not X.inMask(fi) then return false end
     local S = st8()
     local oi, st = S.mesh.faces[fi].o, S.stroke
     local open = st and st.open and st.open[oi]
     if open == nil then
       local l = X.activePaintLayer(oi)
       local closed = l and X.layerClosed(l)
+      -- (Mirror: the other arm, hidden to see this one better, is painted too)
+      if closed == "hidden" and S.mirror and oi ~= S.active then
+        local _, base = X.layerStacks()
+        local b = base[S.mesh.objects[oi].uid]
+        if b and X.layerClosed(b) == "hidden" then closed = nil end
+      end
       if closed and ((st and not st.ghost) or tell) then
         say("Layer \"" .. l.name .. "\" is " .. closed .. (closed == "hidden" and ": click its eye to paint on it" or ": unlock it to paint on it"), true)
       end
@@ -596,8 +601,8 @@ return function(X)
   -- has something there. Arguments after oi: see X.copyRects.
   function X.copyStack(stack, base, oi, rects, clear, keepClear)
     local S = st8()
-    local dst = X.ensureObjLayer(oi)
-    if base then X.copyRects(base, dst, rects, clear, keepClear) end
+    local dst, copy = X.ensureObjLayer(oi), rects.copy or X.copyRects
+    if base then copy(base, dst, rects, clear, keepClear) end
     local top, over = dst, base == nil
     for _, l in ipairs(stack or {}) do
       if l == base then over = true
@@ -608,7 +613,7 @@ return function(X)
         p.over = S.mesh.objects[oi].uid
         if tag then p.tag = tag end
         if over then X.placeAbove(n, top); top = n else X.placeBelow(n, dst) end
-        X.copyRects(l, n, rects, clear, keepClear)
+        copy(l, n, rects, clear, keepClear)
         celLooks(l, n)
       end
     end

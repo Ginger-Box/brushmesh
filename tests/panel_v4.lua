@@ -74,7 +74,10 @@ local op,tot = opaqueIn(layerOf(4), 4); check(op==tot, "duplicate layer has the 
 -- red pixel copied?
 local red=false
 do local l=layerOf(4); local img=Image(spr.width,spr.height,ColorMode.RGB); img:drawImage(l:cel(1).image,l:cel(1).position)
-  for _,f in ipairs(S.mesh.faces) do if f.o==4 then local r=M.uvRect(f); if img:getPixel(r.x+1,r.y+1)==app.pixelColor.rgba(255,0,0) then red=true end end end end
+  -- the same spot of the face: the copy may lie turned on the texture
+  local a, b; for _,f in ipairs(S.mesh.faces) do if f.o==1 and not a then a=f end if f.o==4 and not b then b=f end end
+  local u, v = M.frameToUV(M.faceFrame(S.mesh, b), M.frameToWorld(M.faceFrame(S.mesh, a), r1.x+1.5, r1.y+1.5))
+  red = img:getPixel(math.floor(u), math.floor(v))==app.pixelColor.rgba(255,0,0) end
 check(red, "painted pixel copied to the duplicate")
 -- delete it
 S.objSel={[4]=true}; S.active=4; T.delete(); paint()
