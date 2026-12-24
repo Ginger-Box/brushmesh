@@ -473,7 +473,7 @@ end
 function X.onKey(fn) X.keyHooks[#X.keyHooks+1] = fn end
 -- fn(gc, vx, vy): draws over the 3D view (not in the UV editor)
 function X.onOverlay(fn) X.overlays[#X.overlays+1] = fn end
--- events: attach, detach, commit(label), mode(mode)
+-- events: attach, detach, commit(label), mode(mode), change(ev) = anything on the sprite
 function X.on(name, fn) local l = X.events[name] or {}; X.events[name] = l; l[#l+1] = fn end
 function X.fire(name, ...) for _, fn in ipairs(X.events[name] or {}) do fn(...) end end
 
@@ -1055,7 +1055,7 @@ end
 
 local function onSpriteChange(ev)
   if S then S.animCache, S.refCache = nil, nil end
-  if S and S.sprite then pcall(X.noteFrames, ev and ev.fromUndo) end
+  if S and S.sprite then pcall(X.noteFrames, ev and ev.fromUndo); X.fire("change", ev) end
   if not S or S.busy or not S.sprite then return end
   local p = S.sprite.properties(KEY)
   if p.mesh == nil then
@@ -2476,6 +2476,9 @@ function X.canPaint(fi)
   return S.sel.faces[fi] == true
 end
 
+-- may this texel be painted? (x_select.lua adds the pixel selection)
+function X.canTexel(fi, x, y) return X.canPaint(fi) end
+
 -- faces across each edge of a face: { {fi, k, gi, j}, ... } (same object)
 function X.faceNeighbours(fi)
   local c = S.nbCache
@@ -2506,48 +2509,73 @@ function X.faceNeighbours(fi)
   return out
 end
 
+-- is any pixel of this face on screen (not only behind others)?
+function X.faceSeen(fi)
+  local B = S.B
+  local fb = B.fbox[fi]
+  if not fb then return false end
+  local c = S.seenCache
+  if not c or c.B ~= B or c.O ~= S.O then c = { B = B, O = S.O }; S.seenCache = c end
+  if c[fi] == nil then
+    c[fi] = false
+    for y = fb[2], fb[4] do
+      local row = y * B.w + 1
+      for x = fb[1], fb[3] do if B.face[row + x] == fi then c[fi] = true; return true end end
+    end
+  end
+  return c[fi]
+end
+
 -- The texture around face fi folded flat: calls visit(gi, T) for the face and
 -- its neighbours, nearest first. T = {a, b, c, d, tx, ty} takes texel
 -- coordinates of gi back to the plane of fi. visit returns true to go on to
--- the faces next to gi. Only faces you can see take part.
-function X.unfoldAround(fi, visit)
+-- the faces next to gi. Only faces you can see take part (all = every face).
+function X.unfoldAround(fi, visit, all)
   local mesh = S.mesh
   local queue, seen, at = { { fi, { 1, 0, 0, 1, 0, 0 } } }, { [fi] = true }, 1
-  while queue[at] and at <= 200 do
+  while queue[at] and at <= (all and 5000 or 200) do
     local cur, T0 = queue[at][1], queue[at][2]
     at = at + 1
     if visit(cur, T0) then
       local f = mesh.faces[cur]
       for _, e in ipairs(X.faceNeighbours(cur)) do
-        if not seen[e.gi] and S.B.fbox[e.gi] then
-          local g = mesh.faces[e.gi]
-          local a1, b1 = f.uv[e.k], f.uv[e.k % #f.v + 1]
-          local a2, b2 = g.uv[e.j], g.uv[e.j % #g.v + 1]
-          if g.v[e.j] ~= f.v[e.k] then a2, b2 = b2, a2 end
-          local x1, y1, x2, y2 = b1[1] - a1[1], b1[2] - a1[2], b2[1] - a2[1], b2[2] - a2[2]
-          local l1, l2 = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2
-          if l1 > 1e-6 and l2 > 1e-6 then
+        if not seen[e.gi] and (all or X.faceSeen(e.gi)) then
+          local A = X.foldOver(cur, e)
+          if A then
             seen[e.gi] = true
-            -- both sides of the seam must fold open, not over each other
-            local mirrored = (X.uvArea(f) > 0) ~= (X.uvArea(g) > 0)
-            local s2 = mirrored and -1 or 1
-            local yy = y2 * s2
-            local len = math.sqrt(l1 * l2)
-            local c, sn = (x1 * x2 + y1 * yy) / len, (y1 * x2 - x1 * yy) / len
-            -- (x, y) of g -> f's plane
-            local A = { c, -sn * s2, sn, c * s2 }
-            local mx, my = (a2[1] + b2[1]) / 2, (a2[2] + b2[2]) / 2
-            local tx = (a1[1] + b1[1]) / 2 - (A[1] * mx + A[2] * my)
-            local ty = (a1[2] + b1[2]) / 2 - (A[3] * mx + A[4] * my)
             queue[#queue+1] = { e.gi, {
               T0[1] * A[1] + T0[2] * A[3], T0[1] * A[2] + T0[2] * A[4],
               T0[3] * A[1] + T0[4] * A[3], T0[3] * A[2] + T0[4] * A[4],
-              T0[1] * tx + T0[2] * ty + T0[5], T0[3] * tx + T0[4] * ty + T0[6] } }
+              T0[1] * A[5] + T0[2] * A[6] + T0[5], T0[3] * A[5] + T0[4] * A[6] + T0[6] } }
           end
         end
       end
     end
   end
+end
+
+-- the face across edge e of fi folded into fi's plane: { a, b, c, d, tx, ty }
+-- takes its texel coordinates to those of fi (nil: an edge without length)
+function X.foldOver(fi, e)
+  local f, g = S.mesh.faces[fi], S.mesh.faces[e.gi]
+  local a1, b1 = f.uv[e.k], f.uv[e.k % #f.v + 1]
+  local a2, b2 = g.uv[e.j], g.uv[e.j % #g.v + 1]
+  if g.v[e.j] ~= f.v[e.k] then a2, b2 = b2, a2 end
+  local x1, y1, x2, y2 = b1[1] - a1[1], b1[2] - a1[2], b2[1] - a2[1], b2[2] - a2[2]
+  local l1, l2 = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2
+  if l1 <= 1e-6 or l2 <= 1e-6 then return nil end
+  -- both sides of the seam must fold open, not over each other
+  local mirrored = (X.uvArea(f) > 0) ~= (X.uvArea(g) > 0)
+  local s2 = mirrored and -1 or 1
+  local yy = y2 * s2
+  local len = math.sqrt(l1 * l2)
+  local c, sn = (x1 * x2 + y1 * yy) / len, (y1 * x2 - x1 * yy) / len
+  -- (x, y) of g -> f's plane
+  local A = { c, -sn * s2, sn, c * s2 }
+  local mx, my = (a2[1] + b2[1]) / 2, (a2[2] + b2[2]) / 2
+  A[5] = (a1[1] + b1[1]) / 2 - (A[1] * mx + A[2] * my)
+  A[6] = (a1[2] + b1[2]) / 2 - (A[3] * mx + A[4] * my)
+  return A
 end
 
 function X.uvArea(f)
@@ -2558,8 +2586,8 @@ end
 
 -- Texels to paint for a set of points on face fi's plane: pts = { {x, y, value}, ... }.
 -- Points past the face's edge continue on the visible face next to it.
--- Returns { {x, y, value, face}, ... }
-function X.spreadTexels(fi, pts)
+-- Returns { {x, y, value, face}, ... }   (all: also on faces you cannot see)
+function X.spreadTexels(fi, pts, all)
   local out, rest, nRest = {}, {}, 0
   local cells = X.faceCells(fi)
   local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
@@ -2596,7 +2624,7 @@ function X.spreadTexels(fi, pts)
       end
     end
     return hit
-  end)
+  end, all)
   return out
 end
 
@@ -2620,7 +2648,7 @@ function X.putTexel(x, y, value, fi, changed)
   local f = S.mesh.faces[fi]
   -- only texels this face really covers (neighbouring triangles may sit
   -- inside its bounding box)
-  if not X.faceCells(fi)[y * 65536 + x] or not X.canPaint(fi) then return end
+  if not X.faceCells(fi)[y * 65536 + x] or not X.canTexel(fi, x, y) then return end
   if x < 0 or y < 0 or x >= S.tex.w or y >= S.tex.h then return end
   local layer = X.faceLayer(fi)
   local img = X.strokeImage(layer)
@@ -2660,12 +2688,17 @@ function X.mirrorTexel(x, y, fi)
   return floor(u), floor(v), m.gi
 end
 
+-- the other texels painted together with this one: { {x, y, face}, ... }
+-- (the mirror's; x_paint.lua adds "paint all alike"). nil = none
+function X.twins(x, y, fi)
+  if not S.mirror then return nil end
+  local mx, my, gi = X.mirrorTexel(x, y, fi)
+  if mx and (gi ~= fi or mx ~= x or my ~= y) then return { { mx, my, gi } } end
+end
+
 local function strokePixel(x, y, value, changed, fi)
   X.putTexel(x, y, value, fi, changed)
-  if S.mirror then
-    local mx, my, gi = X.mirrorTexel(x, y, fi)
-    if mx and (gi ~= fi or mx ~= x or my ~= y) then X.putTexel(mx, my, value, gi, changed) end
-  end
+  for _, t in ipairs(X.twins(x, y, fi) or {}) do X.putTexel(t[1], t[2], value, t[3], changed) end
 end
 
 function X.setBrushSize(n)
@@ -2680,27 +2713,48 @@ end
 -- the brush: Aseprite's own (size, circle / square / custom image brush)
 function X.brushMask()
   local ok, b = pcall(function() return Panel._brush or app.brush end)
-  local size, kind, img = S.brush, "square", nil
+  local size, kind, img, ang = S.brush, "square", nil, 0
   if ok and b then
     size = max(1, b.size or S.brush)
     if b.type == BrushType.CIRCLE then kind = "circle"
-    elseif b.type == BrushType.IMAGE and b.image then kind = "image"; img = b.image end
+    elseif b.type == BrushType.IMAGE and b.image then kind = "image"; img = b.image
+    elseif BrushType.LINE and b.type == BrushType.LINE then kind = "line" end
+    if kind ~= "circle" then ang = math.rad(b.angle or 0) end
   end
   S.brush = size
   local pts = {}
   if kind == "image" then
     local w, h = img.width, img.height
+    local cx, cy = w // 2, h // 2
+    if b.center then cx, cy = b.center.x, b.center.y end
     for y = 0, h - 1 do
       for x = 0, w - 1 do
         local c = img:getPixel(x, y)
         local a
-        if img.colorMode == ColorMode.RGB then a = (c >> 24) & 0xff else a = (c ~= 0) and 255 or 0 end
+        local col
+        if img.colorMode == ColorMode.RGB then a = (c >> 24) & 0xff; col = c
+        elseif img.colorMode == ColorMode.GRAY then
+          a = (c >> 8) & 0xff
+          local v = c & 0xff
+          col = (a << 24) | (v << 16) | (v << 8) | v
+        else a = c ~= img.spec.transparentColor and 255 or 0 end
         if a > 0 then
-          local col = img.colorMode == ColorMode.RGB and c or nil
-          pts[#pts+1] = { x - w // 2, y - h // 2, col }
+          pts[#pts+1] = { x - cx, y - cy, col }
         end
       end
     end
+  elseif kind == "line" and size > 1 then
+    local function reach(v) return (v < 0 and -1 or 1) * floor(abs(v) * size / 2 + 0.49) end
+    local dx, dy = reach(math.cos(ang)), reach(-math.sin(ang))
+    local n = max(1, ceil(max(abs(dx), abs(dy)) * 2))
+    for i = 0, n do
+      pts[#pts+1] = { floor(-dx + 2 * dx * i / n + 0.5), floor(-dy + 2 * dy * i / n + 0.5) }
+    end
+  elseif ang % (math.pi / 2) > 0.01 and size > 2 then   -- a turned square
+    local c, sn, h = math.cos(ang), math.sin(ang), size / 2
+    for y = -size, size do for x = -size, size do
+      if abs(x * c - y * sn) < h and abs(x * sn + y * c) < h then pts[#pts+1] = { x, y } end
+    end end
   else
     local r0 = floor((size - 1) / 2)
     local rr = (size / 2) ^ 2
@@ -2810,10 +2864,7 @@ function X.trimCorner(hit, changed)
   if abs(a.tx - c.tx) == 1 and abs(a.ty - c.ty) == 1
     and (b.tx == a.tx or b.ty == a.ty) and (b.tx == c.tx or b.ty == c.ty) then
     X.restoreTexel(b.tx, b.ty, b.face, changed)
-    if S.mirror then
-      local mx, my, gi = X.mirrorTexel(b.tx, b.ty, b.face)
-      if mx then X.restoreTexel(mx, my, gi, changed) end
-    end
+    for _, t in ipairs(X.twins(b.tx, b.ty, b.face) or {}) do X.restoreTexel(t[1], t[2], t[3], changed) end
     table.remove(tr, 2)
   end
 end
@@ -3010,7 +3061,7 @@ end
 local function fillAt(hit, global)
   local f = S.mesh.faces[hit.face]
   if not f or not f.uv or not hit.tx then return end
-  if not X.canPaint(hit.face) then X.maskNote(); return end
+  if not X.canTexel(hit.face, hit.tx, hit.ty) then X.maskNote(hit); return end
   beginStroke()
   local target = X.getTexel(hit.tx, hit.ty, hit.face)
   local value = app.fgColor.rgbaPixel
@@ -3041,7 +3092,7 @@ local function fillAt(hit, global)
       if not seen[k] then
         seen[k] = true
         if X.faceCells(fi)[y * 65536 + x] then
-          if X.getTexel(x, y, fi) == target then
+          if X.canTexel(fi, x, y) and X.getTexel(x, y, fi) == target then
             todo[#todo+1] = p
             stack[#stack+1] = { x + 1, y, fi }; stack[#stack+1] = { x - 1, y, fi }
             stack[#stack+1] = { x, y + 1, fi }; stack[#stack+1] = { x, y - 1, fi }
@@ -6719,7 +6770,7 @@ end
 
 local function hit(x, y, w, h, action, opts)
   S.hits[#S.hits+1] = { x = x, y = y, w = w, h = h, action = action,
-    tip = opts and opts.tip, id = opts and opts.id, dbl = opts and opts.dbl, menu = opts and opts.menu, ctx = opts and opts.ctx }
+    tip = opts and opts.tip, id = opts and opts.id, dbl = opts and opts.dbl, menu = opts and opts.menu, ctx = opts and opts.ctx, alt = opts and opts.alt }
 end
 
 local function isHover(x, y, w, h)
@@ -6765,16 +6816,52 @@ local PAINT_TOOLS = { "draw", "erase", "fill", "pick", "line", "rect", "ellipse"
 
 -- def: { id, icon = rows of "#.", tip = { name, key, text }, hint = status text,
 -- down(ev, lx, ly) -> true to get move(ev, lx, ly) / up(ev, lx, ly) / cancel(),
--- use() instead of becoming the current tool, noPick = Alt is the tool's own }
+-- use() instead of becoming the current tool, noPick = Alt is the tool's own,
+-- key(k, shift, ctrl) -> true: keys during a drag, dbl(ev, lx, ly): double click,
+-- theme = Aseprite's icon to use }. after: a tool's id, "" = first
 function X.addTool(mode, def, after)
   local list = mode == "edit" and EDIT_TOOLS or mode == "object" and OBJECT_TOOLS or PAINT_TOOLS
-  local at = #list + 1
+  local at = after == "" and 1 or #list + 1
   for i, id in ipairs(list) do if id == after then at = i + 1 end end
   table.insert(list, at, def.id)
   if type(def.icon) == "table" then ICONS[def.id] = def.icon end
+  if def.theme then THEME_ICONS[def.id] = { def.theme, 16, 16 } end
   TIPS[def.id] = def.tip
   X.HINTS[mode][def.id] = def.hint
   X.toolDefs[mode .. ":" .. def.id] = def
+end
+
+-- Tools that share one shelf button (in place of the first one's): it shows the
+-- last one used; a click on the active button or a right click lists them all.
+X.toolGroups = {}
+function X.addToolGroup(name, ids)
+  local g = { menu = "tools_" .. name, ids = ids, last = ids[1] }
+  X.toolGroups[#X.toolGroups+1] = g
+  X.menuAdd(g.menu, function()
+    local out = {}
+    for _, it in ipairs(X.toolItems("paint")) do
+      for _, id in ipairs(ids) do if it.id == id then out[#out+1] = it end end
+    end
+    return out
+  end)
+end
+
+function X.toolGroup(id)
+  for _, g in ipairs(X.toolGroups) do
+    for _, i in ipairs(g.ids) do if i == id then return g end end
+  end
+end
+
+function X.shelfTools(list, cur)
+  local out, seen = {}, {}
+  for _, id in ipairs(list) do
+    local g = X.toolGroup(id)
+    if g and id == cur then g.last = id end
+    if not g then out[#out+1] = id
+    elseif not seen[g] then seen[g] = true; out[#out+1] = g end
+  end
+  for i, g in ipairs(out) do if type(g) == "table" then out[i] = g.last end end
+  return out
 end
 
 local function currentTool()
@@ -6798,6 +6885,7 @@ local function drawShelf(gc)
   local y = y0 + 2
   local bw, bh = TOOL_W - 2, 22
   local cur = currentTool()
+  if S.mode == "paint" then tools = X.shelfTools(tools, cur) end
   -- a short panel: smaller buttons, then a "more" button for the rest
   local room = S.ch - HEADER_H - STATUS_H - 4
   local n = #tools
@@ -6805,8 +6893,15 @@ local function drawShelf(gc)
   if n * bh > room then n = max(0, floor(room / bh) - 1) end
   for i = 1, n do
     local id = tools[i]
+    local g = S.mode == "paint" and X.toolGroup(id)
+    local my = y
+    local function variants() openMenu(g.menu, TOOL_W, my); S.menu.float = true end
     button(gc, 1, y, bw, bh, { icon = id, style = "tool", active = cur == id or (id == "loopcut" and S.loopCut),
-      tip = TIPS[id], action = function() X.useTool(id) end })
+      tip = TIPS[id], action = function() if g and cur == id then variants() else X.useTool(id) end end, alt = g and variants })
+    if g then   -- a corner mark: there is more behind this button
+      gc.color = T.btnText
+      for k = 0, 2 do gc:fillRect(Rectangle(bw - 3 - k, y + bh - 6 + k, k + 1, 1)) end
+    end
     y = y + bh
   end
   if n < #tools then
@@ -6943,9 +7038,9 @@ X.HINTS = {
     erase = "Drag makes pixels transparent | [ ] size | Right drag orbits",
     fill = "Click fills the area | Shift+click = the whole face | Alt+click takes a color",
     pick = "Click takes the color under the mouse | B = back to drawing",
-    line = "Drag a line on one face | [ ] size",
-    rect = "Drag a rectangle on one face | [ ] size",
-    ellipse = "Drag an ellipse on one face | [ ] size",
+    line = "Drag a line, also around the edges | Shift = straight | [ ] size",
+    rect = "Drag a rectangle, also around the edges | Shift = square | [ ] size",
+    ellipse = "Drag an ellipse, also around the edges | Shift = circle | [ ] size",
     blur = "Drag softens the pixels | [ ] size",
     spray = "Drag sprinkles pixels | [ ] size",
   },
@@ -7211,7 +7306,7 @@ end
 X.MENUS = {
   object = { "View", "Select", "Add", "Object", "Animate", "Render" },
   edit = { "View", "Select", "Add", "Mesh", "UV", "Render" },
-  paint = { "View", "Brush", "Render" },
+  paint = { "View", "Pixels", "Brush", "Render" },
   uvedit = { "UVs" },
 }
 X.MODES = { { "object", "Object" }, { "edit", "Edit" }, { "paint", "Paint" }, { "uvedit", "UV" } }
@@ -7321,7 +7416,7 @@ function X.toolItems(mode)
   local list = mode == "edit" and EDIT_TOOLS or mode == "object" and OBJECT_TOOLS or mode == "paint" and PAINT_TOOLS or {}
   for _, id in ipairs(list) do
     local tid = id
-    items[#items+1] = { text = TIPS[id] and TIPS[id][1] or id, key = TIPS[id] and TIPS[id][2],
+    items[#items+1] = { id = id, text = TIPS[id] and TIPS[id][1] or id, key = TIPS[id] and TIPS[id][2],
       tip = TIPS[id] and TIPS[id][3], check = function() return currentTool() == tid end,
       action = function() X.useTool(tid) end }
   end
@@ -8157,53 +8252,6 @@ local function drawTooltip(gc)
   for _, l in ipairs(lines) do
     gc:fillText(l, x + 7, ty)
     ty = ty + lineH
-  end
-end
-
--- semi-transparent cells over the texels the brush would touch
-local function drawBrushPreview(gc, vx, vy)
-  local h = S.hover
-  if not (S.mode == "paint" and h and h.tx and not S.menu) then return end
-  local B, tex, ps = S.B, S.tex, S.ps
-  local fb = B.fbox[h.face]
-  if not fb or not tex then return end
-  -- exactly the texels a click would change, on every face it reaches
-  local pc = S.brushPreview
-  local shape = S.paintTool
-  local ok, br = pcall(function() return Panel._brush or app.brush end)
-  local key = table.concat({ h.face, h.tx, h.ty, S.brush, ok and br and tostring(br.type) .. ":" .. tostring(br.size) or "", shape, S.rev or 0, X.viewId() }, " ")
-  if not pc or pc.key ~= key or pc.mesh ~= S.mesh then
-    local mask = (shape == "fill" or shape == "pick") and { { 0, 0 } } or X.brushMask()
-    local faces = {}
-    for _, p in ipairs(X.dabTexels(h, mask)) do
-      local l = faces[p[4]]
-      if not l then l = {}; faces[p[4]] = l end
-      l[p[2] * tex.w + p[1]] = true
-    end
-    pc = { key = key, mesh = S.mesh, faces = faces }
-    S.brushPreview = pc
-  end
-  local face, texel, W = B.face, B.texel, B.w
-  local preview = S.paintTool == "erase" and Color { r = 255, g = 255, b = 255, a = 110 }
-    or Color { r = app.fgColor.red, g = app.fgColor.green, b = app.fgColor.blue, a = 170 }
-  gc.color = preview
-  for fi, set in pairs(pc.faces) do
-    local fb = X.canPaint(fi) and B.fbox[fi]
-    if fb then
-      for y = fb[2], fb[4] do
-        local row = y * W
-        local runStart = nil
-        for x = fb[1], fb[3] + 1 do
-          local i = row + x + 1
-          local inside = x <= fb[3] and face[i] == fi and set[texel[i]]
-          if inside and not runStart then runStart = x
-          elseif not inside and runStart then
-            gc:fillRect(Rectangle(vx + runStart * ps, vy + y * ps, (x - runStart) * ps, ps))
-            runStart = nil
-          end
-        end
-      end
-    end
   end
 end
 
@@ -9110,7 +9158,7 @@ local function onPaint(ev)
     X.drawPivots(gc, vx, vy)
     X.drawModal(gc, vx, vy)
     X.drawAdjust(gc, vx, vy)
-    if not (S.mode == "paint" and X.toolDefs["paint:" .. S.paintTool]) then drawBrushPreview(gc, vx, vy) end
+    if X.drawBrushPreview then X.drawBrushPreview(gc, vx, vy) end   -- (x_paint.lua)
     for _, fn in ipairs(X.overlays) do fn(gc, vx, vy) end
     if #S.mesh.objects == 0 then
       X.drawChoices(gc, "This model is empty", {
@@ -9263,6 +9311,7 @@ local function onMouseDown(ev)
     return
   end
 
+  if h and h.alt and ev.button == MouseButton.RIGHT then h.alt(); requestPaint(); return end
   if not inViewport(x, y) or not S.mesh then return end
   if h and h.ctx and ev.button == MouseButton.RIGHT then
     h.ctx()
@@ -9309,7 +9358,7 @@ local function onMouseDown(ev)
       if not (hitp and hitp.tx) then return end
       beginStroke()
       S.stroke.shape = { kind = shapeKind, face = hitp.face, tx = hitp.tx, ty = hitp.ty }
-      if not X.canPaint(hitp.face) then X.maskNote() end
+      if not X.canTexel(hitp.face, hitp.tx, hitp.ty) then X.maskNote(hitp) end
       X.updateShape(lx, ly, false)
       S.drag = { kind = "paint" }
       requestPaint()
@@ -9336,7 +9385,7 @@ local function onMouseDown(ev)
     elseif ev.shiftKey and lp and lp.view == X.viewId() then
       paintLine(lp[1], lp[2], lx, ly)
     else
-      if hitp and not X.canPaint(hitp.face) then X.maskNote() end
+      if hitp and hitp.tx and not X.canTexel(hitp.face, hitp.tx, hitp.ty) then X.maskNote(hitp) end
       paintLine(lx, ly, lx, ly)
     end
     S.stroke.lastX, S.stroke.lastY = lx, ly
@@ -9494,6 +9543,9 @@ local function onDblClick(ev)
   setMouse(ev)
   local h = hitAt(ev.x, ev.y)
   if h and h.dbl then h.dbl() end
+  if h or S.menu or S.find or S.help or not S.mesh or not inViewport(ev.x, ev.y) then return end
+  local td = X.toolDefs[S.mode .. ":" .. tostring(currentTool())]
+  if td and td.dbl then td.dbl(ev, S.mouse.lx, S.mouse.ly); requestPaint() end
 end
 
 local function onWheel(ev)
@@ -9637,6 +9689,7 @@ local function onKeyDown(ev)
       local def = S.drag.def
       S.drag = nil
       if def.cancel then def.cancel() end
+    elseif S.drag.def.key and S.drag.def.key(k, shift, ctrl) then -- the tool's own
     else handled = not modKey end
   elseif S.stroke then
     if k == "escape" or (ctrl and k == "z") then S.drag = nil; X.cancelStroke() else handled = not modKey end

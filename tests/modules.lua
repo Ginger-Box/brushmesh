@@ -17,7 +17,7 @@ X.addTool("paint", { id="tst", icon={ "###", "#.#", "###" }, tip={ "Test", nil, 
   up=function() log[#log+1]="up" end, cancel=function() log[#log+1]="cancel" end }, "fill")
 X.menuAdd("brush", { { text="Test Item", action=function() log[#log+1]="item" end } }, { after="Bigger Brush" })
 X.menuAdd("testsub", function() return { { text="Sub", action=function() end } } end)
-X.onKey(function(k) if k=="q" then log[#log+1]="key"; return true end end)
+X.onKey(function(k) if k=="y" then log[#log+1]="key"; return true end end)
 X.onOverlay(function() log.over = true end)
 local modes, commits = {}, 0
 X.on("mode", function(m) modes[#modes+1]=m end); X.on("commit", function() commits=commits+1 end)
@@ -27,7 +27,7 @@ check(S.paintTool=="tst" and log.over and modes[#modes]=="paint", "tool, overlay
 local function ev(x,y) return { x=x, y=y, button=MouseButton.LEFT } end
 T.down(ev(300,200)); T.move(ev(310,200)); T.up(ev(310,200))
 T.down(ev(300,200)); T.key({ code="Escape" }); T.up(ev(300,200))
-T.key({ code="KeyQ" })
+T.key({ code="KeyY" })
 check(table.concat(log," ")=="down move up down cancel key", "tool drag, cancel, key: "..table.concat(log," "))
 local at, big; for i, it in ipairs(T.menuItems("brush")) do if it~="-" then if it.text=="Test Item" then at=i elseif it.text=="Bigger Brush" then big=i end end end
 check(at==big+1 and #T.menuItems("testsub")==1, "menu items")
