@@ -6110,9 +6110,15 @@ end
 -- frame is a sample; a last one closes the clip, so its length is right
 function X.gltfAnim()
   local data, spr = X.animData(true), S.sprite
-  local clips = {}
+  local clips, names = {}, {}
   local function add(name, from, to)
-    local c = { name = name, times = {}, poses = {} }
+    -- Godot repeats a clip whose name ends in "loop"
+    if name == "" then name = "Animation" end
+    if data.loop and not name:lower():find("loop$") and not name:lower():find("cycle$") then name = name .. "-loop" end
+    local free, k = name, 2
+    while names[free] do free = name:gsub("%-loop$", "") .. " " .. k .. (name:find("%-loop$") and "-loop" or ""); k = k + 1 end
+    names[free] = true
+    local c = { name = free, times = {}, poses = {} }
     local t = 0
     for f = from, to do
       c.times[#c.times+1] = t; c.poses[#c.poses+1] = X.posesAt(S.mesh, data, f)

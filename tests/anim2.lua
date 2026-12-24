@@ -81,7 +81,8 @@ key("KeyC", {ctrlKey=true}); key("KeyV", {ctrlKey=true})
 local np = #S.mesh.objects
 check(np == 3 and X.animData().objs[tostring(S.mesh.objects[np].uid)], "paste keeps the animation")
 app.command.Undo(); T.siteChange(); paint()
--- export glTF with animation
+-- export glTF with animation (it would ask before replacing files)
+for _, n in ipairs({ "anim_export.gltf", "pose_export.obj", "pose_export.mtl", "pose_export.png" }) do os.remove(OUT .. "/" .. n) end
 NEXT_DATA = { ok=true, fmt="glTF (one file, texture inside)", path=OUT.."/anim_export", unit="16", hidden=false, anim=true, pose=true }
 T.export()
 local f = io.open(OUT.."/anim_export.gltf"); local txt = f:read("a"); f:close()

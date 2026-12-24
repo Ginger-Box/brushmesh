@@ -121,4 +121,10 @@ for _ = 1, 5 do local l = spr:newLayer(); spr:newCel(l, 1, Image(8,8), Point(0,0
 app.transaction("f", function() for i = 1, 194 do spr:newFrame(1) end end); X.runDeferred(); X.animWrite(X.animData(), "x")
 P.close(); spr:deleteFrame(3)
 local t0 = os.clock(); open(spr); print(string.format("     200 frames x 6 layers: %.0f ms", (os.clock()-t0)*1000)); check(os.clock()-t0 < 1.5, "slow")
+do -- a key past the end of the timeline never lands on top of another
+  local data = { objs = { a = { { f = 1 }, { f = 3, n = "moved" }, { f = 5, n = "past" } }, b = { { f = 5, n = "past" }, { f = 6 } } } }
+  T.X.moveKeysAlong(data, { [1] = 1, [2] = 2, [3] = 5, [4] = false })
+  local l = data.objs.a
+  assert(#l == 2 and l[2].f == 5 and l[2].n == "moved" and #data.objs.b == 2, "one key per frame")
+end
 print("ALL DONE")

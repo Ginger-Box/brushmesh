@@ -239,12 +239,19 @@ return function(X)
   function X.moveKeysAlong(data, map)
     local moved = false
     for uid, keys in pairs(data.objs) do
-      local list = {}
+      local list, at = {}, {}
       for _, k in ipairs(keys) do
         local f = map[k.f]
-        if f == nil then f = k.f end
+        local known = f ~= nil
+        if f == nil then f = k.f end   -- (a key past the last frame)
         if f ~= k.f then moved = true end
-        if f then k.f = f; list[#list+1] = k end
+        -- never two keys on one frame: the one whose frame is known wins
+        if f and not at[f] then
+          k.f = f; list[#list+1] = k; at[f] = { #list, known }
+        elseif f then
+          moved = true
+          if known and not at[f][2] then k.f = f; list[at[f][1]] = k; at[f][2] = true end
+        end
       end
       table.sort(list, function(a, b) return a.f < b.f end)
       data.objs[uid] = #list > 0 and list or nil
