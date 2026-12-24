@@ -162,7 +162,7 @@ for _, how in ipairs({ "all", "fresh", "tight" }) do
   local ok, m = sameLooks(was, looks()); check(ok, "repack " .. how .. ": " .. m .. ", " .. spr.width .. "x" .. spr.height); agree(how)
 end
 layered(64, 48); do
-  local was = looks(1); T.add("sphere"); S.adjust = nil; paint(); noErr("grow"); check(spr.width * spr.height > 64 * 48, "canvas grew to " .. spr.width .. "x" .. spr.height)
+  local was = looks(1); for _ = 1, 3 do T.add("sphere") end; S.adjust = nil; paint(); noErr("grow"); check(spr.width * spr.height > 64 * 48, "canvas grew to " .. spr.width .. "x" .. spr.height)
   local ok, m = sameLooks(was, looks(1)); check(ok, "growth: " .. m); agree("growth") end
 -- UV editor: turn, flip and move all pieces
 layered(128, 128); do

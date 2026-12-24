@@ -864,7 +864,7 @@ return function(X)
   X.menuAdd("layeropacity", function()
     local items = {}
     for _, p in ipairs({ 100, 75, 50, 25 }) do
-      items[#items+1] = { text = "Opacity " .. p .. "%", action = function() X.setLayerOpacity(floor(p * 2.55 + 0.5)) end,
+      items[#items+1] = { text = "Opacity " .. p .. "%", tip = "How strongly this paint layer covers what lies below it.", action = function() X.setLayerOpacity(floor(p * 2.55 + 0.5)) end,
         check = function()
           local S = st8()
           local l = S.active and X.activePaintLayer(S.active)

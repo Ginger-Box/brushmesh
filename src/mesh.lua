@@ -2572,6 +2572,19 @@ local VARIANTS = {
   { wide = 0.7, turn = true, cut = 0.8, order = "side", pen = 0.22 },
 }
 
+-- Before the texture grows: ways to squeeze new pieces into the gaps between
+-- the old ones, every island for itself and cut shorter from step to step
+local GAPS = {
+  { turn = true, order = "side" }, { turn = true, order = "area" }, { turn = true, order = "height" },
+  { rows = true, wide = 0.7, flip = true, turn = true, order = "side" },
+  { turn = true, cut = 1.1, order = "side" }, { turn = true, cut = 0.8, order = "area" },
+  { turn = true, cut = 0.6, order = "side" }, { turn = true, cut = 0.6, order = "area" },
+  -- (these take shapes apart that the Islands style wants in one piece)
+  { turn = true, cut = 0.4, order = "side", apart = true }, { turn = true, cut = 0.4, order = "area", apart = true },
+  { turn = true, cut = 0.25, order = "side", apart = true }, { turn = true, cut = 0.25, order = "area", apart = true },
+  { turn = true, cut = 0, order = "side", apart = true }, { turn = true, cut = 0, order = "area", apart = true },
+}
+
 local DENSE_FIRST = { 1, 2, 7, 11, 9, 12, 14, 3, 4, 5, 6, 8, 10, 13, 15, 16, 17 }
 
 -- Sorts the faces into those that stay and those that need a spot, and returns
@@ -2725,7 +2738,7 @@ local function newJob(mesh, inW, inH, gap, mode, opts)
     local side = math.sqrt(job.area) * 1.05
     local width = V.wide and math.max(4, floor(side * V.wide)) or w
     width = math.min(width, math.ceil(side * 4), w)
-    if V.cut then maxSize = math.max(8, floor(side * V.cut)) end
+    if V.cut then maxSize = V.cut == 0 and 1 or math.max(8, floor(side * V.cut)) end
     local pieces = {}
     for _, o in ipairs(order) do
       local islands = islandsFor(o, width, maxSize or 2048)
@@ -2878,7 +2891,7 @@ function M.unwrap(mesh, texW, texH, gap, mode, opts)
   if job.nTodo == 0 then return true, { placed = 0, failed = 0, placedFaces = {}, remap = {}, moves = {} } end
   local function score(out)
     local w, h = math.max(out.w, job.keepW), math.max(out.h, job.keepH)
-    return w * h + 0.2 * math.max(w, h) ^ 2 + 0.05 * w * out.sumY / job.nTodo
+    return w * h + 0.05 * math.max(w, h) ^ 2 + 0.2 * w * out.sumY / job.nTodo
   end
   local deadline = os.clock() + (opts.budget or 0.012)
   local best
@@ -2887,6 +2900,19 @@ function M.unwrap(mesh, texW, texH, gap, mode, opts)
     -- bands longer than the texture are cut
     if not best and not opts.canGrow then best = bestLayout(job, texW, texH, opts, score, nil, deadline, math.max(texW, texH)) end
     if not best and not opts.canGrow then best = bestLayout(job, texW, texH, opts, score, nil, deadline, math.min(texW, texH)) end
+  end
+  -- a bigger texture is rarely wanted: look into every gap first
+  if not best and opts.canGrow and job.area <= texW * texH * 0.97 then
+    local limit = os.clock() + (opts.squeeze or 0.05)
+    local seed, i = 4711, 0
+    local function shake(n) seed = (seed * 1103515245 + 12345) % 2147483648; return (seed >> 8) % n + 1 end
+    while not best and os.clock() < limit and i < 200 do
+      i = i + 1
+      local V = GAPS[(i - 1) % #GAPS + 1]
+      if not (V.apart and opts.style == "islands") then
+        best = job.pack(texW, texH, V, nil, nil, i > #GAPS and shake or nil)
+      end
+    end
   end
   if not best then
     return false, { placed = 0, failed = job.nTodo, placedFaces = {}, remap = {}, moves = {}, job = job }
@@ -2926,7 +2952,7 @@ function M.unwrapSized(mesh, minW, minH, step, gap, mode, opts)
     for j in ipairs(order) do tries[#tries+1] = { i, j, (i - 1) * 2 + j } end
   end
   table.sort(tries, function(a, b) if a[3] ~= b[3] then return a[3] < b[3] end return a[1] < b[1] end)
-  local deadline = os.clock() + (opts.budget or 0.01)
+  local deadline = os.clock() + (opts.budget or 0.03)
   local best
   for _, t in ipairs(tries) do
     if best and os.clock() > deadline then break end
@@ -5261,6 +5287,10 @@ function M.parseOBJ(text)
   local objects = {}
   local cur
   local mtllib
+  local function num(x)
+    x = tonumber(x) or 0
+    return x == x and math.abs(x) < 1e7 and x or 0
+  end
   local function begin(name)
     cur = { name = name, faces = {} }
     objects[#objects+1] = cur
@@ -5270,14 +5300,14 @@ function M.parseOBJ(text)
     local tag, rest = line:match("^%s*(%S+)%s*(.*)$")
     if tag == "v" then
       local x, y, z = rest:match("^(%S+)%s+(%S+)%s+(%S+)")
-      V[#V+1] = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 }
+      V[#V+1] = { num(x), num(y), num(z) }
     elseif tag == "vt" then
       local u, v = rest:match("^(%S+)%s*(%S*)")
-      VT[#VT+1] = { tonumber(u) or 0, tonumber(v) or 0 }
+      VT[#VT+1] = { num(u), num(v) }
     elseif tag == "o" or (tag == "g" and (not cur or #cur.faces > 0)) then
       begin(rest ~= "" and rest or "Object")
     elseif tag == "mtllib" then
-      mtllib = rest
+      mtllib = rest:gsub("%s+$", "")
     elseif tag == "f" then
       if not cur then begin("Object") end
       local fv, fuv, okUV = {}, {}, true
@@ -5329,7 +5359,8 @@ function M.addOBJ(mesh, parsed, opts)
   end
   local off = { 0, 0, 0 }
   if opts.floor and mn[1] < math.huge then
-    off = { -(mn[1] + mx[1]) / 2 + (opts.x or 0), -mn[2], -(mn[3] + mx[3]) / 2 }
+    -- (opts.x = where its left side goes; else it stands in the middle)
+    off = { opts.x and opts.x - mn[1] or -(mn[1] + mx[1]) / 2, -mn[2], -(mn[3] + mx[3]) / 2 }
   end
   local ids = {}
   for _, o in ipairs(parsed.objects) do

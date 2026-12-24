@@ -1245,7 +1245,6 @@ X.FIND_WORDS["From a Sprite"] = X.FIND_WORDS["Make 3D from"]
 X.FIND_WORDS["Character"] = "ready model person human humanoid player"
 X.FIND_WORDS["Animal"] = "ready model dog cat horse"
 for _, n in ipairs({ "Tree", "House", "Sword", "Chest", "Car", "Potion" }) do X.FIND_WORDS[n] = "ready model" end
-table.insert(X.HELP.object, { "Shift+A", "add a shape at the mouse; Enter = the last one again" })
 
 -------------------------------------------------------------------------------
 -- the empty page and the first steps
@@ -1286,7 +1285,7 @@ X.STEPS = {
   { "paint", "Paint right on the model (Ctrl+Tab)", function() E.setMode("paint") end },
   { "add", "Add a shape (Shift+A)", function() if E.S().mode ~= "object" then E.setMode("object") end; X.addMenuAtMouse() end },
   { "edit", "Change its form in Edit Mode (Tab)", function() E.setMode("edit") end },
-  { "render", "Turn it into game sprites (F12)", function() X.renderSprites() end },
+  { "render", "Turn it into game sprites (" .. X.K.render .. ")", function() X.renderSprites() end },
   { "find", "Looking for something? " .. X.K.find .. " finds any command", function() X.openFind() end },
 }
 

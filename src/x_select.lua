@@ -776,6 +776,7 @@ end
 function X.selectAllPixels()
   local s = S()
   if readSel().cells then done(nil); return end
+  if #s.mesh.faces == 0 then E.say("The model is empty: add a shape first"); return end
   local all, hid = {}, E.hiddenSet()
   for fi, f in ipairs(s.mesh.faces) do if f.uv and not hid[f.o] then all[fi] = true end end
   done(cellsOf(all))
@@ -783,6 +784,7 @@ end
 
 function X.invertPixels()
   local s = S()
+  if #s.mesh.faces == 0 then E.say("The model is empty: add a shape first"); return end
   local sel, out, hid = readSel().cells or {}, {}, E.hiddenSet()
   for fi, f in ipairs(s.mesh.faces) do
     if f.uv and not hid[f.o] then for k in pairs(X.faceCells(fi)) do if not sel[k] then out[k] = true end end end
@@ -803,6 +805,7 @@ end
 -- one of Aseprite's color commands on every layer with selected pixels
 function X.runOnSelection(name, params)
   local s = S()
+  if #s.mesh.faces == 0 then E.say("The model is empty: add a shape first"); return end
   local layers, seen = {}, {}
   for fi in pairs(X.selFaces()) do
     local o = s.mesh.faces[fi].o

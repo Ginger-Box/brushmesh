@@ -10,6 +10,7 @@ end
 local function export(name, o)
   local d = { ok = true, fmt = "glTF (one file, texture inside)", path = H.OUT .. "/" .. name, unit = "16", hidden = false, anim = true, pose = true }
   for k, v in pairs(o or {}) do d[k] = v end
+  os.remove(d.path .. ".gltf")   -- (it would ask before replacing it)
   NEXT_DATA = d; T.export()
   return H.OUT .. "/" .. name .. ".gltf"
 end
@@ -36,13 +37,28 @@ H.character(); H.rig()
 run(export("g_rest"))
 H.walk()
 H.select("Head"); H.frame(3); H.key("KeyI"); H.op { kind = "scale", s = {1.5,1.5,1.5} }; H.op { kind = "rotate", axis = {0,1,0}, ang = 1 }
-run(export("g_walk"), expect("g_walk", { { "Animation", 1, 8 } }))
+run(export("g_walk"), expect("g_walk", { { "Animation-loop", 1, 8 } }))
 app.transaction("tags", function() H.spr:newTag(1, 4).name = "walk"; H.spr:newTag(5, 8).name = "att\"ack\\" end)
 T.siteChange(); H.paint()
-run(export("g_tags"), expect("g_tags", { { "walk", 1, 4 }, { 'att"ack\\', 5, 8 } }))
+run(export("g_tags"), expect("g_tags", { { "walk-loop", 1, 4 }, { 'att"ack\\-loop', 5, 8 } }))
 X.setInterp("step"); run(export("g_step")); X.setInterp("smooth"); run(export("g_smooth"))
 -- a hidden parent: its node stays, so the rest does not fall off
 S.mesh.objects[H.obj("Body")].hidden = true; T.layerMap()[S.mesh.objects[H.obj("Body")].uid].isVisible = false
 T.siteChange(); H.paint()
-run(export("g_hidden"), expect("g_hidden", { { "walk", 1, 4 } }))
+run(export("g_hidden"), expect("g_hidden", { { "walk-loop", 1, 4 } }))
+-- names: a tag that says loop already, two tags with one name, a tag without a name
+app.transaction("tags", function()
+  while #H.spr.tags > 0 do H.spr:deleteTag(H.spr.tags[1]) end
+  H.spr:newTag(1, 2).name = "RunLoop"; H.spr:newTag(3, 4).name = "a"; H.spr:newTag(5, 6).name = "a"; H.spr:newTag(7, 8).name = ""
+end)
+T.siteChange()
+local got = {}; for _, c in ipairs(X.gltfAnim().clips) do got[#got+1] = c.name end
+check(table.concat(got, "|") == "RunLoop|a-loop|a 2-loop|Animation-loop", "clip names: " .. table.concat(got, "|"))
+S.mesh.objects[H.obj("Body")].hidden = false; T.layerMap()[S.mesh.objects[H.obj("Body")].uid].isVisible = true
+T.siteChange(); H.paint(); H.frame(1)
+-- the same model as OBJ on this frame, for blender_import.py
+for _, e in ipairs({ "obj", "mtl", "png" }) do os.remove(H.OUT .. "/g_obj." .. e) end
+NEXT_DATA = { ok = true, fmt = X.EXPORT[2], path = H.OUT .. "/g_obj.obj", unit = "16", hidden = false, pose = true }; T.export()
+local mtl = io.open(H.OUT .. "/g_obj.mtl"):read("a")
+check(mtl:find("map_Kd g_obj.png", 1, true) and app.fs.isFile(H.OUT .. "/g_obj.png"), "OBJ: texture next to the file")
 print("ALL DONE")

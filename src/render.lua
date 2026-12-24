@@ -1167,6 +1167,7 @@ end
 -- samples that vote for one painted color, so edges sit where the shape
 -- covers half a pixel and textures don't sparkle when scaled down.
 -------------------------------------------------------------------------------
+local huge = math.huge
 local BAYER4 = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 }
 local BAYER2 = { 0, 2, 3, 1 }
 local CORNERS = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } }
@@ -1393,6 +1394,7 @@ local function bakeTri(G, a, b, c, fi, tex, clampR)
   local ds = smooth and d0x * sA + d1x * sB + d2x * sC or 0
   local depth, face, color, shade = G.depth, G.face, G.color, G.shade
   local pix, tw = hasUV and tex.pix, hasUV and tex.w
+  local row0, row1 = G.row0, G.row1
   for y = y0, y1 do
     local py = y + 0.5
     -- weights at x = 0, then the span where all three are inside
@@ -1405,6 +1407,8 @@ local function bakeTri(G, a, b, c, fi, tex, clampR)
     if d2x > 0 then lo = max(lo, -w2 / d2x) elseif d2x < 0 then hi = min(hi, -w2 / d2x) elseif w2 < 0 then hi = -1 end
     local xs, xe = ceil(lo - 0.5), min(W - 1, ceil(hi - 0.5) - 1)
     if xs <= xe then
+      if xs < row0[y] then row0[y] = xs end
+      if xe > row1[y] then row1[y] = xe end
       local px = xs + 0.5
       w0, w1, w2 = w0 + d0x * px, w1 + d1x * px, w2 + d2x * px
       local z = w0 * zA + w1 * zB + w2 * zC
@@ -1416,7 +1420,7 @@ local function bakeTri(G, a, b, c, fi, tex, clampR)
           local p = 0xffa096aa          -- no UVs: neutral grey
           if hasUV then
             -- never past the face's own pixels (neighbours on the texture)
-            local tx, ty = floor(u), floor(v)
+            local tx, ty = u // 1, v // 1
             if tx < u0 then tx = u0 elseif tx > u1 then tx = u1 end
             if ty < v0 then ty = v0 elseif ty > v1 then ty = v1 end
             p = pix[ty * tw + tx + 1] or 0
@@ -1433,7 +1437,8 @@ local function bakeTri(G, a, b, c, fi, tex, clampR)
 end
 
 --[[
-  Draws one sprite frame; returns pixels (list, 0 = empty) and its box.
+  Draws one sprite frame; returns pixels (list, false = empty; the next call
+  reuses it) and their box.
   st: mesh, MeshLib, hidden, texOf(oi) -> { w, h, pix }
   V:  r, u, f (view axes), k = pixels per unit, ox, oy = where the world
       origin lands, w, h = size in pixels
@@ -1447,13 +1452,39 @@ function R.bakeFrame(st, V, o)
   local ss, w, h = o.ss or 4, V.w, V.h
   local G = o.buffer
   if not G or G.w ~= w * ss or G.h ~= h * ss then
-    G = { w = w * ss, h = h * ss, depth = {}, face = {}, tplD = {}, tplF = {} }
-    for i = 1, G.w * G.h do G.tplD[i] = math.huge; G.tplF[i] = 0 end
+    G = { w = w * ss, h = h * ss, pw = w, depth = {}, face = {}, color = {}, shade = {}, row0 = {}, row1 = {},
+      base = {}, pf = {}, sh = {}, soft = {}, cov = {}, mark = {}, c = {}, px0 = {}, px1 = {} }
+    local depth, face, color, shade = G.depth, G.face, G.color, G.shade
+    for i = 1, G.w * G.h do depth[i] = huge; face[i] = 0; color[i] = 0; shade[i] = false end
+    local base, pf, sh, soft, cov, mark, c = G.base, G.pf, G.sh, G.soft, G.cov, G.mark, G.c
+    for i = 1, w * h do base[i] = false; pf[i] = false; sh[i] = 1; soft[i] = false; cov[i] = 0; mark[i] = false; c[i] = false end
+    for y = 0, G.h - 1 do G.row0[y] = huge; G.row1[y] = -1 end
+    for y = -1, h do G.px0[y] = huge; G.px1[y] = -1 end
     o.buffer = G
   end
-  table.move(G.tplD, 1, G.w * G.h, 1, G.depth)
-  table.move(G.tplF, 1, G.w * G.h, 1, G.face)
-  G.color, G.shade = {}, {}
+  -- only what the last frame touched is wiped (color and shade are read
+  -- where there is a face, so they can stay)
+  do
+    local depth, face, row0, row1 = G.depth, G.face, G.row0, G.row1
+    for y = 0, G.h - 1 do
+      if row1[y] >= 0 then
+        for i = y * G.w + row0[y] + 1, y * G.w + row1[y] + 1 do depth[i] = huge; face[i] = 0 end
+        row0[y] = huge; row1[y] = -1
+      end
+    end
+    local base, pf, soft, cov, mark, c = G.base, G.pf, G.soft, G.cov, G.mark, G.c
+    for y = 0, h - 1 do
+      if G.px1[y] >= 0 then
+        -- (an outline goes one further)
+        for i = y * w + max(0, G.px0[y] - 1) + 1, y * w + min(w - 1, G.px1[y] + 1) + 1 do
+          base[i] = false; pf[i] = false; soft[i] = false; cov[i] = 0; mark[i] = false; c[i] = false
+        end
+        G.px0[y] = huge; G.px1[y] = -1
+      end
+    end
+    for i in pairs(G.extra or {}) do c[i] = false end
+    G.extra = {}
+  end
 
   local vr, vu, vf, ks = V.r, V.u, V.f, V.k * ss
   local P = {}
@@ -1530,7 +1561,7 @@ function R.bakeFrame(st, V, o)
 
   ----- samples -> pixels
   local GW, gface, gcolor, gshade = G.w, G.face, G.color, G.shade
-  local base, sh, pf, soft, cov = {}, {}, {}, {}, {}
+  local base, sh, pf, soft, cov = G.base, G.sh, G.pf, G.soft, G.cov
   local need = ss * ss / 2
   local weak = {}              -- details that lost the vote: { color, samples, x }
   local Lof = o.Lof or {}
@@ -1604,56 +1635,101 @@ function R.bakeFrame(st, V, o)
     if y < y0 then y0 = y end
     if y > y1 then y1 = y end
   end
-  for y = 0, h - 1 do
-    for x = 0, w - 1 do
-      local n, first = 0, y * ss * GW + x * ss
-      local f0, c0 = gface[first + 1], gcolor[first + 1]
-      local one = f0 ~= 0 and not gshade[first + 1]     -- one face, one color
-      for yy = 0, ss - 1 do
-        local r = first + yy * GW
-        for s = r + 1, r + ss do
-          local fi = gface[s]
-          if fi ~= 0 then n = n + 1 end
-          if one and (fi ~= f0 or gcolor[s] ~= c0) then one = false end
-        end
-      end
-      local i = y * w + x + 1
-      cov[i] = n
-      if one then
-        base[i], pf[i], sh[i] = c0 | 0xff000000, f0, fshade[f0]
-        if x < x0 then x0 = x end
-        if x > x1 then x1 = x end
-        if y < y0 then y0 = y end
-        if y > y1 then y1 = y end
-      elseif n >= need then resolve(x, y, i) end
-    end
-  end
   -- parts thinner than a pixel: keep the pixels along their middle, so a
   -- blade stays one line instead of falling apart
-  local thin = {}
+  local thin, few = {}, need * 0.35
+  local row0, row1, px0, px1 = G.row0, G.row1, G.px0, G.px1
   for y = 0, h - 1 do
-    for x = 0, w - 1 do
-      local i = y * w + x + 1
-      local n = cov[i]
-      if n < need and n >= need * 0.35 then
-        local l, r = x > 0 and cov[i - 1] or 0, x < w - 1 and cov[i + 1] or 0
-        local u, d = y > 0 and cov[i - w] or 0, y < h - 1 and cov[i + w] or 0
-        if (l < need and r < need and n > l and n >= r and l + n + r >= need * 0.7 and u + d > 0 and u < need * 2 and d < need * 2 and l + r <= n)
-          or (u < need and d < need and n > u and n >= d and u + n + d >= need * 0.7 and l + r > 0 and u + d <= n) then
-          thin[#thin+1] = { x, y, i }
+    local r0, r1 = huge, -1
+    for yy = y * ss, y * ss + ss - 1 do
+      if row0[yy] < r0 then r0 = row0[yy] end
+      if row1[yy] > r1 then r1 = row1[yy] end
+    end
+    if r1 >= 0 then
+      r0, r1 = r0 // ss, r1 // ss
+      px0[y], px1[y] = r0, r1
+      for x = r0, r1 do
+        local first = y * ss * GW + x * ss
+        local s1 = first + 1
+        local f0, c0 = gface[s1], gcolor[s1]
+        local n = 0
+        local one = f0 ~= 0                    -- one face, one color
+        if ss == 2 then
+          local s3 = s1 + GW
+          local fb, fc, fd = gface[s1 + 1], gface[s3], gface[s3 + 1]
+          if one and fb == f0 and fc == f0 and fd == f0 then
+            n = 4
+            one = gcolor[s1 + 1] == c0 and gcolor[s3] == c0 and gcolor[s3 + 1] == c0
+          else
+            one = false
+            n = (f0 ~= 0 and 1 or 0) + (fb ~= 0 and 1 or 0) + (fc ~= 0 and 1 or 0) + (fd ~= 0 and 1 or 0)
+          end
+        else
+          for yy = 0, ss - 1 do
+            local r = first + yy * GW
+            for s = r + 1, r + ss do
+              local fi = gface[s]
+              if fi ~= 0 then n = n + 1 end
+              if one and (fi ~= f0 or gcolor[s] ~= c0) then one = false end
+            end
+          end
         end
+        if n > 0 then
+          local i = y * w + x + 1
+          cov[i] = n
+          if one then
+            base[i], pf[i] = c0 | 0xff000000, f0
+            if rounded[f0] then
+              local sum = 0
+              for yy = 0, ss - 1 do
+                local r = first + yy * GW
+                for s = r + 1, r + ss do sum = sum + gshade[s] end
+              end
+              sh[i] = sum / n; soft[i] = true
+            else sh[i] = fshade[f0] end
+            if x < x0 then x0 = x end
+            if x > x1 then x1 = x end
+            if y < y0 then y0 = y end
+            if y > y1 then y1 = y end
+          elseif n >= need then resolve(x, y, i)
+          elseif n >= few then thin[#thin+1] = { x, y, i } end
+        end
+      end
+    end
+  end
+  do
+    local all = thin
+    thin = {}
+    for _, t in ipairs(all) do
+      local x, y, i = t[1], t[2], t[3]
+      local n = cov[i]
+      local l, r = x > 0 and cov[i - 1] or 0, x < w - 1 and cov[i + 1] or 0
+      local u, d = y > 0 and cov[i - w] or 0, y < h - 1 and cov[i + w] or 0
+      if (l < need and r < need and n > l and n >= r and l + n + r >= need * 0.7 and u + d > 0 and u < need * 2 and d < need * 2 and l + r <= n)
+        or (u < need and d < need and n > u and n >= d and u + n + d >= need * 0.7 and l + r > 0 and u + d <= n) then
+        thin[#thin+1] = t
       end
     end
   end
   for _, t in ipairs(thin) do resolve(t[1], t[2], t[3]) end
   if x1 < 0 then return nil end
-  local function filled(x, y) return x >= 0 and y >= 0 and x < w and y < h and base[y * w + x + 1] ~= nil end
+  local function filled(x, y) return x >= 0 and y >= 0 and x < w and y < h and base[y * w + x + 1] ~= false end
   -- a detail split between neighbours (an eye on the border of 2 or 4
   -- pixels) goes to the one that has most of it, instead of vanishing
   local keep = {}
-  for y = y0 - 1, y1 do
-    for x = x0 - 1, x1 do
-      for _, at in ipairs(next(weak) and CORNERS or {}) do
+  local spots, seen = {}, {}         -- the 2x2 blocks with such a detail, in reading order
+  for i, e in pairs(weak) do
+    local wx, wy = e[3], (i - 1) // w
+    for yy = wy - 1, wy do for xx = wx - 1, wx do
+      local key = (yy + 1) * (w + 2) + xx + 1
+      if not seen[key] and xx >= x0 - 1 and yy >= y0 - 1 and xx <= x1 and yy <= y1 then seen[key] = true; spots[#spots+1] = key end
+    end end
+  end
+  table.sort(spots)
+  for _, key in ipairs(spots) do
+    local x, y = key % (w + 2) - 1, key // (w + 2) - 1
+    do
+      for _, at in ipairs(CORNERS) do
         local e = weak[(y + at[2]) * w + x + at[1] + 1]
         if e and e[3] == x + at[1] then
           local c, sum, best, bn = e[1], 0, nil, 0
@@ -1690,9 +1766,9 @@ function R.bakeFrame(st, V, o)
     end
     local drop = {}
     for y = y0, y1 do
-      for x = x0, x1 do
+      for x = max(x0, px0[y]), min(x1, px1[y]) do
         local i = y * w + x + 1
-        if base[i] then
+        if base[i] and not (x > 0 and x < w - 1 and base[i - 1] and base[i + 1]) then
           local nb = sides(x, y)
           if nb == 0 then drop[#drop+1] = i
           elseif nb == 1 then
@@ -1704,7 +1780,7 @@ function R.bakeFrame(st, V, o)
         end
       end
     end
-    for _, i in ipairs(drop) do base[i] = nil end
+    for _, i in ipairs(drop) do base[i] = false end
   end
   local match = o.match
   local function darker(p, k)
@@ -1712,16 +1788,16 @@ function R.bakeFrame(st, V, o)
     -- darker and a bit cooler, the usual pixel-art shadow shift
     return pack(floor(r * k * 0.92), floor(g * k * 0.96), min(255, floor(b * k + 12)))
   end
-  local mark = {}
+  local mark = G.mark
   if o.lines then
     -- where a part passes in front of another, the pixel behind gets darker.
     -- Both surfaces are continued across the border first, so slopes and
     -- corners don't count as a jump
     for y = y0, y1 do
-      for x = x0, x1 do
+      for x = max(x0, px0[y]), min(x1, px1[y]) do
         local i = y * w + x + 1
         local fi = base[i] and pf[i]
-        if fi then
+        if fi and (pf[i - 1] ~= fi or pf[i + 1] ~= fi or pf[i - w] ~= fi or pf[i + w] ~= fi) then
           local A = plane[fi]
           local zi = A[1] + A[2] * (x + 0.5) + A[3] * (y + 0.5)
           for d = 1, 4 do
@@ -1743,16 +1819,18 @@ function R.bakeFrame(st, V, o)
     end
   end
   ----- colors
-  local c = {}
+  local c = G.c
+  local lastP, lastK, lastM
   local dither = match and o.dither or 0
   for y = y0, y1 do
-    for x = x0, x1 do
+    for x = max(x0, px0[y]), min(x1, px1[y]) do
       local i = y * w + x + 1
       local p = base[i]
       if p then
         local k = sh[i] * (mark[i] and 0.6 or 1)
         if match then
-          local m = match(p, k)
+          local m = lastM
+          if p ~= lastP or k ~= lastK then m = match(p, k); lastP, lastK, lastM = p, k, m end
           local col = m[1]
           if dither > 0 and soft[i] and m[3] > 0.28 and not mark[i] then
             -- a narrow band around the border between two tones; the pattern
@@ -1778,7 +1856,7 @@ function R.bakeFrame(st, V, o)
     -- a lone pixel of another tone (not of another paint) joins its neighbours
     local fix = {}
     for y = y0 + 1, y1 - 1 do
-      for x = x0 + 1, x1 - 1 do
+      for x = max(x0 + 1, px0[y]), min(x1 - 1, px1[y]) do
         local i = y * w + x + 1
         local me = c[i]
         if me and not mark[i] and not (dither > 0 and soft[i]) then
@@ -1807,8 +1885,17 @@ function R.bakeFrame(st, V, o)
     for y = max(0, y0 - 1), min(h - 1, y2 + 1) do
       for x = max(0, x0 - 1), min(w - 1, x2 + 1) do
         local i = y * w + x + 1
-        local here = base[i] ~= nil
-        if outside ~= here then
+        local here = base[i] ~= false
+        -- (a quick look: nothing next to an empty pixel, all around a full one)
+        local maybe
+        if outside then
+          maybe = not here and (base[i - 1] or base[i + 1] or base[i - w] or base[i + w]
+            or nd == 8 and (base[i - w - 1] or base[i - w + 1] or base[i + w - 1] or base[i + w + 1]))
+        else
+          maybe = here and (x == 0 or x == w - 1 or y == 0 or y == h - 1 or not (base[i - 1] and base[i + 1] and base[i - w] and base[i + w])
+            or nd == 8 and not (base[i - w - 1] and base[i - w + 1] and base[i + w - 1] and base[i + w + 1]))
+        end
+        if maybe then
           local best, bl
           for d = 1, nd do
             local xx, yy = x + R.DIRS8[d][1], y + R.DIRS8[d][2]
@@ -1827,7 +1914,8 @@ function R.bakeFrame(st, V, o)
         end
       end
     end
-    for k = 1, #put, 2 do c[put[k]] = put[k + 1] end
+    local extra = G.extra
+    for k = 1, #put, 2 do c[put[k]] = put[k + 1]; extra[put[k]] = true end
   end
   return c, x0, y0, x1, y1
 end

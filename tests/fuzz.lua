@@ -13,7 +13,9 @@ FakeDlg.__index = function(t,k)
 end
 FakeDlg.__newindex = function(t,k,v) end
 local handlers
+local repaints = 0
 Dialog = function(o) local dlg = setmetatable({}, FakeDlg)
+  rawset(dlg, "repaint", function() repaints = repaints + 1 end)
   rawset(dlg, "canvas", function(self, c) if c.id == "view" then handlers = c end return self end)
   return dlg end
 local timers = {}
@@ -25,6 +27,8 @@ local P = dofile(SRC.."panel.lua"); local prefs = {}; P.init(M,R,{preferences=pr
 P._flat = true
 local T = P._t(); local X = T.X
 local rnd = math.random
+local OUT = app.params.out or "/tmp"
+rawset(app, "alert", function() return 1 end)
 local canvas = Image(360, 280, ColorMode.RGB)
 local function paint() handlers.onpaint({context=canvas.context}) end
 local log
@@ -87,6 +91,29 @@ local ops = {
   { 4, function() local S = P._state(); if S.modal or S.slide or S.stroke or not S.mesh or not S.active then return end
       local n = rnd(7); note("paint layer", n)
       if n <= 3 then X.newPaintLayer() elseif n == 4 then X.mergePaintLayer() elseif n == 5 then X.deletePaintLayer() elseif n == 6 then X.setLayerOpacity(rnd(0, 255)) else X.shadeForMe() end end },
+  { 6, function() -- animation: keys, poses, loop, play
+      local S = P._state(); if S.modal or S.slide or S.drag or not S.mesh or S.mode ~= "object" then return end
+      local k = ({ "insertKey", "copyPose", "pastePose", "toggleLoop", "mirrorCycle", "togglePlay", "newFrame", "moveKeys", "step" })[rnd(9)]
+      note("anim", k)
+      if k == "moveKeys" then X.moveKeys(rnd(4), rnd(4)) elseif k == "step" then X.stepFrame(rnd(2) == 1 and 1 or -1)
+      elseif X[k] then X[k]() end end },
+  { 5, function() -- a stroke over the model
+      local S = P._state(); if S.modal or S.slide or S.drag or not S.mesh then return end
+      T.setMode("paint"); S.paintTool = ({ "draw", "draw", "erase", "fill", "line", "rect", "blur", "spray" })[rnd(8)]; note("paint", S.paintTool)
+      local e = E{x=rnd(120, 240),y=rnd(90, 200),button=MouseButton.LEFT}; handlers.onmousemove(e); handlers.onmousedown(e)
+      for _ = 1, 3 do e.x, e.y = e.x + rnd(-20, 20), e.y + rnd(-20, 20); handlers.onmousemove(e) end
+      if rnd(6) == 1 then note(" tab in stroke"); app.sprite = app.sprites[rnd(#app.sprites)] end
+      handlers.onmouseup(e) end },
+  { 2, function() -- drawing on the flat texture in Aseprite itself
+      local l = app.layer; if not l or not l.isImage then return end
+      note("2D stroke"); app.useTool{ tool="pencil", color=Color{r=rnd(255),g=9,b=9}, points={Point(rnd(40),rnd(40)),Point(rnd(40),rnd(40))} } end },
+  { 1, function() -- save, close the tab, open the file again
+      local s = app.sprite; note("save + reopen file"); local file = OUT .. "/fuzz_" .. SEED0 .. ".aseprite"
+      s:saveCopyAs(file); local before = flat(M.deserialize(s.properties("pixel3d").mesh)); local n = #app.sprites
+      if rnd(2) == 1 then note(" panel closed meanwhile"); P.close() end
+      s:close(); local s2 = app.open(file); app.sprite = s2; if not P.isOpen() then P.open() end
+      if flat(M.deserialize(s2.properties("pixel3d").mesh)) ~= before then error("the file lost the model") end end },
+  { 1, function() local s = app.sprite; note("reverse frames"); if #s.frames > 1 then app.range.frames = s.frames; app.command.ReverseFrames() end end },
   { 1, function() note("reopen"); P.close(); for _, t in ipairs(timers) do if t.on then error("leaked timer") end end; timers = {}; P.open() end },
 }
 local total = 0; for i, o in ipairs(ops) do if (","..(app.params.skip or "")..","):find(","..i..",") then o[1] = 0 end total = total + o[1] end
@@ -116,6 +143,8 @@ for seed = SEED0, SEED0 + SEEDS - 1 do
       if not S.page and (not S.sprite or #S.mesh.objects == 0) then S.mode = "object"; note("cube"); T.add("cube") end
       local r = rnd(total)
       for _, o in ipairs(ops) do r = r - o[1]; if r <= 0 then o[2](); break end end
+      if #app.sprites > 2 and not app.sprite.properties("pixel3d").mesh then note("(a snapshot: closed)"); app.sprite:close(); app.sprite = app.sprites[1] end
+      if not P.isOpen() then note("(closed by a click)"); P.open() end
       paint()
       S = P._state()
       if S.msgError then
@@ -123,11 +152,19 @@ for seed = SEED0, SEED0 + SEEDS - 1 do
         if m:find("attempt to") or m:find("bad arg") or m:find("internal") or m:find("deleted") or m:find("invalid") or m:find("expected") then error(m) end
       end
       if S.busy then error("busy stuck") end
-      if S.sprite ~= app.sprite and not (S.page and S.flatLink.spr == app.sprite) then error("wrong sprite") end
+      if S.sprite ~= app.sprite and app.sprite.properties("pixel3d").mesh and not (S.page and S.flatLink.spr == app.sprite) then error("wrong sprite") end
       if not S.modal and not S.slide and not (S.drag) and S.mesh then
         if S.afterCommit then error("stale afterCommit") end
         local p = S.sprite.properties("pixel3d")
         if S.rev ~= (p.rev or 0) then error("rev " .. S.rev .. " vs " .. tostring(p.rev)) end
+        for uid, keys in pairs(p.anim and p.anim.objs or {}) do
+          local last = 0
+          for _, k in ipairs(keys) do
+            if k.f <= last then error("keys out of order or doubled") end
+            last = k.f
+            for _, v in ipairs({ k.t[1], k.t[2], k.t[3], k.q[1], k.q[2], k.q[3], k.q[4], k.s[1], k.s[2], k.s[3] }) do if v ~= v or math.abs(v) == math.huge then error("NaN key") end end
+          end
+        end
         if flat(S.mesh) ~= flat(p.mesh and M.deserialize(p.mesh) or M.new()) then error("model in memory differs from the sprite") end
         for _, q in ipairs(S.mesh.verts) do for k = 1, 3 do if q[k] ~= q[k] or math.abs(q[k]) == math.huge then error("NaN vertex") end end end
         for _, f in ipairs(S.mesh.faces) do for _, vi in ipairs(f.v) do if not S.mesh.verts[vi] then error("face without vertex") end end end
@@ -146,6 +183,19 @@ for seed = SEED0, SEED0 + SEEDS - 1 do
   end)
   if ok then print("ok  seed " .. seed)
   else failed = failed + 1; print("FAIL seed " .. seed .. " step " .. #log .. ": " .. tostring(err)); print("     last: " .. table.concat(log, " | ", math.max(1, #log - 11))) end
+end
+-- nothing moves by itself: no repaint while nobody touches anything, and no
+-- timer is left when the panel is closed
+do
+  local S = P._state()
+  if S.playTimer then X.togglePlay() end
+  if S.modal then handlers.onkeydown{ code = "Escape", stopPropagation = function() end } end
+  for _ = 1, 5 do for _, t in ipairs(timers) do if t.on then t.ontick() end end; paint() end
+  repaints = 0
+  for _ = 1, 40 do for _, t in ipairs(timers) do if t.on then t.ontick() end end end
+  if repaints > 0 then failed = failed + 1; print("FAIL " .. repaints .. " repaints while idle") end
+  P.close()
+  for _, t in ipairs(timers) do if t.on then failed = failed + 1; print("FAIL a timer runs after closing, interval " .. tostring(t.interval)) end end
 end
 if failed > 0 then error(failed .. " seeds failed") end
 print("ALL DONE")

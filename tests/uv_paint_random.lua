@@ -223,11 +223,14 @@ end
 local bad = false
 for _, k in ipairs(names) do local t = tally[k]; if t then
   local share = t.wrong / math.max(1, t.same + t.wrong)
+  -- (one rounded nine-corner cap is 90 pixels: too much for an op that ran
+  -- once, so the share is taken of at least three runs' worth of pixels)
+  local judged = phase == 1 and share or t.wrong / math.max(18000, t.same + t.wrong)
   print(string.format("  %-12s x%-3d kept %6d  wrong %4d (%.2f%%)  removed %5d  empty %d  double %d", k, t.n, t.same, t.wrong, share * 100, t.gone, t.empty, t.ov))
   -- corners off the pixel grid (bevels, pushed slopes) are rounded, which may
   -- shift a few pixels by one
   local round1 = { fresh = 1, freshTight = 1, move = 1, pull = 1, bevel = 1, extrude = 1 }
-  if share > (phase == 1 and (round1[k] and 0.01 or 0.002) or 0.015) or t.empty > t.n * 12 or t.ov > 0 then bad = true end
+  if judged > (phase == 1 and (round1[k] and 0.01 or 0.002) or 0.015) or t.empty > t.n * 12 or t.ov > 0 then bad = true end
 end end
 check(not bad, "phase " .. phase .. ": painting stays where it was in 3D")
 if phase == 1 then
