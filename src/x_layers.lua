@@ -218,6 +218,7 @@ return function(X)
 
   -- "locked" or "hidden" when Aseprite would not paint on it either
   function X.layerClosed(l)
+    if not l then return nil end   -- (its layer was deleted: the next stroke makes a new one)
     local S = st8()
     local p = l
     while p and p ~= S.sprite do
@@ -391,6 +392,10 @@ return function(X)
       c.simple = #items == 0 or (alone(items) and items[1].layer == layer)
       st.comp[oi] = c
     end
+    -- (the row is read again even if the layer is back to what it was: undo)
+    local touched = S.texTouched
+    if not touched then touched = {}; S.texTouched = touched end
+    touched[ti // S.tex.w] = true
     if c.simple then tex.pix[ti + 1] = value; st.shown = true else c.dirty[ti] = true end
   end
 

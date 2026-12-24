@@ -16,7 +16,7 @@ local handlers
 local repaints = 0
 Dialog = function(o) local dlg = setmetatable({}, FakeDlg)
   rawset(dlg, "repaint", function() repaints = repaints + 1 end)
-  rawset(dlg, "canvas", function(self, c) if c.id == "view" then handlers = c end return self end)
+  rawset(dlg, "canvas", function(self, c) if c.id == "view" and c.onkeydown then handlers = c end return self end)
   return dlg end
 local timers = {}
 Timer = function(o) local t = { interval=o.interval, ontick=o.ontick }

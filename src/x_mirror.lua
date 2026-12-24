@@ -1311,7 +1311,10 @@ return function(X)
     local l = t and ownLayer(S.active)
     if not l then return end
     local stacks, base = X.layerStacks()
-    if l == base[S.mesh.objects[S.active].uid] then return info.twin, base[t.uid], l end
+    if l == base[S.mesh.objects[S.active].uid] then
+      if base[t.uid] then return info.twin, base[t.uid], l end
+      return
+    end
     for _, m in ipairs(stacks[t.uid] or {}) do
       if m ~= base[t.uid] and m.name == l.name then return info.twin, m, l end
     end
