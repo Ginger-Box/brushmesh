@@ -177,5 +177,10 @@ press("Escape"); press("Escape", true)
 T.setMode("paint")
 if press("KeyV") or press("KeyV", true) then fail("a key the panel has no use for in Paint should reach Aseprite") end
 if not press("Space") or not press("Space", true) then fail("Space reaches Aseprite") end
+-- how the view was set up is remembered
+S.grid, S.shading, S.gridStep, S.snap = not S.grid, not S.shading, 8, not S.snap
+local was = tostring(S.grid) .. tostring(S.shading) .. S.gridStep .. tostring(S.snap)
+P.close(); P.open(); S = P._state()
+if tostring(S.grid) .. tostring(S.shading) .. S.gridStep .. tostring(S.snap) ~= was then fail("view settings are forgotten") end
 if next(bad) then error("commands") end
 print("ALL DONE")

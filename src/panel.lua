@@ -6574,7 +6574,6 @@ X.HELP = {
     { "Ctrl + right drag", "zoom; so does the wheel, toward the mouse" },
     { "Space + drag", "turn the view with the left button (trackpads)" },
     { "Num 2 4 6 8", "turn in steps, Num 9 = from behind" },
-    { ". (period)", "bring the selection close" },
     { "` (under Esc)", "list of views at the mouse, no numpad needed" },
   },
   any = { title = "Everywhere",
@@ -6588,9 +6587,11 @@ X.HELP = {
   },
   object = { title = "Object Mode",
     { "Click", "select, Shift adds, drag = box" },
+    { "Shift+A", "add a cube" },
   },
   edit = { title = "Edit Mode",
     { "Click", "select, Shift adds, drag = box" },
+    { "Shift+A", "add a cube" },
     { "Alt+click", "whole loop" },
     { "Ctrl+Alt+click", "whole ring" },
     { "G R S then X Y Z", "along one axis; twice = normal, Shift = plane" },
@@ -6851,7 +6852,7 @@ function X.menuItems0(name)
       { text = "Array (repeat in a row)", action = function() X.opArray() end },
       { text = "Solidify (thickness)", action = function() X.opSolidify() end },
       { text = "Rename", key = X.K.rename, action = function() opRename() end },
-      { text = "Flip Normals", key = "N", action = opFlip },
+      { text = "Flip Normals (inside out)", key = "N", action = opFlip },
       "-",
       { text = "Hide", key = "H", action = function() opHide(false) end },
       { text = "Unhide All", key = "Alt+H", action = function() opHide(true) end },
@@ -6878,11 +6879,11 @@ function X.menuItems0(name)
       { text = "Duplicate", key = "Shift+D", action = opDuplicate },
       { text = "Merge at Center", key = "M", action = opMerge },
       { text = "Make Face", key = "F", action = opMakeFace },
-      { text = "Flip Normals", key = "N", action = opFlip },
+      { text = "Flip Normals (inside out)", key = "N", action = opFlip },
       { text = "Separate to New Object", key = "P", action = opSeparate },
       { text = "Set Pivot to Selection", action = function() X.setPivot("selection") end },
       "-",
-      { text = "Dissolve", key = "Ctrl+X", action = X.opDissolve },
+      { text = "Dissolve (keep the surface)", key = "Ctrl+X", action = X.opDissolve },
       { text = "Delete", key = "X", action = opDelete },
     }
   elseif name == "edge" then
@@ -6891,7 +6892,7 @@ function X.menuItems0(name)
       { text = "Edge Slide", key = "G G", action = function() if X.editReady("Edge Slide") then X.startSlide() end end },
       { text = "Loop Cut", key = "Ctrl+R", action = X.armLoopCut },
       { text = "Bevel Edges", key = "Ctrl+B", action = function() X.opBevel() end },
-      { text = "Dissolve", key = "Ctrl+X", action = X.opDissolve },
+      { text = "Dissolve (keep the surface)", key = "Ctrl+X", action = X.opDissolve },
       "-",
       { text = "Select Edge Loop", key = "Alt+click", action = function() X.selLoops() end },
       { text = "Select Edge Ring", key = "Ctrl+Alt+click", action = function() X.selLoops(true) end },
@@ -6911,7 +6912,7 @@ function X.menuItems0(name)
       { text = "Reset to Pixel-Perfect", key = "U", action = X.uvReset },
       { text = "Snap Corners to Pixels", action = X.uvSnap },
       { text = "Unwrap New Faces", action = function() opUnwrap("smart") end },
-      { text = "Unwrap Everything Again (islands)", action = function() opUnwrap("fresh") end },
+      { text = "Unwrap Everything Again", action = function() opUnwrap("fresh") end },
       { text = "Pack Tight (smallest texture)", action = function() opUnwrap("tight") end },
       "-",
       { text = "Fit View", key = "Home", action = X.uvFit },
@@ -6935,7 +6936,7 @@ function X.menuItems0(name)
   elseif name == "uv" then
     return {
       { text = "Unwrap New Faces", key = "U", action = function() opUnwrap("smart") end },
-      { text = "Unwrap Everything Again (islands)", action = function() opUnwrap("fresh") end },
+      { text = "Unwrap Everything Again", action = function() opUnwrap("fresh") end },
       { text = "Repack All", action = function() opUnwrap("all") end },
       { text = "Pack Tight (smallest texture)", action = function() opUnwrap("tight") end },
       "-",
@@ -7269,7 +7270,7 @@ end
 
 X.HINTS = {
   object = {
-    select = "Click selects, drag = box | Right click = menu | G R S move, rotate, scale | Tab = edit the shape | Shift+A add | " .. X.K.find .. " find",
+    select = "Click selects, drag = box | Right click = menu | G R S move, rotate, scale | Tab = edit the shape | Shift+A adds a cube | " .. X.K.find .. " find",
     move = "Drag moves the selection | X Y Z lock an axis | Ctrl = no snap | Right drag orbits",
     rotate = "Drag rotates the selection | X Y Z choose the axis | Ctrl = no snap | Right drag orbits",
     scale = "Drag scales the selection | X Y Z = one axis | Right drag orbits",
