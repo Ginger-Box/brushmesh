@@ -249,13 +249,35 @@ return function(X)
     if open == nil then
       local l = X.activePaintLayer(oi)
       local closed = l and X.layerClosed(l)
-      if closed and (st or tell) then
+      if closed and ((st and not st.ghost) or tell) then
         say("Layer \"" .. l.name .. "\" is " .. closed .. (closed == "hidden" and ": click its eye to paint on it" or ": unlock it to paint on it"), true)
       end
       open = not closed
       if st then st.open = st.open or {}; st.open[oi] = open end
     end
     return open
+  end
+
+  -- is a layer these texels { {x, y, face}, ... } live on closed? (says which)
+  function X.anyClosed(list)
+    local S, seen = st8(), {}
+    for _, p in ipairs(list or {}) do
+      local o = S.mesh.faces[p[3]].o
+      if seen[o] == nil then
+        seen[o] = true
+        if X.layerClosed(X.activePaintLayer(o)) then X.canPaint(p[3], true); return true end
+      end
+    end
+    return false
+  end
+
+  -- the reason a click was refused: a closed layer comes first
+  local note = X.maskNote
+  function X.maskNote(hit)
+    local l = hit and hit.face and X.activePaintLayer(st8().mesh.faces[hit.face].o)
+    if l and X.layerClosed(l) then
+      say("Layer \"" .. l.name .. "\" is " .. X.layerClosed(l) .. ": open it in the object list or the timeline to paint on it", true)
+    else note(hit) end
   end
 
   -----------------------------------------------------------------------------
@@ -396,6 +418,14 @@ return function(X)
         end
       end
     end
+  end
+
+  -- the color a tool changes: the active layer's own pixel, or where it is
+  -- empty the one that shows from the layers below
+  function X.paintedTexel(x, y, fi)
+    local v = X.getTexel(x, y, fi)
+    if v >> 24 > 0 then return v end
+    return X.seenTexel(x, y, fi)
   end
 
   -- the bucket compares what you see up to the active layer: on an empty

@@ -926,6 +926,7 @@ function F.apply(link, auto)
   if link.wroteRev ~= s.rev or link.wroteW ~= tw then link.wrote = {} end
   link.wroteRev, link.wroteW = s.rev, tw
   E.beginStroke()
+  s.stroke.raw = true   -- exactly the drawn colors, whatever the current tool does
   local changed, n, locked, skipped = {}, 0, {}, 0
   local free = {}
   local function open(fi)
@@ -946,7 +947,7 @@ function F.apply(link, auto)
   end
   for key, w in pairs(want) do
     if not open(w[4]) then -- (named below)
-    elseif not X.canPaint(w[4]) then skipped = skipped + 1
+    elseif not X.canTexel(w[4], w[1], w[2]) then skipped = skipped + 1
     else
       local old, before = X.getTexel(w[1], w[2], w[4]), link.wrote[key]
       if old >> 24 == 0 then old = 0 end
@@ -966,7 +967,7 @@ function F.apply(link, auto)
   elseif next(want) then text = "The model already looks like your drawing"
   elseif missed > 0 then text = "Nothing changed: what you drew is beside the model"
   else text = "Nothing was drawn, the model stays as it is" end
-  if skipped > 0 then text = text .. ". Only the selected faces took paint (M)" end
+  if skipped > 0 then text = text .. ". Only the selected part of the model took paint" end
   E.say(text, #locked > 0)
   return n > 0
 end
@@ -1565,7 +1566,7 @@ function X.sizeNow() return decalOn() and sizeText(S().decal) or S().brush end
 
 X.addTool("paint", { id = "picture", icon = {
     "###########", "#.........#", "#.......#.#", "#..#......#", "#.###.....#", "#####.#...#", "#########.#", "###########" },
-  tip = { "Picture", "P", "Puts a picture on the model like a sticker: a file, what you copied, or another open sprite. Good for eyes, faces and logos." },
+  tip = { "Picture", "T", "Puts a picture on the model like a sticker: a file, what you copied, or another open sprite. Good for eyes, faces and logos." },
   hint = "Click puts the picture there | [ ] size | R rotate | X flip | V from the view | Esc done",
   use = function() if S().decal then E.setTool("picture") else F.openPictures() end end,
   down = function(_, lx, ly)
@@ -1573,14 +1574,14 @@ X.addTool("paint", { id = "picture", icon = {
     if not s.decal then F.openPictures(); return end
     local h = E.pickAt(lx, ly)
     if h and h.tx then
-      if not X.canPaint(h.face) then X.maskNote() end
+      if not X.canPaint(h.face) then X.maskNote(h) end
       F.placePicture(h)
     end
   end }, "pick")
 
 X.addTool("paint", { id = "flatface", icon = {
     "########...", "#......#...", "#......#.##", "#......#.##", "#......###.", "#.....###..", "#....####..", "#....##.#..", "########..." },
-  tip = { "Draw a Surface Flat", "F", "Click a surface: it opens as a flat picture where every Aseprite tool works, and what you draw lands on the model. Faces selected in Edit Mode open together." },
+  tip = { "Draw a Surface Flat", "Shift+D", "Click a surface: it opens as a flat picture where every Aseprite tool works, and what you draw lands on the model. Faces selected in Edit Mode open together." },
   hint = "Click a surface to draw on it in 2D | Esc back to the pencil",
   down = function(_, lx, ly)
     local h = E.pickAt(lx, ly)
@@ -1657,7 +1658,7 @@ X.onOverlay(function(gc, vx, vy)
   E.button(gc, x + 4, y + 49, bw - 8, 15, { label = "Straight From the View", active = on("decalView", false),
     tip = { "Straight From the View", "V", "On = projected like a slide, good over many small faces. Off = a sticker that lies on the surface and bends over its edges." },
     action = function() prefs.decalView = not on("decalView", false) end })
-  E.button(gc, x + 4, y + 66, half, 15, { label = "Other...", tip = { "Other picture", "P" }, action = F.openPictures })
+  E.button(gc, x + 4, y + 66, half, 15, { label = "Other...", tip = { "Other picture", "T" }, action = F.openPictures })
   E.button(gc, x + 7 + half, y + 66, half, 15, { label = "Done", tip = { "Done", "Esc" }, action = function() s.paintTool = "draw" end })
 end)
 
@@ -1671,7 +1672,11 @@ end
 -------------------------------------------------------------------------------
 X.onKey(function(k, shift, ctrl, alt)
   local s = S()
-  if s.mode == "uvedit" or shift or ctrl or alt or s.page then return false end
+  if s.mode == "uvedit" or ctrl or alt or s.page then return false end
+  if shift then
+    if k == "d" and s.mode == "paint" then F.drawSurface(); return true end
+    return false
+  end
   if s.mode == "paint" and s.paintTool == "flatface" and k == "escape" then s.paintTool = "draw"; return true end
   if decalOn() then
     local d = s.decal
@@ -1682,8 +1687,7 @@ X.onKey(function(k, shift, ctrl, alt)
   end
   if k == "d" then F.drawView(); return true end
   if s.mode == "paint" then
-    if k == "f" then F.drawSurface(); return true
-    elseif k == "p" then F.openPictures(); return true end
+    if k == "t" then F.openPictures(); return true end
   end
   return false
 end)
@@ -1698,7 +1702,7 @@ X.menuAdd("mesh", { { text = "Draw Selected Faces Flat", action = function() F.d
 X.menuAdd("context", function()
   local s = S()
   if s.mode ~= "paint" then return {} end
-  return { VIEW, { text = "Draw This Surface Flat", key = "F", action = function() F.drawSurface() end },
+  return { VIEW, { text = "Draw This Surface Flat", key = "Shift+D", action = function() F.drawSurface() end },
     { text = "Put a Picture on the Model", sub = "picture" }, "-" }
 end, { before = "Smaller Brush" })
 X.menuAdd("picture", function() return F.pictureItems() end)

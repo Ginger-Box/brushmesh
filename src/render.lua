@@ -1230,6 +1230,7 @@ end
   color for that much light, the ramp neighbour it leans to, and how far
   (0..0.5, for dithering).
 ]]
+-- (also returns a function: color -> its ramp, dark to light, of { pix = color })
 function R.paletteMatcher(pal)
   local P = {}
   for i, c in ipairs(pal) do
@@ -1303,7 +1304,7 @@ function R.paletteMatcher(pal)
     hit = { A.pix, B.pix, t }
     cache[key] = hit
     return hit
-  end
+  end, function(p) return rampOf(nearestOf(p)) end
 end
 
 -- the same without a palette: every painted color gets a small ramp of its

@@ -102,7 +102,7 @@ local function item(t) for _, it in ipairs(T.menuItems("picture")) do if it ~= "
 item("Open: eye").action(); check(S.decal.w == 3 and S.decal.h == 2 and S.decal.name == "eye", "the selected part of another sprite")
 spr.selection:select(M.uvRect(S.mesh.faces[1]).x, M.uvRect(S.mesh.faces[1]).y, 4, 4); item("The Selected Part").action(); check(S.decal.w == 4 and S.decal.pix[1] == BASE, "a part of the texture"); spr.selection:deselect(); other:close()
 -- the brush, the click tool, the search
-key("KeyP"); check(S.menu and S.menu.name == "picture", "P: where from"); paint("menu"); key("Escape"); S.paintTool = "draw"
+key("KeyT"); check(S.menu and S.menu.name == "picture", "T: where from"); paint("menu"); key("Escape"); S.paintTool = "draw"
 local cmds = {}; for _, c in ipairs(X.commands()) do cmds[c.text] = c end
 for _, t in ipairs({ "Draw This View in 2D", "Draw a Surface Flat", "Draw Selected Faces Flat", "Picture from a File...", "Paint Through to the Back", "Close Finished Drawings" }) do check(cmds[t] and cmds[t].tip, "found by the search: " .. t) end
 local hits = X.findMatches(X.commands(), "decal"); check(#hits > 0, "search: decal"); check(#X.findMatches(X.commands(), "project") > 0, "search: project")
