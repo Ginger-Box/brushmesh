@@ -932,6 +932,10 @@ local function commitMesh(label, extra, unwrapMode, size)
     S.rev = (tonumber(p.rev) or 0) + 1
     p.mesh = M.serialize(S.mesh)
     p.rev = S.rev
+    -- a model animated before frames were remembered (see x_frames.lua)
+    if X.stampFrames and type(p.anim) == "table" and not p.anim.frames and X.hasAnim() then
+      local a = p.anim; a.frames = X.stampFrames(); p.anim = a
+    end
     if shrink then growCanvas(S.sprite, nw, nh) end
   end)
   S.busy = false
@@ -1042,7 +1046,7 @@ end
 -- following the active sprite
 -------------------------------------------------------------------------------
 local function detachSprite()
-  if S.sprite then X.fire("detach") end
+  if S.sprite then X.fire("detach"); if X.rememberFrames then X.rememberFrames(S) end end
   if S.sprite and S.spriteListener then
     pcall(function() S.sprite.events:off(S.spriteListener) end)
   end
@@ -1398,12 +1402,19 @@ function X.readAnim()
   return out
 end
 
+function X.nextFrameId(anim)
+  local fr = type(anim) == "table" and anim.frames
+  return type(fr) == "table" and tonumber(fr.next) or nil
+end
+
 -- (inside a transaction) saves the keys; true when a pivot had to be pinned
 function X.animStore(data)
   local objs = {}
   for uid, keys in pairs(data.objs) do if #keys > 0 then objs[uid] = keys end end
-  S.sprite.properties(KEY).anim = { smooth = data.smooth == true, step = data.step == true, loop = data.loop == true,
-    stamp = data.stamp, objs = objs }
+  local p = S.sprite.properties(KEY)
+  local kept = X.stampFrames and next(objs) and X.stampFrames(X.nextFrameId(p.anim)) or nil
+  p.anim = { smooth = data.smooth == true, step = data.step == true, loop = data.loop == true,
+    stamp = data.stamp, objs = objs, frames = kept }
   S.animCache = nil
   return X.freezePivots(data)
 end
@@ -2168,19 +2179,7 @@ function X.followFrames()
   S.pendingFrames = nil
   if not map or app.sprite ~= S.sprite then return end
   local data = X.animData()
-  local moved = false
-  for uid, keys in pairs(data.objs) do
-    local list = {}
-    for _, k in ipairs(keys) do
-      local f = map[k.f]
-      if f == nil then f = k.f end
-      if f ~= k.f then moved = true end
-      if f then k.f = f; list[#list+1] = k end
-    end
-    table.sort(list, function(a, b) return a.f < b.f end)
-    data.objs[uid] = #list > 0 and list or nil
-  end
-  if not moved then return end
+  if not X.moveKeysAlong(data, map) then return end
   local before = data.stamp
   S.followN = (S.followN or 0) + 1
   data.stamp = os.time() * 1000 + S.followN
@@ -9759,6 +9758,7 @@ end
 -- open / close
 -------------------------------------------------------------------------------
 local function cleanup(st)
+  if X.rememberFrames then X.rememberFrames(st) end
   pcall(function() if st.siteListener then app.events:off(st.siteListener) end end)
   pcall(function() if st.resizeListener then app.window.events:off(st.resizeListener) end end)
   pcall(function() if st.sprite and st.spriteListener then st.sprite.events:off(st.spriteListener) end end)
@@ -9774,6 +9774,7 @@ function Panel.isOpen() return S ~= nil end
 function Panel.close()
   if not S then return end
   local st = S
+  if S.sprite then pcall(X.fire, "detach") end
   S = nil
   cleanup(st)
   pcall(function() st.dlg:close() end)
