@@ -453,6 +453,30 @@ local function count(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n 
 -- helpers added in v0.4 live in one table (Lua allows 200 locals per chunk)
 local X = {}
 
+-- Feature modules: every src/x_*.lua returns function(X) and is run once by
+-- Panel.init. They add tools, menu items, keys and overlays through these
+-- (all functions of X may also be wrapped), and reach panel internals in X.E.
+X.E = {}
+X.menuHooks, X.toolDefs, X.keyHooks, X.overlays, X.events = {}, {}, {}, {}, {}
+
+-- items: a list or a function returning one; where: { after = "text" } or
+-- { before = "text" } (start of an item's text), nil = at the end.
+-- A name without items of its own makes a new (sub)menu.
+function X.menuAdd(name, items, where)
+  local l = X.menuHooks[name] or {}
+  X.menuHooks[name] = l
+  l[#l+1] = { items = items, after = where and where.after, before = where and where.before }
+end
+
+-- fn(k, shift, ctrl, alt, ev) -> true when it used the key (before the
+-- panel's own keys of the mode, not while an edit runs)
+function X.onKey(fn) X.keyHooks[#X.keyHooks+1] = fn end
+-- fn(gc, vx, vy): draws over the 3D view (not in the UV editor)
+function X.onOverlay(fn) X.overlays[#X.overlays+1] = fn end
+-- events: attach, detach, commit(label), mode(mode)
+function X.on(name, fn) local l = X.events[name] or {}; X.events[name] = l; l[#l+1] = fn end
+function X.fire(name, ...) for _, fn in ipairs(X.events[name] or {}) do fn(...) end end
+
 -- shows a dialog with a canvas: what is painted before it is on screen gets
 -- lost, so it is painted once more right after
 function X.showWithCanvas(d)
@@ -917,6 +941,7 @@ local function commitMesh(label, extra, unwrapMode, size)
   sceneChanged()
   local m, isErr = fitMessage(uok, uinfo, nw, nh)
   if m then say(m, isErr) end
+  X.fire("commit", label)
   return uok, uinfo, nw, nh
 end
 
@@ -1017,6 +1042,7 @@ end
 -- following the active sprite
 -------------------------------------------------------------------------------
 local function detachSprite()
+  if S.sprite then X.fire("detach") end
   if S.sprite and S.spriteListener then
     pcall(function() S.sprite.events:off(S.spriteListener) end)
   end
@@ -1130,6 +1156,7 @@ local function attachSprite(spr, force)
     S.spriteListener = spr.events:on("change", safe(onSpriteChange))
     S.frameSigs, S.follow, S.pendingFrames = X.readFrameSigs(), {}, nil
     frameModel()
+    X.fire("attach")
   end
   sceneChanged()
 end
@@ -5769,6 +5796,7 @@ function setMode(mode)
   S.mode = mode
   S.menu = nil
   sceneChanged()
+  X.fire("mode", S.mode)
 end
 
 local function undo()
@@ -6316,7 +6344,7 @@ local function pixelSizeItems()
   return items
 end
 
-local function menuItems(name)
+function X.menuItems0(name)
   if name == "view" then
     return {
       { text = "Frame All", key = "Home", action = function() frameModel(); sceneChanged() end },
@@ -6625,6 +6653,23 @@ local function menuItems(name)
   return {}
 end
 
+-- a menu's own items plus what the feature modules added to it
+local function menuItems(name)
+  local items = X.menuItems0(name)
+  for _, h in ipairs(X.menuHooks[name] or {}) do
+    local add = type(h.items) == "function" and h.items() or h.items
+    local at = #items + 1
+    if h.after or h.before then
+      local want = h.after or h.before
+      for i, it in ipairs(items) do
+        if it ~= "-" and it.text:sub(1, #want) == want then at = h.after and i + 1 or i; break end
+      end
+    end
+    for i, it in ipairs(add or {}) do table.insert(items, at + i - 1, it) end
+  end
+  return items
+end
+
 local function openMenu(name, x, y)
   S.menu = { name = name, x = x, y = y, items = menuItems(name) }
   S.find, S.help = nil, nil
@@ -6717,6 +6762,20 @@ end
 local EDIT_TOOLS = { "select", "move", "rotate", "scale", "extrude", "inset", "loopcut" }
 local OBJECT_TOOLS = { "select", "move", "rotate", "scale" }
 local PAINT_TOOLS = { "draw", "erase", "fill", "pick", "line", "rect", "ellipse", "blur", "spray" }
+
+-- def: { id, icon = rows of "#.", tip = { name, key, text }, hint = status text,
+-- down(ev, lx, ly) -> true to get move(ev, lx, ly) / up(ev, lx, ly) / cancel(),
+-- use() instead of becoming the current tool, noPick = Alt is the tool's own }
+function X.addTool(mode, def, after)
+  local list = mode == "edit" and EDIT_TOOLS or mode == "object" and OBJECT_TOOLS or PAINT_TOOLS
+  local at = #list + 1
+  for i, id in ipairs(list) do if id == after then at = i + 1 end end
+  table.insert(list, at, def.id)
+  if type(def.icon) == "table" then ICONS[def.id] = def.icon end
+  TIPS[def.id] = def.tip
+  X.HINTS[mode][def.id] = def.hint
+  X.toolDefs[mode .. ":" .. def.id] = def
+end
 
 local function currentTool()
   if S.mode == "paint" then return S.paintTool end
@@ -7272,6 +7331,7 @@ end
 function X.useTool(id)
   if id == "loopcut" then X.armLoopCut()
   elseif id == "inset" then X.opInset()
+  elseif X.toolDefs[S.mode .. ":" .. id] and X.toolDefs[S.mode .. ":" .. id].use then X.toolDefs[S.mode .. ":" .. id].use()
   else setTool(id) end
 end
 
@@ -9050,7 +9110,8 @@ local function onPaint(ev)
     X.drawPivots(gc, vx, vy)
     X.drawModal(gc, vx, vy)
     X.drawAdjust(gc, vx, vy)
-    drawBrushPreview(gc, vx, vy)
+    if not (S.mode == "paint" and X.toolDefs["paint:" .. S.paintTool]) then drawBrushPreview(gc, vx, vy) end
+    for _, fn in ipairs(X.overlays) do fn(gc, vx, vy) end
     if #S.mesh.objects == 0 then
       X.drawChoices(gc, "This model is empty", {
         { "Add Cube", "the classic start", function() opAddPrimitive("cube") end },
@@ -9226,6 +9287,12 @@ local function onMouseDown(ev)
 
   local lx, ly = S.mouse.lx, S.mouse.ly
   if S.loopCut then X.doLoopCut(lx, ly); requestPaint(); return end
+  local td = X.toolDefs[S.mode .. ":" .. tostring(currentTool())]
+  if td and td.down and not (S.mode == "paint" and ev.altKey and not td.noPick) then
+    if td.down(ev, lx, ly) then S.drag = { kind = "tool", def = td } end
+    requestPaint()
+    return
+  end
   if S.mode == "paint" then
     local hitp = pickAt(lx, ly)
     if ev.altKey or S.paintTool == "pick" then
@@ -9335,6 +9402,11 @@ local function onMouseMove(ev)
   if S.slide then X.slideMove(lx, ly, ev.ctrlKey or ev.metaKey); return end
   if S.loopCut and inViewport(ev.x, ev.y) then X.loopCutHover(lx, ly) end
 
+  if d and d.kind == "tool" then
+    if d.def.move then d.def.move(ev, lx, ly) end
+    requestPaint()
+    return
+  end
   if d and d.kind == "gizmo" then
     if abs(ev.x - d.sx) + abs(ev.y - d.sy) > 3 then d.kind = "orbit" end
   end
@@ -9401,6 +9473,7 @@ local function onMouseUp(ev)
   if d and d.kind:match("^uv") then S.drag = d; X.uvUp(ev); return end
   if not d then return end
   if d.kind == "gizmo" then d.action()
+  elseif d.kind == "tool" then if d.def.up then d.def.up(ev, S.mouse.lx, S.mouse.ly) end
   elseif d.kind == "press" then clickSelect(d.x0, d.y0, d.shift)
   elseif d.kind == "box" then boxSelect(d)
   elseif d.kind == "paint" then
@@ -9536,6 +9609,11 @@ function X.animKey(k, shift, ctrl, alt)
   return true
 end
 
+function X.keyHook(...)
+  for _, fn in ipairs(X.keyHooks) do if fn(...) then return true end end
+  return false
+end
+
 local function onKeyDown(ev)
   local k = keyName(ev)
   local ctrl = ev.ctrlKey or ev.metaKey
@@ -9554,8 +9632,15 @@ local function onKeyDown(ev)
     elseif S.slide.rig and X.typeNumber(S.slide, k, ev.key) then
       X.slideEdges(S.mouse and S.mouse.lx or S.slide.x0, S.mouse and S.mouse.ly or S.slide.y0, S.slide.ctrl)
     else handled = not modKey end
+  elseif S.drag and S.drag.kind == "tool" then
+    if k == "escape" or (ctrl and k == "z") then
+      local def = S.drag.def
+      S.drag = nil
+      if def.cancel then def.cancel() end
+    else handled = not modKey end
   elseif S.stroke then
     if k == "escape" or (ctrl and k == "z") then S.drag = nil; X.cancelStroke() else handled = not modKey end
+  elseif k == "escape" and not S.menu and not S.modal and not S.loopCut and X.keyHook(k, shift, ctrl, alt, ev) then -- a module's
   elseif k == "escape" then
     if S.menu then S.menu = nil elseif S.modal then cancelModal()
     elseif S.loopCut then S.loopCut = nil; say("Cancelled") end
@@ -9573,6 +9658,7 @@ local function onKeyDown(ev)
       local kind = k == "g" and "grab" or k == "r" and "rotate" or "scale"
       if kind ~= m.kind then X.switchModal(kind) end
     else handled = not modKey and not ctrl end
+  elseif S.mesh and X.keyHook(k, shift, ctrl, alt, ev) then -- a module's key
   elseif k == "f3" or (ctrl and k == "f") or (k == "slash" and not ctrl) or k == "numpaddivide" then X.openFind()
   elseif k == "f1" then X.openHelp()
   elseif ctrl and k == "z" then if shift then redo() else undo() end
@@ -9777,6 +9863,31 @@ function Panel.init(meshLib, renderLib, plugin, host)
   V3 = M.vec
   if plugin then prefs = plugin.preferences end
   Panel._host = host
+  X.M, X.R, X.prefs, X.Panel = M, R, prefs, Panel
+  local E = X.E
+  E.S = function() return S end
+  E.T, E.ICONS, E.TIPS, E.KEY, E.LKEY = T, ICONS, TIPS, KEY, LKEY
+  E.say, E.requestPaint, E.sceneChanged, E.safe = say, requestPaint, sceneChanged, safe
+  E.needModel, E.needActive, E.setMode, E.setTool, E.setSelMode = needModel, needActive, setMode, setTool, setSelMode
+  E.commitMesh, E.loadMesh, E.attachSprite, E.isModel, E.buildModel = commitMesh, loadMesh, attachSprite, isModel, buildModel
+  E.convertSprite, E.addPrimitive, E.hiddenSet, E.activeVerts = convertSprite, opAddPrimitive, hiddenSet, activeVerts
+  E.refreshTexture, E.recolorAll, E.recolorTexels, E.texFor = refreshTexture, recolorAll, recolorTexels, texFor
+  E.beginStroke, E.endStroke, E.strokePixel, E.paintDab, E.fillAt = beginStroke, endStroke, strokePixel, paintDab, fillAt
+  E.pickAt, E.pickColor, E.viewport, E.effScale, E.renderState, E.renderScene = pickAt, pickColor, viewport, effScale, renderState, renderScene
+  E.openMenu, E.menuItems, E.button, E.hit, E.textW, E.textH, E.drawIcon, E.part = openMenu, menuItems, button, hit, textW, textH, drawIcon, part
+  E.strokeSegs, E.undo, E.redo, E.frameModel, E.setView, E.currentTool = strokeSegs, undo, redo, frameModel, setView, currentTool
+  -- the modules sit next to this file (tests give the folder as a parameter)
+  local dir = plugin and plugin.path or app.params.src
+  if dir and not Panel._noModules then
+    local files = app.fs.listFiles(dir)
+    table.sort(files)
+    for _, name in ipairs(files) do
+      if name:match("^x_[%w_]+%.lua$") then
+        local ok, err = pcall(function() dofile(app.fs.joinPath(dir, name))(X) end)
+        if not ok then print("Pixel 3D: " .. name .. " did not load: " .. tostring(err)) end
+      end
+    end
+  end
 end
 
 -- for tests
