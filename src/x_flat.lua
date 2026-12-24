@@ -931,7 +931,8 @@ function F.apply(link, auto)
   local function open(fi)
     local o = faces[fi].o
     if free[o] == nil then
-      free[o] = (pcall(X.faceLayer, fi))
+      local ok, l = pcall(X.faceLayer, fi)
+      free[o] = ok and not X.layerClosed(l)
       if not free[o] then locked[#locked+1] = s.mesh.objects[o].name end
     end
     return free[o]
@@ -944,8 +945,9 @@ function F.apply(link, auto)
     end
   end
   for key, w in pairs(want) do
-    if not X.canPaint(w[4]) then skipped = skipped + 1
-    elseif open(w[4]) then
+    if not open(w[4]) then -- (named below)
+    elseif not X.canPaint(w[4]) then skipped = skipped + 1
+    else
       local old, before = X.getTexel(w[1], w[2], w[4]), link.wrote[key]
       if old >> 24 == 0 then old = 0 end
       if old ~= w[3] then X.putTexel(w[1], w[2], w[3], w[4], changed); n = n + 1 end

@@ -79,6 +79,14 @@ local ops = {
   { 1, function() note("select"); app.sprite.selection = Selection(Rectangle(rnd(9), 1, 9, 9)) end },
   { 2, function() local n = #app.sprites; if n > 1 then note("tab"); app.sprite = app.sprites[rnd(n)] end end },
   { 2, function() note("ticks"); for _, t in ipairs(timers) do if t.on then t.ontick() end end end },
+  { 3, function() note("new layer"); app.command.NewLayer { name = "L" .. rnd(9) } end },
+  { 1, function() note("dup layer"); app.command.DuplicateLayer() end },
+  { 1, function() local l = app.layer; if l and l.parent == app.sprite then note("group"); local g = app.sprite:newGroup(); l.parent = g end end },
+  { 2, function() local ls = X.allLayers(app.sprite); if #ls > 0 then local l = ls[rnd(#ls)]; note("restack"); l.stackIndex = rnd(#l.parent.layers) end end },
+  { 1, function() local l = app.layer; if l and l.isImage then note("look"); l.opacity = rnd(0, 255); l.blendMode = ({ BlendMode.NORMAL, BlendMode.MULTIPLY, BlendMode.HARD_LIGHT })[rnd(3)] end end },
+  { 4, function() local S = P._state(); if S.modal or S.slide or S.stroke or not S.mesh or not S.active then return end
+      local n = rnd(7); note("paint layer", n)
+      if n <= 3 then X.newPaintLayer() elseif n == 4 then X.mergePaintLayer() elseif n == 5 then X.deletePaintLayer() elseif n == 6 then X.setLayerOpacity(rnd(0, 255)) else X.shadeForMe() end end },
   { 1, function() note("reopen"); P.close(); for _, t in ipairs(timers) do if t.on then error("leaked timer") end end; timers = {}; P.open() end },
 }
 local total = 0; for i, o in ipairs(ops) do if (","..(app.params.skip or "")..","):find(","..i..",") then o[1] = 0 end total = total + o[1] end
@@ -124,6 +132,14 @@ for seed = SEED0, SEED0 + SEEDS - 1 do
         for _, q in ipairs(S.mesh.verts) do for k = 1, 3 do if q[k] ~= q[k] or math.abs(q[k]) == math.huge then error("NaN vertex") end end end
         for _, f in ipairs(S.mesh.faces) do for _, vi in ipairs(f.v) do if not S.mesh.verts[vi] then error("face without vertex") end end end
         if #S.mesh.verts > 0 and S.mode ~= "object" and S.active and not S.mesh.objects[S.active] then error("stale active") end
+      end
+      -- the picture kept up to date while painting = made from scratch
+      if S.mesh then X.pullLayers() end   -- (eyes are looked up by a timer)
+      if S.mesh and S.mode ~= "uvedit" and not S.stroke and not S.texDirty and rnd(8) == 1 then
+        for oi in ipairs(S.mesh.objects) do if S.texByObj[oi] and #X.layerStack(oi) > 0 then
+          local a, b = S.texByObj[oi].pix, X.readPixels(X.objTexture(oi, X.frameNow()))
+          for i = 1, #b do if a[i] ~= b[i] then error("texture of object " .. oi .. " is stale at " .. i) end end
+        end end
       end
       for _, c in ipairs(app.sprite.cels) do if c.image.colorMode ~= app.sprite.colorMode then error("wrong image") end end
     end
