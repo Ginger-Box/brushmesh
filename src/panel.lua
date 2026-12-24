@@ -477,6 +477,18 @@ function X.onOverlay(fn) X.overlays[#X.overlays+1] = fn end
 function X.on(name, fn) local l = X.events[name] or {}; X.events[name] = l; l[#l+1] = fn end
 function X.fire(name, ...) for _, fn in ipairs(X.events[name] or {}) do fn(...) end end
 
+-- text in a dialog, in short lines: labels next to each other would share one
+-- row and make the window as wide as all of them
+function X.note(d, text)
+  local line = ""
+  local function put() d:newrow(); d:label { text = line }; line = "" end
+  for word in tostring(text):gmatch("%S+") do
+    if #line + #word > 50 then put() end
+    line = line .. (line == "" and "" or " ") .. word
+  end
+  if line ~= "" then put() end
+end
+
 -- shows a dialog with a canvas: what is painted before it is on screen gets
 -- lost, so it is painted once more right after
 function X.showWithCanvas(d)
@@ -1244,6 +1256,9 @@ local function workspaceRect()
   local W, H = 1280, 800
   pcall(function() W, H = app.window.width, app.window.height end)
   local m = margins()
+  -- (never off the screen, whatever was typed or however small the window is)
+  m.l, m.t = max(0, min(m.l, W - 200)), max(0, min(m.t, H - 160))
+  m.r, m.b = max(0, m.r), max(0, m.b)
   return m.l, m.t, max(200, W - m.l - m.r), max(160, H - m.t - m.b)
 end
 
@@ -1256,6 +1271,8 @@ local function panelBounds()
   end
   return Rectangle(x, y, w, h)
 end
+
+X.panelBounds = panelBounds
 
 local function applyBounds()
   if S and S.dlg then
@@ -1276,15 +1293,15 @@ local function resetPosition()
   say("Panel position reset")
 end
 
-local function positionDialog()
+function X.positionDialog()
   local m = margins()
-  local d = Dialog { title = "Pixel 3D panel position" }
-  d:label { text = "Space left around the 3D view (UI pixels). Tip: you can also drag the panel's edges." }
+  local d = Dialog { title = "Panel Position" }
+  X.note(d, "Room left free around the 3D view, in pixels. You can also drag the panel's edges.")
   d:number { id = "l", label = "Left", text = tostring(m.l), decimals = 0 }
   d:number { id = "t", label = "Top", text = tostring(m.t), decimals = 0 }
   d:number { id = "r", label = "Right", text = tostring(m.r), decimals = 0 }
   d:number { id = "b", label = "Bottom", text = tostring(m.b), decimals = 0 }
-  d:slider { id = "split", label = "Texture side %", min = 0, max = 70, value = floor((prefs.split or 0) * 100) }
+  d:slider { id = "split", label = "Canvas on the left %", min = 0, max = 70, value = floor((prefs.split or 0) * 100) }
   d:button { id = "ok", text = "OK" }
   d:button { id = "reset", text = "Defaults" }
   d:button { id = "cancel", text = "Cancel" }
@@ -4074,7 +4091,7 @@ function X.latheDialog(given)
     local d
     local function toCanvas(q) return AX + q[1] * U, BASE - q[2] * U end
     local function fromCanvas(x, y)
-      return max(0, floor((x - AX) / U + 0.5)), max(0, floor((BASE - y) / U + 0.5))
+      return max(0, min((CW - AX) // U, floor((x - AX) / U + 0.5))), max(0, min(BASE // U, floor((BASE - y) / U + 0.5)))
     end
     local function nearPoint(x, y)
       for i, q in ipairs(pr) do
@@ -4094,11 +4111,14 @@ function X.latheDialog(given)
       end
       return best
     end
-    d = Dialog { title = "Lathe - draw half of the outline" }
+    d = Dialog { title = "Lathe: draw half of the outline" }
     d:canvas { id = "c", width = CW, height = CH,
       onpaint = function(ev)
         local gc = ev.context
         gc.antialias = false
+        -- (the window may make the canvas bigger than asked)
+        CW, CH = gc.width or CW, gc.height or CH
+        AX, BASE = CW // 2, CH - 10
         gc.color = Color { r = 52, g = 52, b = 64 }
         gc:fillRect(Rectangle(0, 0, CW, CH))
         gc.color = Color { r = 128, g = 128, b = 128, a = 40 }
@@ -4159,8 +4179,14 @@ function X.latheDialog(given)
     }
     local names = {}
     for _, p in ipairs(X.LATHE_PRESETS) do names[#names+1] = p[1] end
+    local mine = X.profileFromString(prefs.latheProfile)
+    if mine then table.insert(names, 1, "Your last outline") end
     d:combobox { id = "preset", label = "Start from", options = names, option = names[1],
       onchange = function()
+        if mine and d.data.preset == names[1] then
+          pr = {}
+          for i, q in ipairs(mine) do pr[i] = { q[1], q[2] } end
+        end
         for _, p in ipairs(X.LATHE_PRESETS) do
           if p[1] == d.data.preset then
             pr = {}
@@ -4170,8 +4196,7 @@ function X.latheDialog(given)
         d:repaint()
       end }
     d:number { id = "seg", label = "Sides", text = tostring(seg), decimals = 0 }
-    d:label { text = "Click: add a point (on a line: insert), drag: move, right-click: delete." }
-    d:label { text = "Green = the axis it spins around. 1 square = 1 pixel." }
+    X.note(d, "Click adds a point, drag moves it, right click deletes it. Green = the axis it spins around. 1 square = 1 pixel.")
     d:button { id = "ok", text = "Create" }
     d:button { id = "cancel", text = "Cancel" }
     X.showWithCanvas(d)
@@ -4509,6 +4534,8 @@ local function opRename(oi)
   end
 end
 
+X.renameObject = opRename
+
 local function opUnwrap(mode)
   if not needModel() then return end
   if mode == "tight" or mode == "tightFresh" then
@@ -4572,19 +4599,19 @@ end
 function X.baseColorDialog()
   if not needModel() then return end
   local d = Dialog { title = "Base color" }
-  d:label { text = "New faces are filled with this color on their object's layer." }
+  X.note(d, "New shapes and faces start with this color. What is painted already stays.")
   local c = X.baseColor()
   d:color { id = "color", label = "Base color",
     color = Color { r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff, a = (c >> 24) & 0xff } }
   d:button { id = "ok", text = "OK" }
-  d:button { id = "fg", text = "Use foreground color" }
+  d:button { id = "fg", text = "Use Foreground" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   local v
   if d.data.ok then v = d.data.color.rgbaPixel elseif d.data.fg then v = app.fgColor.rgbaPixel end
   if v and S and S.sprite then
     app.transaction("Base color", function() S.sprite.properties(KEY).base = v end)
-    say("Base color set")
+    say("Base color set: new faces start with it")
   end
 end
 
@@ -4612,7 +4639,7 @@ end
 
 -- applies the scene's light and background (theme color when unset)
 function X.applySceneBg()
-  local sc = X.sceneProps()
+  local sc = S.scenePreview or X.sceneProps()
   S.scene = sc
   S.sceneSun = sc.light == "sun" and X.sunDir(sc) or nil
   local want = (type(sc.bg) == "number" and sc.bg ~= 0) and sc.bg or T.viewBg
@@ -4630,27 +4657,49 @@ function X.sceneDialog()
   local sc = X.sceneProps()
   local bg = (type(sc.bg) == "number" and sc.bg ~= 0) and sc.bg or T.viewBg or 0xff615565
   local d = Dialog { title = "Scene" }
+  local lights = { "Camera (follows the view)", "Sun (stays in the scene)" }
+  local function values()
+    local data = d.data
+    return {
+      bg = data.useBg and data.bg.rgbaPixel or 0,
+      light = data.light == lights[2] and "sun" or "camera",
+      az = data.az, el = data.el, ambient = data.ambient, bands = data.bands,
+    }
+  end
+  local wasShaded = S.shading
+  -- every change shows at once; Cancel takes it back
+  local function live()
+    if not S then return end
+    S.scenePreview = values()
+    if S.scenePreview.light == "sun" then S.shading = true end
+    X.applySceneBg()
+    sceneChanged()
+  end
+  local function sun() d:modify { id = "light", option = lights[2] }; live() end
   d:separator { text = "Background" }
-  d:check { id = "useBg", label = "Background", text = "own color (else theme)", selected = type(sc.bg) == "number" and sc.bg ~= 0 }
-  d:color { id = "bg", color = Color { r = bg & 0xff, g = (bg >> 8) & 0xff, b = (bg >> 16) & 0xff } }
+  d:check { id = "useBg", label = "Background", text = "own color (else theme)", selected = type(sc.bg) == "number" and sc.bg ~= 0, onclick = live }
+  d:color { id = "bg", color = Color { r = bg & 0xff, g = (bg >> 8) & 0xff, b = (bg >> 16) & 0xff },
+    onchange = function() d:modify { id = "useBg", selected = true }; live() end }
   d:separator { text = "Light" }
-  d:combobox { id = "light", label = "Light", option = sc.light == "sun" and "Sun (fixed in the scene)" or "Camera (follows the view)",
-    options = { "Camera (follows the view)", "Sun (fixed in the scene)" } }
-  d:slider { id = "az", label = "Sun direction", min = -180, max = 180, value = floor(sc.az or 45) }
-  d:slider { id = "el", label = "Sun height", min = 5, max = 90, value = floor(sc.el or 50) }
-  d:slider { id = "ambient", label = "Shadow lightness %", min = 0, max = 100, value = floor(sc.ambient or 55) }
-  d:slider { id = "bands", label = "Shade steps (0 = smooth)", min = 0, max = 6, value = floor(sc.bands or 0) }
-  d:label { text = "Sun + steps gives flat pixel-art shading that stays put while the model turns." }
+  d:combobox { id = "light", label = "Light", option = sc.light == "sun" and lights[2] or lights[1],
+    options = lights, onchange = live }
+  d:slider { id = "az", label = "Sun direction", min = -180, max = 180, value = floor(sc.az or 45), onchange = sun }
+  d:slider { id = "el", label = "Sun height", min = 5, max = 90, value = floor(sc.el or 50), onchange = sun }
+  d:slider { id = "ambient", label = "Shadow lightness %", min = 0, max = 100, value = floor(sc.ambient or 55), onchange = live }
+  d:slider { id = "bands", label = "Shade steps (0 = smooth)", min = 0, max = 6, value = floor(sc.bands or 0), onchange = live }
+  X.note(d, "Sun with 2-4 steps gives flat pixel-art shading that stays put while you turn the view.")
   d:button { id = "ok", text = "OK" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
-  local data = d.data
-  if not data.ok or not S or not S.sprite then return end
-  local t = {
-    bg = data.useBg and data.bg.rgbaPixel or 0,
-    light = data.light:match("^Sun") and "sun" or "camera",
-    az = data.az, el = data.el, ambient = data.ambient, bands = data.bands,
-  }
+  if not S then return end
+  S.scenePreview = nil
+  if not d.data.ok or not S.sprite then
+    S.shading = wasShaded
+    X.applySceneBg()
+    sceneChanged()
+    return
+  end
+  local t = values()
   app.transaction("Scene settings", function() S.sprite.properties(KEY).scene = t end)
   if t.light == "sun" then S.shading = true end
   X.applySceneBg()
@@ -4694,23 +4743,34 @@ function X.refImage(ref)
   S.refImgs = S.refImgs or {}
   local e = S.refImgs[ref.path]
   if e == nil then
-    local img
+    local img, found
     local path = ref.path
     if not app.fs.isFile(path) and S.sprite.filename ~= "" then
       -- moved together with the model: look beside the sprite
       path = app.fs.joinPath(app.fs.filePath(S.sprite.filename), app.fs.fileName(path))
     end
     if app.fs.isFile(path) then
+      found = true
       pcall(function() img = Image { fromFile = path } end)
+      local w, h = img and img.width or 0, img and img.height or 0
+      if max(w, h) > 1024 and img.colorMode == ColorMode.RGB then
+        -- a photo of many megapixels would make every repaint slow
+        local k = 1024 / max(w, h)
+        img:resize { width = max(1, floor(w * k)), height = max(1, floor(h * k)), method = "bilinear" }
+      end
+      found = img and { w = w, h = h } or true
       if img and img.colorMode ~= ColorMode.RGB then
         local rgb = Image(img.width, img.height, ColorMode.RGB)
         pcall(function() rgb:drawImage(img) end)
         img = rgb
       end
     end
-    e = img and { img = img } or false
+    e = img and { img = img, w = found.w, h = found.h } or false
     S.refImgs[ref.path] = e
-    if not e then say("Reference picture not found: " .. app.fs.fileName(ref.path) .. " - pick it again in View > Reference Images", true) end
+    if not e then
+      say((found and "This file is not a picture: " or "Reference picture not found: ") .. app.fs.fileName(ref.path)
+        .. (S.refEdit and "" or ". Pick it again in the View menu"), true)
+    end
   end
   return e or nil
 end
@@ -4794,10 +4854,15 @@ function X.refDialog(view)
   prefs.refsOff = nil
   S.refEdit = { view = view, ref = ref }
   local d = Dialog { title = "Reference: " .. def.label .. " View" }
+  local function info(e)
+    d:modify { id = "info", text = e and (e.w .. " x " .. e.h .. " px") or ref.path == "" and "No picture"
+      or app.fs.isFile(ref.path) and "This file is not a picture" or "Can't find this file" }
+  end
   local function live()
     if not S then return end
     local data = d.data
     ref.path = data.path or ref.path
+    if S.refImgs and not S.refImgs[ref.path] then S.refImgs[ref.path] = nil end    -- (it may exist by now)
     ref.size = max(1, tonumber(data.size) or ref.size)
     ref.x, ref.y = tonumber(data.x) or 0, tonumber(data.y) or 0
     ref.op, ref.over = data.op or ref.op, data.over == true
@@ -4809,18 +4874,20 @@ function X.refDialog(view)
       local first = ref.path == ""
       live()
       local e = S and ref.path ~= "" and X.refImage(ref)
-      if first and e and e.img.height <= 256 then
-        d:modify { id = "size", text = tostring(e.img.height) }
-        if view ~= "top" then d:modify { id = "y", text = tostring(e.img.height / 2) } end
+      if first and e and e.h <= 256 then
+        d:modify { id = "size", text = tostring(e.h) }
+        if view ~= "top" then d:modify { id = "y", text = tostring(e.h / 2) } end
         live()
       end
+      info(e)
     end }
+  d:label { id = "info", text = "Pick a picture to draw over or model after." }
   d:number { id = "size", label = "Height (px)", text = tostring(ref.size), decimals = 1, onchange = live }
   d:number { id = "x", label = "Move right / up", text = tostring(ref.x), decimals = 1, onchange = live }
   d:number { id = "y", text = tostring(ref.y), decimals = 1, onchange = live }
   d:slider { id = "op", label = "Opacity %", min = 5, max = 100, value = ref.op, onchange = live }
   d:check { id = "over", text = "in front of the model", selected = ref.over == true, onclick = live }
-  d:label { text = "Shown when you look along this axis: " .. def.label .. " (Num " .. (view == "front" and 1 or view == "side" and 3 or 7) .. ") and from behind, mirrored." }
+  X.note(d, "You see it in the " .. def.label .. " view (Num " .. (view == "front" and 1 or view == "side" and 3 or 7) .. ") and mirrored from the other side.")
   d:button { id = "ok", text = "OK" }
   d:button { id = "remove", text = "Remove" }
   d:button { id = "cancel", text = "Cancel" }
@@ -4831,7 +4898,9 @@ function X.refDialog(view)
   S.refEdit = nil
   if data.remove then
     if old then X.refSave(view, nil); say(def.label .. " reference removed") end
-  elseif data.ok and ref.path ~= "" then
+  elseif data.ok and (ref.path == "" or not X.refImage(ref)) then
+    say(ref.path == "" and "No picture was picked" or "That file is not a picture: nothing was changed", true)
+  elseif data.ok then
     X.refSave(view, ref)
     say(def.label .. " reference set: it shows in " .. def.label .. " view")
   end
@@ -5349,7 +5418,7 @@ function X.renderSprites(preset)
         refresh()
       end }
     d:label { id = "pvlabel", text = "Preview" }
-    d:label { text = "Click the picture for the next direction." }
+    X.note(d, "Click the picture for the next direction.")
     d:tab { id = "tabview", text = "View" }
     local presets = { "Choose..." }
     for _, p in ipairs(X.BAKE_PRESETS) do presets[#presets+1] = p[1] end
@@ -6040,33 +6109,86 @@ function X.gltfAnim()
   return { step = data.step, clips = clips }
 end
 
+-- the texture as the model shows it: every face with the pixels of its own
+-- object's layer (also of hidden ones), the rest as the sprite looks
+function X.exportTexture()
+  local W, H = S.sprite.width, S.sprite.height
+  local tex = Image(W, H, ColorMode.RGB)
+  tex:drawSprite(S.sprite, X.curFrame())
+  local _, byObj = X.texturesAt(X.frameNow())
+  local pix = X.readPixels(tex)
+  for _, f in ipairs(S.mesh.faces) do
+    local own = f.uv and byObj[f.o]
+    if own then
+      for _, rc in ipairs(M.faceCover(f)) do
+        local x0, x1 = max(0, rc.x), min(W, rc.x + rc.w)
+        for y = max(0, rc.y), min(H, rc.y + rc.h) - 1 do
+          if x1 > x0 then table.move(own.pix, y * W + x0 + 1, y * W + x1, y * W + x0 + 1, pix) end
+        end
+      end
+    end
+  end
+  local rows, fmt = {}, "<" .. string.rep("I4", W)
+  for y = 0, H - 1 do rows[y + 1] = string.pack(fmt, table.unpack(pix, y * W + 1, y * W + W)) end
+  tex.bytes = table.concat(rows)
+  return tex
+end
+
+X.EXPORT = { "glTF (one file, texture inside)", "OBJ (+ MTL + PNG)", "STL (shape only, 3D printing)", "PLY (+ PNG)" }
+X.EXPORT_EXT = { "gltf", "obj", "stl", "ply" }
+X.exported = {}      -- files written in this session: replaced without asking
+
 local function exportOBJ()
   if not needModel() then return end
   local d = Dialog { title = "Export Model" }
-  d:combobox { id = "fmt", label = "Format", option = prefs.exportFmt or "OBJ (+ MTL + PNG)",
-    options = { "OBJ (+ MTL + PNG)", "glTF (one file, texture inside)", "STL (shape only, 3D printing)", "PLY (+ PNG)" } }
-  d:file { id = "path", label = "File", save = true, filetypes = { "obj", "gltf", "stl", "ply" }, filename = "model" }
-  d:number { id = "unit", label = "Pixels per unit", text = "16", decimals = 0 }
+  local fmt = X.EXPORT[1]
+  for _, v in ipairs(X.EXPORT) do if v == prefs.exportFmt then fmt = v end end
+  local spr = S.sprite
+  -- next to the model's file, or where it went last time
+  local was = X.lastExport
+  local start = was and was.sprite == spr.id and was.base
+    or spr.filename ~= "" and app.fs.filePathAndTitle(spr.filename) or "model"
+  local function extOf(v) for i, t in ipairs(X.EXPORT) do if t == v then return X.EXPORT_EXT[i] end end return "gltf" end
+  local function bare(p)
+    local e = p:match("%.(%w+)$")
+    if e and (" obj gltf glb stl ply mtl png "):find(" " .. e:lower() .. " ", 1, true) then return p:sub(1, -#e - 2) end
+    return p
+  end
+  d:combobox { id = "fmt", label = "Format", option = fmt, options = X.EXPORT, onchange = function()
+    if d.data.path and d.data.path ~= "" then d:modify { id = "path", filename = bare(d.data.path) .. "." .. extOf(d.data.fmt) } end
+  end }
+  d:file { id = "path", label = "File", save = true, filetypes = X.EXPORT_EXT, filename = start .. "." .. extOf(fmt) }
+  d:number { id = "unit", label = "Pixels per unit", text = tostring(prefs.exportUnit or 16), decimals = 0 }
   d:check { id = "hidden", label = "Hidden objects", text = "include", selected = false }
-  local animated = X.hasAnim() and #S.sprite.frames > 1
+  local animated = X.hasAnim() and #spr.frames > 1
   if animated then
     d:check { id = "anim", label = "Animation", text = "glTF: include it (one per timeline tag)", selected = true }
-    d:check { id = "pose", label = "Pose", text = "OBJ / STL / PLY: as on the current frame", selected = true }
+    d:check { id = "pose", label = "Pose", text = "OBJ, STL, PLY: as on this frame", selected = true }
   end
+  X.note(d, "glTF is the best choice for Godot, Unity and Blender: crisp pixels, parts, parents and animation.")
   d:button { id = "ok", text = "Export" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   local data = d.data
-  if not data.ok then return end
-  local path = data.path
-  if not path or path == "" then return end
-  prefs.exportFmt = data.fmt
-  local ext = data.fmt:match("^glTF") and "gltf" or data.fmt:match("^STL") and "stl" or data.fmt:match("^PLY") and "ply" or "obj"
-  path = path:gsub("%.[%w]+$", "")
-  local base = path
-  path = base .. "." .. ext
-  local name = app.fs.fileTitle(path)
+  if not data.ok or not S or S.sprite ~= spr then return end
+  if not data.path or data.path == "" then say("Export: pick a file first", true); return end
+  local ext = extOf(data.fmt)
+  local base = bare(data.path)
+  local path = base .. "." .. ext
+  local name = app.fs.fileName(base)
   local unit = 1 / max(1, tonumber(data.unit) or 16)
+  -- files that are there and were not made here
+  local old = {}
+  for _, x in ipairs(ext == "obj" and { "obj", "mtl", "png" } or ext == "ply" and { "ply", "png" } or { ext }) do
+    local p = base .. "." .. x
+    if app.fs.isFile(p) and not X.exported[p] then old[#old+1] = name .. "." .. x end
+  end
+  if #old > 0 and app.alert { title = "Export Model", text = { "Already there: " .. table.concat(old, ", "), "Replace?" },
+      buttons = { "Replace", "Cancel" } } ~= 1 then
+    say("Nothing was exported")
+    return
+  end
+  prefs.exportFmt, prefs.exportUnit = data.fmt, max(1, tonumber(data.unit) or 16)
   -- the exported mesh: visible objects only unless asked otherwise
   local mesh = S.mesh
   local useAnim = animated and ext == "gltf" and data.anim
@@ -6080,34 +6202,50 @@ local function exportOBJ()
       mesh.faces = keep
     end
   end
-  local W, H = S.sprite.width, S.sprite.height
-  local tex = Image(W, H, ColorMode.RGB)
-  tex:drawSprite(S.sprite, X.curFrame())
+  if #mesh.faces == 0 then say("Nothing to export: every object is empty or hidden", true); return end
+  local W, H = spr.width, spr.height
+  local tex = X.exportTexture()
+  local bad
   local function write(p, text)
-    local f = assert(io.open(p, "wb")); f:write(text); f:close()
+    local ok, f = pcall(io.open, p, "wb")
+    if not ok or not f then bad = bad or p; return end
+    f:write(text); f:close()
+    X.exported[p] = true
   end
+  local function writeTex()
+    local p = base .. ".png"
+    if bad then return end
+    if not pcall(function() tex:saveAs(p) end) or not app.fs.isFile(p) then bad = p; return end
+    X.exported[p] = true
+  end
+  local made
   if ext == "obj" then
     write(path, M.toOBJ(mesh, W, H, name, unit))
-    write(base .. ".mtl", "newmtl texture\nKd 1 1 1\nmap_Kd " .. name .. ".png\n")
-    tex:saveAs(base .. ".png")
-    say("Exported " .. name .. ".obj / .mtl / .png")
+    write(base .. ".mtl", "newmtl texture\nKd 1 1 1\nKs 0 0 0\nillum 1\nmap_Kd " .. name .. ".png\n")
+    writeTex()
+    made = name .. ".obj, .mtl, .png (blurry in Blender? set the texture to Closest)"
   elseif ext == "gltf" then
     local pngPath = app.fs.joinPath(app.fs.tempPath, "pixel3d_export.png")
     tex:saveAs(pngPath)
     local f = io.open(pngPath, "rb")
     local png = f and f:read("a") or ""
     if f then f:close() end
-    local anim = useAnim and X.gltfAnim() or nil
-    write(path, M.toGLTF(mesh, W, H, png, unit, anim))
-    say("Exported " .. name .. ".gltf (texture inside, nearest filtering)")
+    write(path, M.toGLTF(mesh, W, H, png, unit, useAnim and X.gltfAnim() or nil))
+    made = name .. ".gltf (texture inside)"
   elseif ext == "stl" then
     write(path, M.toSTL(mesh, name, unit))
-    say("Exported " .. name .. ".stl")
+    made = name .. ".stl"
   else
     write(path, M.toPLY(mesh, W, H, name .. ".png", unit))
-    tex:saveAs(base .. ".png")
-    say("Exported " .. name .. ".ply / .png")
+    writeTex()
+    made = name .. ".ply, .png"
   end
+  if bad then
+    say("Could not write " .. bad .. ". Does the folder exist, and may Aseprite write there?", true)
+    return
+  end
+  X.lastExport = { sprite = spr.id, base = base }
+  say("Exported " .. made)
 end
 
 -- sprites made by a script get a palette of 256 blacks: use the user's
@@ -6154,31 +6292,38 @@ end
 
 function Panel.newModelDialog()
   local d = Dialog { title = "New 3D Model" }
-  d:combobox { id = "tex", label = "Texture", option = "64x64", options = { "32x32", "64x64", "128x128", "256x256" } }
-  d:combobox { id = "shape", label = "Start with", option = "cube", options = { "cube", "plane", "cylinder", "sphere", "cone", "pyramid", "torus", "empty" } }
-  d:number { id = "size", label = "Size (px)", text = "16", decimals = 0 }
-  d:check { id = "fill", label = "Base color", text = "fill texture", selected = true }
-  d:color { id = "color", color = Color { r = 180, g = 170, b = 150 } }
+  local last = type(prefs.newModel) == "table" and prefs.newModel or {}
+  local function pick(v, list) for _, x in ipairs(list) do if x == v then return v end end return list[1] end
+  local shapes = { "Cube", "Plane", "Cylinder", "Sphere", "Cone", "Pyramid", "Torus", "Empty" }
+  d:combobox { id = "shape", label = "Start with", option = pick(last.shape, shapes), options = shapes }
+  d:number { id = "size", label = "Size (px)", text = tostring(last.size or 16), decimals = 0 }
+  d:combobox { id = "tex", label = "Texture", option = pick(last.tex or "64x64", { "64x64", "32x32", "128x128", "256x256" }),
+    options = { "32x32", "64x64", "128x128", "256x256" } }
+  local c = type(last.color) == "number" and last.color or app.pixelColor.rgba(180, 170, 150)
+  d:color { id = "color", label = "Color", color = Color { r = c & 0xff, g = (c >> 8) & 0xff, b = (c >> 16) & 0xff } }
+  X.note(d, "The texture grows by itself when the model needs more room.")
   d:button { id = "ok", text = "Create" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   if not d.data.ok then return end
   local tw = tonumber(d.data.tex:match("^(%d+)")) or 64
+  local shape = d.data.shape:lower()
   local size = max(1, floor(tonumber(d.data.size) or 16))
   local spr = X.newSprite(tw, tw)
   pcall(function() spr.layers[1].name = "Texture" end)
-  local fill = d.data.fill and d.data.color.rgbaPixel or nil
+  local fill = d.data.color.rgbaPixel | 0xff000000
   -- a shape that does not fit gets a bigger texture
-  local ok = buildModel(spr, d.data.shape, size, fill)
+  local ok = buildModel(spr, shape, size, fill)
   while not ok and spr.width < 1024 do
     spr:crop(0, 0, spr.width * 2, spr.height * 2)
-    ok = buildModel(spr, d.data.shape, size, fill)
+    ok = buildModel(spr, shape, size, fill)
   end
   if not ok then
     spr:close()
     app.alert { title = "Pixel 3D", text = { "A shape of " .. size .. " px needs a texture bigger than 1024 px.", "Pick a smaller size." } }
     return
   end
+  prefs.newModel = { shape = d.data.shape, size = size, tex = d.data.tex, color = fill }
   Panel.open()
   if S then attachSprite(spr, true) end
 end
@@ -6203,8 +6348,12 @@ local function findTexture(objPath, mtllib)
     if m then name = m:gsub("%s+$", "") end
   end
   if not name then return nil end
-  name = name:match("(%S+)$") or name   -- drop options like "-bm 1"
-  local candidates = { name, app.fs.joinPath(dir, name), app.fs.joinPath(dir, app.fs.fileName(name)) }
+  name = name:gsub("\\", "/")
+  local short = name:match("(%S+)$") or name   -- without options like "-bm 1"
+  local candidates = {}
+  for _, n in ipairs({ name, short }) do
+    for _, p in ipairs({ n, app.fs.joinPath(dir, n), app.fs.joinPath(dir, app.fs.fileName(n)) }) do candidates[#candidates+1] = p end
+  end
   for _, p in ipairs(candidates) do
     if app.fs.isFile(p) then
       local ok, img = pcall(function() return Image { fromFile = p } end)
@@ -6215,18 +6364,20 @@ local function findTexture(objPath, mtllib)
 end
 
 function Panel.importOBJ()
-  local d = Dialog { title = "Import OBJ (from Blender etc.)" }
+  local d = Dialog { title = "Import OBJ" }
   d:file { id = "path", label = "OBJ file", open = true, filetypes = { "obj" } }
-  d:number { id = "scale", label = "Pixels per unit", text = "16", decimals = 0 }
+  d:number { id = "scale", label = "Pixels per unit", text = tostring(prefs.importUnit or 16), decimals = 0 }
   d:check { id = "uv", label = "UVs", text = "keep the file's UVs", selected = true }
   d:check { id = "tex", label = "Texture", text = "load the material's image", selected = true }
   d:check { id = "floor", label = "Place", text = "stand it on the floor", selected = true }
-  d:label { text = "Blender: File > Export > Wavefront (.obj), Forward -Z, Up Y." }
+  X.note(d, (isModel(app.sprite) and "It is added to the open model." or "It becomes a new sprite.")
+    .. " In Blender: File > Export > Wavefront (.obj), with its default axes.")
   d:button { id = "ok", text = "Import" }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
   local data = d.data
-  if not data.ok or not data.path or data.path == "" then return end
+  if not data.ok then return end
+  if not data.path or data.path == "" then app.alert { title = "Import OBJ", text = { "No file was picked." } } return end
   local text = readFile(data.path)
   if not text then app.alert { title = "Pixel 3D", text = { "Could not read " .. data.path, "If Aseprite asked for file access, allow it and import again." } } return end
   local parsed = M.parseOBJ(text)
@@ -6240,13 +6391,25 @@ function Panel.importOBJ()
     end
   end
   local texImg
-  if data.tex then texImg = findTexture(data.path, parsed.mtllib) end
+  if data.tex then
+    texImg = findTexture(data.path, parsed.mtllib)
+    if texImg and texImg.colorMode ~= ColorMode.RGB then
+      local rgb = Image(texImg.width, texImg.height, ColorMode.RGB)
+      rgb:drawImage(texImg)
+      texImg = rgb
+    end
+  end
+  prefs.importUnit = max(1, tonumber(data.scale) or 16)
 
   local spr = app.sprite
   local newSprite = not isModel(spr)
   if newSprite then
     local w, h = 64, 64
-    if texImg then w, h = min(1024, texImg.width), min(1024, texImg.height) end
+    if texImg then
+      -- (a bigger picture is scaled down, keeping its shape)
+      local k = min(1, 1024 / max(texImg.width, texImg.height))
+      w, h = max(1, floor(texImg.width * k)), max(1, floor(texImg.height * k))
+    end
     spr = X.newSprite(w, h)
     app.transaction("New 3D model", function()
       local p = spr.properties(KEY)
@@ -6261,34 +6424,65 @@ function Panel.importOBJ()
 
   local mesh = S.mesh
   local s = max(0.001, tonumber(data.scale) or 16)
-  local x = 0
+  local x
   local _, mx = M.bounds(mesh)
   if mx then x = ceil(mx[1]) + 8 end
-  local ids = M.addOBJ(mesh, parsed, { scale = s, texW = spr.width, texH = spr.height,
-    useUV = data.uv, floor = data.floor, x = x })
-  local tw, th = spr.width, spr.height  -- the imported UVs are relative to this
-  local ok = commitMesh("Import OBJ", function()
-    local map = X.layerMap()
-    local t
-    if texImg then
-      t = Image(texImg)
-      if t.width ~= tw or t.height ~= th then t:resize(tw, th) end
+  -- the file's pieces keep their size and their places in the file's picture,
+  -- which goes to the right of what is on the texture already
+  local tw, th, ox = spr.width, spr.height, 0
+  local useUV = data.uv
+  if not newSprite and #mesh.faces > 0 then
+    if texImg and spr.width + texImg.width <= 2048 and texImg.height <= 2048 then tw, th, ox = texImg.width, texImg.height, spr.width
+    else useUV = false end
+  end
+  local ids = M.addOBJ(mesh, parsed, { scale = s, texW = tw, texH = th, useUV = data.uv, floor = data.floor, x = x })
+  local mine, was, any = {}, {}, false
+  for _, oi in ipairs(ids) do mine[oi] = true end
+  for fi, f in ipairs(mesh.faces) do
+    if mine[f.o] and f.uv then
+      was[fi] = f.uv
+      any = true
+      if useUV then
+        local uv = {}
+        for k, q in ipairs(f.uv) do uv[k] = { q[1] + ox, q[2] } end
+        f.uv = uv
+      else f.uv = nil end
     end
+  end
+  local ok
+  app.transaction("Import OBJ", function()
+  if ox > 0 and useUV and any then
+    S.busy = true
+    pcall(growCanvas, spr, ox + tw, max(spr.height, th))
+    S.busy = false
+  end
+  ok = commitMesh("Import OBJ", function()
+    local map = X.layerMap()
+    local kx, ky = texImg and texImg.width / tw or 1, texImg and texImg.height / th or 1
+    local base = X.baseColor()
     for _, oi in ipairs(ids) do
       local layer = X.ensureObjLayer(oi, map)
-      if t then
-        -- each object's layer gets the parts of the image its faces use
-        local img = X.celImage(layer, spr.frames[1])
-        for _, f in ipairs(mesh.faces) do
-          if f.o == oi and f.uv and M.isForeignUV(f) then
-            local r = M.uvRect(f)
-            for yy = max(0, r.y), min(th, r.y + r.h) - 1 do
-              for xx = max(0, r.x), min(tw, r.x + r.w) - 1 do img:drawPixel(xx, yy, t:getPixel(xx, yy)) end
+      local img = X.celImage(layer, spr.frames[1])
+      for fi, f in ipairs(mesh.faces) do
+        if f.o == oi and f.uv then
+          -- each object's layer gets the parts of the picture its faces use,
+          -- wherever they ended up
+          local fn = texImg and was[fi] and M.uvAffine(f.uv, was[fi])
+          for _, r in ipairs(M.faceCover(f)) do
+            for y = max(0, r.y), min(spr.height, r.y + r.h) - 1 do
+              for px = max(0, r.x), min(spr.width, r.x + r.w) - 1 do
+                local c = base
+                if fn then
+                  local u, v = fn(px + 0.5, y + 0.5)
+                  c = texImg:getPixel(max(0, min(texImg.width - 1, floor(u * kx))), max(0, min(texImg.height - 1, floor(v * ky))))
+                end
+                img:drawPixel(px, y, c)
+              end
             end
           end
         end
-        X.setCelImage(layer, spr.frames[1], img)
       end
+      for _, fr in ipairs(spr.frames) do X.setCelImage(layer, fr, Image(img)) end
     end
     if newSprite then
       -- the empty starting layer is not needed
@@ -6297,13 +6491,18 @@ function Panel.importOBJ()
       end
     end
   end)
+  end)
   app.refresh()
   S.mode = "object"
   S.objSel = {}
   for _, oi in ipairs(ids) do S.objSel[oi] = true end
   S.active = ids[#ids]
   frameModel()
-  if ok then say("Imported " .. #ids .. " object(s), " .. nfaces .. " faces") end
+  if ok then
+    say("Imported " .. #ids .. " object(s), " .. nfaces .. " faces"
+      .. ((data.tex and not texImg) and ". No texture: the file names no picture, or it is missing"
+        or texImg and texImg.width > 1024 and ". Its texture was scaled down to 1024 px" or ""))
+  end
   sceneChanged()
 end
 
@@ -6754,7 +6953,7 @@ function X.menuItems0(name)
       "-",
       { text = "Find a Command...", key = X.K.find, action = function() X.openFind() end },
       { text = "Split with texture", check = function() return (prefs.split or 0) > 0 end, action = toggleSplit },
-      { text = "Panel Position...", action = positionDialog },
+      { text = "Panel Position...", action = X.positionDialog },
       { text = "Reset Panel Position", action = resetPosition },
       { text = "Keys and Help...", key = "F1", action = function() X.openHelp() end },
       { text = "First Steps", check = function() return prefs.stepsDone ~= true end,

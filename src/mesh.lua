@@ -5261,6 +5261,10 @@ function M.parseOBJ(text)
   local objects = {}
   local cur
   local mtllib
+  local function num(x)
+    x = tonumber(x) or 0
+    return x == x and math.abs(x) < 1e7 and x or 0
+  end
   local function begin(name)
     cur = { name = name, faces = {} }
     objects[#objects+1] = cur
@@ -5270,14 +5274,14 @@ function M.parseOBJ(text)
     local tag, rest = line:match("^%s*(%S+)%s*(.*)$")
     if tag == "v" then
       local x, y, z = rest:match("^(%S+)%s+(%S+)%s+(%S+)")
-      V[#V+1] = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 }
+      V[#V+1] = { num(x), num(y), num(z) }
     elseif tag == "vt" then
       local u, v = rest:match("^(%S+)%s*(%S*)")
-      VT[#VT+1] = { tonumber(u) or 0, tonumber(v) or 0 }
+      VT[#VT+1] = { num(u), num(v) }
     elseif tag == "o" or (tag == "g" and (not cur or #cur.faces > 0)) then
       begin(rest ~= "" and rest or "Object")
     elseif tag == "mtllib" then
-      mtllib = rest
+      mtllib = rest:gsub("%s+$", "")
     elseif tag == "f" then
       if not cur then begin("Object") end
       local fv, fuv, okUV = {}, {}, true
@@ -5329,7 +5333,8 @@ function M.addOBJ(mesh, parsed, opts)
   end
   local off = { 0, 0, 0 }
   if opts.floor and mn[1] < math.huge then
-    off = { -(mn[1] + mx[1]) / 2 + (opts.x or 0), -mn[2], -(mn[3] + mx[3]) / 2 }
+    -- (opts.x = where its left side goes; else it stands in the middle)
+    off = { opts.x and opts.x - mn[1] or -(mn[1] + mx[1]) / 2, -mn[2], -(mn[3] + mx[3]) / 2 }
   end
   local ids = {}
   for _, o in ipairs(parsed.objects) do
