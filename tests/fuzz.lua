@@ -62,7 +62,7 @@ local ops = {
   { 3, function() note("redo"); app.command.Redo() end },
   { 5, function() local s = ({"object","edit","edit","paint","uvedit"})[rnd(5)]; note("mode", s); T.setMode(s) end },
   { 6, function() -- a random menu item (no dialogs that make new sprites)
-      local S = P._state(); if S.modal or S.slide or not S.mesh then return end
+      local S = P._state(); if S.modal or S.slide or not S.mesh or S.page then return end
       local names = S.mode == "edit" and {"mesh","uv","select","add"} or S.mode == "object" and {"object","add","animate","uv"} or S.mode == "uvedit" and {"uvs"} or {"view"}
       T.openMenu(names[rnd(#names)], 30, 22); local it = S.menu.items[rnd(#S.menu.items)]; S.menu = nil
       if it ~= "-" and not it.text:find("%.%.%.") and not it.text:find("Size:") then note("menu", it.text); handlers.onmousedown{x=-1,y=-1,button=99}
@@ -93,9 +93,19 @@ for seed = SEED0, SEED0 + SEEDS - 1 do
     for step = 1, STEPS do
       -- (small models keep the run short)
       local S = P._state()
-      if S.mesh and #S.mesh.faces > 500 and not S.modal and not S.slide then T.setMode("object"); S.objSel = {}; for oi = 2, #S.mesh.objects do S.objSel[oi] = true end; note("trim")
+      if S.page and rnd(3) == 1 then   -- a 2D drawing is open: draw, go back
+        local s, link, r = app.sprite, S.flatLink, rnd(5)
+        if r <= 2 and #s.layers > 1 and s.layers[2].isImage then note("draw 2D")
+          local im = Image(s.width, s.height, ColorMode.RGB); im:clear(Rectangle(rnd(s.width) - 1, rnd(s.height) - 1, rnd(9), rnd(9)), 0xff000000 + rnd(0xffffff))
+          local c = s.layers[2]:cel(app.frame); if c then c.image = im; c.position = Point(0, 0) else s:newCel(s.layers[2], app.frame, im, Point(0, 0)) end
+        elseif r == 3 then note("put on"); handlers.onkeydown{ code = "Enter", stopPropagation = function() end }
+        elseif r == 4 then note("back"); T.X.flat.cancel(link)
+        else note("close 2D"); s:close(); if not app.sprite then app.sprite = app.sprites[1] end end
+        paint(); S = P._state()
+      end
+      if S.mesh and not S.page and #S.mesh.faces > 500 and not S.modal and not S.slide then T.setMode("object"); S.objSel = {}; for oi = 2, #S.mesh.objects do S.objSel[oi] = true end; note("trim")
         if #S.mesh.objects == 1 then S.objSel = {[1]=true} end; T.delete() end
-      if not S.sprite or #S.mesh.objects == 0 then S.mode = "object"; note("cube"); T.add("cube") end
+      if not S.page and (not S.sprite or #S.mesh.objects == 0) then S.mode = "object"; note("cube"); T.add("cube") end
       local r = rnd(total)
       for _, o in ipairs(ops) do r = r - o[1]; if r <= 0 then o[2](); break end end
       paint()
@@ -105,7 +115,7 @@ for seed = SEED0, SEED0 + SEEDS - 1 do
         if m:find("attempt to") or m:find("bad arg") or m:find("internal") or m:find("deleted") or m:find("invalid") or m:find("expected") then error(m) end
       end
       if S.busy then error("busy stuck") end
-      if S.sprite ~= app.sprite then error("wrong sprite") end
+      if S.sprite ~= app.sprite and not (S.page and S.flatLink.spr == app.sprite) then error("wrong sprite") end
       if not S.modal and not S.slide and not (S.drag) and S.mesh then
         if S.afterCommit then error("stale afterCommit") end
         local p = S.sprite.properties("pixel3d")

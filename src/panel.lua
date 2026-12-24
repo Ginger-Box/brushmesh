@@ -473,7 +473,11 @@ end
 function X.onKey(fn) X.keyHooks[#X.keyHooks+1] = fn end
 -- fn(gc, vx, vy): draws over the 3D view (not in the UV editor)
 function X.onOverlay(fn) X.overlays[#X.overlays+1] = fn end
--- events: attach, detach, commit(label), mode(mode)
+-- events: attach, detach, commit(label), mode(mode), site (another tab)
+-- S.page = { paint(gc), down/move/up/wheel(ev), key(k, shift, ctrl, alt, ev),
+-- hint }: a module's own page in the whole panel, instead of the 3D editor
+-- X.headButtons[mode]: { { label, tip, action }, ... } in the header
+X.headButtons = {}
 function X.on(name, fn) local l = X.events[name] or {}; X.events[name] = l; l[#l+1] = fn end
 function X.fire(name, ...) for _, fn in ipairs(X.events[name] or {}) do fn(...) end end
 
@@ -1139,6 +1143,7 @@ function X.linkLayers()
 end
 
 local function attachSprite(spr, force)
+  if X.holdSprite and X.holdSprite(spr, force) then return end
   if S.sprite == spr and not force then return end
   detachSprite()
   S.sel = emptySel(S.sel and S.sel.mode)
@@ -1208,6 +1213,7 @@ end
 
 local function onSiteChange()
   if not S then return end
+  X.fire("site")
   if app.sprite ~= S.sprite then attachSprite(app.sprite)
   elseif S.sprite then
     X.followLayer()
@@ -1246,7 +1252,9 @@ end
 
 local function panelBounds()
   local x, y, w, h = workspaceRect()
-  local split = prefs.split or 0
+  local split, barH = prefs.split or 0, nil
+  if X.boundsNow then split, barH = X.boundsNow(split) end
+  if barH then h = barH end
   if split > 0 then
     local leftW = floor(w * split)
     x, w = x + leftW, w - leftW
@@ -2974,12 +2982,12 @@ function X.updateShape(lx, ly, shift)
   recolorAll(changed)
 end
 
-local function endStroke()
+local function endStroke(label)
   local st = S.stroke
   S.stroke = nil
   if not st or not st.changed then return end
   S.busy = true
-  local ok, err = pcall(app.transaction, "Paint 3D", function()
+  local ok, err = pcall(app.transaction, label or "Paint 3D", function()
     for layer, e in pairs(st.layers) do X.setCelImage(layer, st.frame, e.img) end
   end)
   S.busy = false
@@ -6835,9 +6843,13 @@ local function drawHeader(gc)
     rbutton(20, { icon = "find", tip = TIPS.find, active = S.find ~= nil, action = function() X.openFind() end })
     rx = rx - 2
   end
-  local brushLabel = "Size " .. S.brush
+  local brushLabel = "Size " .. (X.sizeNow and X.sizeNow() or S.brush)
   local brushW = (S.mesh and S.mode == "paint") and textW(gc, brushLabel) + 10 + 32 + 22 + 6 or 0
   if rx - x - brushW < 16 then brushW = 0 end
+  for _, b in ipairs(S.mesh and X.headButtons[S.mode] or {}) do
+    local w = textW(gc, b.label) + 12
+    if rx - w - x - need - brushW > 6 then rbutton(w, b); rx = rx - 4 end
+  end
   -- buttons that are also in the menus give way first
   local wSplit = textW(gc, "Split") + 12
   local wShade, wXray = textW(gc, "Shade") + 12, textW(gc, "X-Ray") + 12
@@ -6924,6 +6936,7 @@ X.HINTS = {
 }
 
 local function statusHint()
+  if S.page and not S.hoverTip then return S.page.hint or "" end
   if S.help then return "Wheel or arrows scroll | Esc closes" end
   if S.find then
     local e = S.find.list[S.find.sel]
@@ -9056,6 +9069,7 @@ local function onPaint(ev)
   S.hits = {}
   S.cornerBox = nil
   S.stripH = X.stripHeight()
+  if S.page then S.stripH = 0; S.page.paint(gc); return end
 
   local vx, vy, vw, vh = viewport()
   if S.sprite and S.mesh and S.mode == "uvedit" then
@@ -9177,6 +9191,7 @@ end
 local function onMouseDown(ev)
   setMouse(ev)
   hideTip()
+  if S.page then S.page.down(ev); return end
   local x, y = ev.x, ev.y
 
   if S.menu and X.menuDown(ev) then
@@ -9316,6 +9331,7 @@ end
 
 local function onMouseMove(ev)
   setMouse(ev)
+  if S.page then S.page.move(ev); return end
   local lx, ly = S.mouse.lx, S.mouse.ly
   local d = S.drag
 
@@ -9428,6 +9444,7 @@ end
 
 local function onMouseUp(ev)
   setMouse(ev)
+  if S.page then S.page.up(ev); return end
   local d = S.drag
   S.drag = nil
   if S.modal and S.modal.drag then confirmModal() return end
@@ -9461,6 +9478,7 @@ end
 
 local function onWheel(ev)
   setMouse(ev)
+  if S.page then S.page.wheel(ev); return end
   local dy = ev.deltaY or 0
   if S.menu or S.find or S.help then
     local d = dy > 0 and 1 or dy < 0 and -1 or 0
@@ -9584,6 +9602,11 @@ local function onKeyDown(ev)
   local shift = ev.shiftKey
   local handled = true
   hideTip()
+  if S.page then
+    if S.page.key(k, shift, ctrl, alt, ev) then pcall(function() ev:stopPropagation() end) end
+    if S then requestPaint() end
+    return
+  end
 
   -- while an edit runs, other keys do nothing (here or in Aseprite)
   local modKey = k:match("^control") or k:match("^shift") or k:match("^alt") or k:match("^meta")
@@ -9840,6 +9863,9 @@ function Panel.init(meshLib, renderLib, plugin, host)
   E.growCanvas, E.newPlacement = growCanvas, newPlacement
   Panel._loadTheme = loadTheme
   E.strokeSegs, E.undo, E.redo, E.frameModel, E.setView, E.currentTool = strokeSegs, undo, redo, frameModel, setView, currentTool
+  E.updateDisplay, E.drawStatus, E.drawTooltip, E.drawGizmo, E.applyBounds = updateDisplay, drawStatus, drawTooltip, drawGizmo, applyBounds
+  E.hitAt, E.inViewport, E.lowresOn, E.lowresOffLater, E.clearSel = hitAt, inViewport, lowresOn, lowresOffLater, emptySel
+  E.HEADER_H, E.TOOL_W, E.STATUS_H = HEADER_H, TOOL_W, STATUS_H
   -- the modules sit next to this file (tests give the folder as a parameter)
   local dir = plugin and plugin.path or app.params.src
   if dir and not Panel._noModules then
