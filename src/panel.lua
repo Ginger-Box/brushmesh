@@ -5126,7 +5126,18 @@ function X.bakeSprites(o)
       bake.anchor = anchor
       local c, x0, y0, x1, y1 = R.bakeFrame({ mesh = { verts = verts, faces = mesh.faces, objects = mesh.objects },
         MeshLib = M, hidden = hid, texOf = function(oi) return byObj[oi] or tex end }, V, bake)
-      out[#out+1] = c or {}
+      -- (its pixels are packed right away: the next frame reuses the list)
+      local got = c and { x0 = x0, y0 = y0, x1 = x1, y1 = y1 } or {}
+      if c then
+        local n, fill = x1 - x0 + 1, o.bg or 0
+        local fmt, row = "<" .. string.rep("I4", n), {}
+        for y = y0, y1 do
+          local at = y * size.w + x0
+          for x = 1, n do row[x] = c[at + x] or fill end
+          got[y] = string.pack(fmt, table.unpack(row, 1, n))
+        end
+      end
+      out[#out+1] = got
       durations[#out] = S.sprite.frames[fr].duration
       -- the part every frame uses (frames stay aligned when cropped)
       if c then bx0, by0, bx1, by1 = min(bx0, x0), min(by0, y0), max(bx1, x1), max(by1, y1) end
@@ -5160,16 +5171,20 @@ function X.bakeSprites(o)
     W, H = bx1 - bx0 + 1 + 2 * p, by1 - by0 + 1 + 2 * p
   end
   local images = {}
-  local fmt, fill = "<" .. string.rep("I4", W), o.bg or 0
+  local fill = string.pack("<I4", o.bg or 0)
+  local empty = fill:rep(W)
   for i, c in ipairs(out) do
     local rows = {}
+    local left, right = "", ""
+    if c.x0 then left, right = fill:rep(max(0, min(W, c.x0 - cx))), fill:rep(max(0, min(W, cx + W - 1 - c.x1))) end
     for y = cy, cy + H - 1 do
-      local row = {}
-      for x = 1, W do
-        local sx = cx + x - 1
-        row[x] = sx >= 0 and y >= 0 and sx < size.w and y < size.h and c[y * size.w + sx + 1] or fill
+      local row = c[y]
+      if row then
+        -- (cut where the picture ends)
+        if c.x0 < cx or c.x1 >= cx + W then row = row:sub(max(0, cx - c.x0) * 4 + 1, (min(c.x1, cx + W - 1) - c.x0 + 1) * 4) end
+        row = left .. row .. right
       end
-      rows[#rows+1] = string.pack(fmt, table.unpack(row))
+      rows[#rows+1] = row or empty
     end
     local img = Image(W, H, ColorMode.RGB)
     img.bytes = table.concat(rows)
