@@ -8,13 +8,13 @@ Everything in quotes or under a heading is ready to paste. Lines starting with *
 
 **Kind of project:** Tool. **Pricing:** $0 or donate, or No payments. **Release status:** In development.
 
-**Platforms:** tick **macOS** only. Add Windows and Linux after the check on a real PC.
+**Platforms:** tick **macOS** and **Windows**. Not Linux.
 
 **Tags:** aseprite, pixel-art, 3d, low-poly, sprites, isometric, top-down, game-development, textures, psx
 
 **AI generation disclosure:** Yes. Tick **Code**, and **Graphics** too: the eight ready models and their textures were made in code by the AI. Tick **Text** if you publish this text as it is.
 
-**Uploads:** `brushmesh-0.9.0.aseprite-extension` (macOS) and `GUIDE.md`
+**Uploads:** `brushmesh-0.9.0.aseprite-extension` (macOS, Windows) and `GUIDE.md`
 
 ---
 
@@ -53,7 +53,8 @@ Need to change something? Fix it once on the model and render again. You don't r
 
 - Aseprite 1.3.16 or newer (sold separately)
 - **macOS:** tested, on Apple silicon with Aseprite 1.3.18.7
-- **Windows and Linux: not tested yet.** The extension is the same file, so you can try it, but I can't promise it works. If you do, please tell me what happened.
+- **Windows:** tested on Windows 11 in a virtual machine on a Mac (ARM, where Windows translates the x64 Aseprite), not yet on an ordinary Intel/AMD PC. If something is off on yours, please tell me.
+- **Linux: not tested.** The extension is the same file, so you can try it, but I can't promise it works.
 
 **Known limits**
 
@@ -63,7 +64,7 @@ Need to change something? Fix it once on the model and render again. You don't r
 
 **Install**
 
-Download the file, double-click it and click Install. Then open File > Brushmesh > New 3D Model. The guide has five steps to your first sprite and all the keys.
+Download the file. In Aseprite open Edit > Preferences > Extensions, click Add Extension and pick it. Then open File > Brushmesh > New 3D Model. The guide has five steps to your first sprite and all the keys.
 
 **License**
 

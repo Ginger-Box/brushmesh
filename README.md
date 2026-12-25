@@ -4,7 +4,7 @@ Paint right on a low-poly 3D model inside [Aseprite](https://www.aseprite.org) a
 
 - **[Guide](docs/GUIDE.md)**: install, five steps to the first sprite, keys, known limitations
 - Needs Aseprite 1.3.16 or newer
-- Tested on macOS. **Windows and Linux are not tested on real machines yet**
+- Tested on macOS, and on Windows 11 in a virtual machine (ARM, where Windows translates the x64 Aseprite). **An ordinary Intel/AMD PC and Linux are not tested yet**
 
 **The code was written with AI (Claude).** The plugin was designed, directed and tested by Ginger.
 

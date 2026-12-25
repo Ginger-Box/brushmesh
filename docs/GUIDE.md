@@ -7,7 +7,7 @@ Version 0.9.0. Needs **Aseprite 1.3.16 or newer** (Help > About shows yours).
 ## Install
 
 1. Download `brushmesh-0.9.0.aseprite-extension`.
-2. Double-click it, or in Aseprite open **Edit > Preferences > Extensions > Add Extension** and pick the file.
+2. In Aseprite open **Edit > Preferences > Extensions > Add Extension** and pick the file. On a Mac a double-click on the file does the same; on Windows it may not, the Steam version does not register the file type.
 3. Click **Install**. No restart is needed.
 4. You now have **File > Brushmesh**.
 
@@ -109,7 +109,7 @@ On a Mac, some keys belong to Aseprite's menu bar, so Brushmesh uses other ones 
 
 ## Known limitations
 
-- **Tested on macOS only so far** (Apple silicon, Aseprite 1.3.18.7). Windows and Linux use the same code but have not been tried on real machines yet. Please tell me how it goes.
+- **Tested on macOS** (Apple silicon) **and on Windows 11 in a virtual machine (ARM, where Windows translates the x64 Aseprite)**, with Aseprite 1.3.18.7. An ordinary Intel/AMD PC and Linux use the same code but have not been tried yet. Please tell me how it goes.
 - Made for low-poly models. Above about 6000 faces it gets slow, and import warns you.
 - It draws with the processor, not the graphics card. A very large window is slower.
 - Imports OBJ only.
