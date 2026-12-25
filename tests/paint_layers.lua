@@ -242,7 +242,7 @@ layered(64, 64); do
   local bad = 0 for fi in ipairs(S.mesh.faces) do for k in pairs(X.faceCells(fi)) do if tex:getPixel(k%65536,k//65536) ~= ref:getPixel(k%65536,k//65536) then bad = bad + 1 end end end
   check(bad == 0, "a hidden object still has its texture in the file"); spr.layers[1].isVisible = true; X.pullLayers()
   local _, by = X.texturesAt(spr.frames[1]); bad = 0; paint(); for i, v in ipairs(S.texByObj[1].pix) do if by[1].pix[i] ~= v then bad = bad + 1 end end check(bad == 0, "sprites use the same texture")
-  for _, fmt in ipairs({ "OBJ (+ MTL + PNG)", "PLY (+ PNG)", "glTF (one file, texture inside)" }) do NEXT_DATA = { ok = true, path = OUT .. "/pl_export.obj", fmt = fmt, unit = 16 }; T.export(); noErr(fmt) end
+  for _, fmt in ipairs({ "OBJ (+ MTL + PNG)", "PLY (+ PNG)", "glTF (the same as text)" }) do NEXT_DATA = { ok = true, path = OUT .. "/pl_export.obj", fmt = fmt, unit = 16 }; T.export(); noErr(fmt) end
   local f = Image { fromFile = OUT .. "/pl_export.png" }; check(f:isEqual(ref), "the PNG has all layers")
 end
 

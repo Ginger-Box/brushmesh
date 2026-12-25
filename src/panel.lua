@@ -6208,8 +6208,8 @@ function X.gltfAnim()
   return { step = data.step, clips = clips }
 end
 
-X.EXPORT = { "glTF (one file, texture inside)", "OBJ (+ MTL + PNG)", "STL (shape only, 3D printing)", "PLY (+ PNG)" }
-X.EXPORT_EXT = { "gltf", "obj", "stl", "ply" }
+X.EXPORT = { "GLB (one file, texture inside)", "glTF (the same as text)", "OBJ (+ MTL + PNG)", "STL (shape only, 3D printing)", "PLY (+ PNG)" }
+X.EXPORT_EXT = { "glb", "gltf", "obj", "stl", "ply" }
 -- An RGB image as the bytes of a PNG file, made here: a detour over a file on
 -- the disk costs two more permission questions of Aseprite
 function X.pngBytes(img)
@@ -6290,7 +6290,7 @@ local function exportOBJ()
     local docs = app.fs.joinPath(home, "Documents")
     start = app.fs.joinPath(app.fs.isDirectory(docs) and docs or home, app.fs.fileName(start))
   end
-  local function extOf(v) for i, t in ipairs(X.EXPORT) do if t == v then return X.EXPORT_EXT[i] end end return "gltf" end
+  local function extOf(v) for i, t in ipairs(X.EXPORT) do if t == v then return X.EXPORT_EXT[i] end end return "glb" end
   local function bare(p)
     local e = p:match("%.(%w+)$")
     if e and (" obj gltf glb stl ply mtl png "):find(" " .. e:lower() .. " ", 1, true) then return p:sub(1, -#e - 2) end
@@ -6304,10 +6304,10 @@ local function exportOBJ()
   d:check { id = "hidden", label = "Hidden objects", text = "include", selected = false }
   local animated = X.hasAnim() and #spr.frames > 1
   if animated then
-    d:check { id = "anim", label = "Animation", text = "glTF: include it (one per timeline tag)", selected = true }
+    d:check { id = "anim", label = "Animation", text = "GLB, glTF: include it (one per timeline tag)", selected = true }
     d:check { id = "pose", label = "Pose", text = "OBJ, STL, PLY: as on this frame", selected = true }
   end
-  X.note(d, "glTF is the best choice for Godot, Unity and Blender: crisp pixels, parts, parents and animation.")
+  X.note(d, "GLB is the best choice for Godot, Unity and Blender: crisp pixels, parts, parents and animation.")
   d:button { id = "ok", text = "Export", focus = true }
   d:button { id = "cancel", text = "Cancel" }
   d:show()
@@ -6333,8 +6333,9 @@ local function exportOBJ()
   prefs.exportFmt, prefs.exportUnit = data.fmt, max(1, tonumber(data.unit) or 16)
   -- the exported mesh: visible objects only unless asked otherwise
   local mesh = S.mesh
-  local useAnim = animated and ext == "gltf" and data.anim
-  if animated and ext ~= "gltf" and data.pose then mesh = M.copy(X.posedMesh(X.curFrame())) end
+  local gltf = ext == "glb" or ext == "gltf"
+  local useAnim = animated and gltf and data.anim
+  if animated and not gltf and data.pose then mesh = M.copy(X.posedMesh(X.curFrame())) end
   if not data.hidden then
     local hid = hiddenSet()
     if next(hid) then
@@ -6366,9 +6367,9 @@ local function exportOBJ()
     write(base .. ".mtl", "newmtl texture\nKd 1 1 1\nKs 0 0 0\nillum 1\nmap_Kd " .. name .. ".png\n")
     writeTex()
     made = name .. ".obj, .mtl, .png (blurry in Blender? set the texture to Closest)"
-  elseif ext == "gltf" then
-    write(path, M.toGLTF(mesh, W, H, X.pngBytes(tex), unit, useAnim and X.gltfAnim() or nil))
-    made = name .. ".gltf (texture inside)"
+  elseif gltf then
+    write(path, M.toGLTF(mesh, W, H, X.pngBytes(tex), unit, useAnim and X.gltfAnim() or nil, ext == "glb"))
+    made = name .. "." .. ext .. " (texture inside)"
   elseif ext == "stl" then
     write(path, M.toSTL(mesh, name, unit))
     made = name .. ".stl"
@@ -7054,7 +7055,7 @@ function X.menuItems0(name)
       { text = "Use This Sprite as Texture...", action = convertSprite },
       "-",
       { text = "Import OBJ...", action = function() Panel.importOBJ() end },
-      { text = "Export Model (OBJ, glTF, STL, PLY)...", action = exportOBJ },
+      { text = "Export Model (GLB, glTF, OBJ, STL, PLY)...", action = exportOBJ },
       { text = "Snapshot View to New Sprite", action = snapshot },
       { text = "Render Sprites...", key = X.K.render, action = function() X.renderSprites() end },
       { text = "Scene: Background & Light...", action = X.sceneDialog },

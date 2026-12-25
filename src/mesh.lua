@@ -5172,7 +5172,9 @@ end
 -- posed further in the game engine.
 -- anim (optional) = { step = bool, clips = { { name, times = { seconds },
 --   poses = { { [oi] = pose }, ... one per time } } } }: one animation per clip
-function M.toGLTF(mesh, texW, texH, pngBytes, unitScale, anim)
+-- glb = true: the same as one binary .glb (smaller; the texture and the
+-- numbers are stored as they are instead of as text)
+function M.toGLTF(mesh, texW, texH, pngBytes, unitScale, anim, glb)
   unitScale = unitScale or 1/16
   local pivots, parent, used = {}, {}, {}
   for oi in ipairs(mesh.objects) do pivots[oi] = M.pivotOf(mesh, oi); parent[oi] = M.parentOf(mesh, oi) end
@@ -5289,18 +5291,31 @@ function M.toGLTF(mesh, texW, texH, pngBytes, unitScale, anim)
       end
     end
   end
+  local image = '"uri":"data:image/png;base64,' .. (glb and "" or M.base64(pngBytes or "")) .. '"'
+  if glb then
+    bin[#bin+1] = pngBytes or ""
+    bufferViews[#bufferViews+1] = string.format('{"buffer":0,"byteOffset":%d,"byteLength":%d}', binLen, #(pngBytes or ""))
+    image = '"bufferView":' .. (#bufferViews - 1)
+  end
   local data = table.concat(bin)
   -- empty lists are not allowed in glTF: leave them out
   local function list(key, t) return #t > 0 and ('"' .. key .. '":[' .. table.concat(t, ",") .. '],') or "" end
-  return '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
+  local json = '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
     .. '"scenes":[{' .. (#roots > 0 and '"nodes":[' .. table.concat(roots, ",") .. "]" or "") .. '}],'
     .. list("nodes", nodes) .. list("meshes", meshes)
     .. '"materials":[{"name":"texture","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"alphaMode":"MASK","alphaCutoff":0.5,"doubleSided":false}],'
     .. '"textures":[{"sampler":0,"source":0}],'
     .. '"samplers":[{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}],'
     .. list("animations", animations) .. list("accessors", accessors) .. list("bufferViews", bufferViews)
-    .. (#data > 0 and '"buffers":[{"byteLength":' .. #data .. ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"}],' or "")
-    .. '"images":[{"mimeType":"image/png","uri":"data:image/png;base64,' .. M.base64(pngBytes or "") .. '"}]}'
+    .. (#data > 0 and '"buffers":[{"byteLength":' .. #data
+      .. (glb and "" or ',"uri":"data:application/octet-stream;base64,' .. M.base64(data) .. '"') .. '}],' or "")
+    .. '"images":[{"mimeType":"image/png",' .. image .. '}]}'
+  if not glb then return json end
+  -- header, then two chunks, each filled up to a multiple of 4 bytes
+  json = json .. (" "):rep(-#json % 4)
+  data = data .. ("\0"):rep(-#data % 4)
+  return string.pack("<c4I4I4", "glTF", 2, 12 + 8 + #json + 8 + #data)
+    .. string.pack("<I4c4", #json, "JSON") .. json .. string.pack("<I4c4", #data, "BIN\0") .. data
 end
 
 --[[

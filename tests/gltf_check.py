@@ -9,7 +9,16 @@ def fail(m): raise SystemExit("FAIL: " + m)
 def need(c, m):
     if not c: fail(m)
 
-g = json.load(open(sys.argv[1], encoding="utf-8"))
+blob = None
+if sys.argv[1].endswith(".glb"):
+    d = open(sys.argv[1], "rb").read()
+    magic, ver, total = struct.unpack("<4sII", d[:12])
+    need(magic == b"glTF" and ver == 2 and total == len(d), "glb header")
+    n, kind = struct.unpack("<I4s", d[12:20]); need(kind == b"JSON" and n % 4 == 0, "glb JSON chunk")
+    g = json.loads(d[20:20 + n].decode("utf-8")); at = 20 + n
+    n2, kind = struct.unpack("<I4s", d[at:at + 8]); need(kind == b"BIN\0" and n2 % 4 == 0, "glb BIN chunk")
+    blob = d[at + 8:at + 8 + n2]; need(at + 8 + n2 == len(d) and len(blob) == n2, "glb length")
+else: g = json.load(open(sys.argv[1], encoding="utf-8"))
 need(g["asset"]["version"] == "2.0", "version")
 KNOWN = {"asset","scene","scenes","nodes","meshes","materials","textures","samplers","images","animations","accessors","bufferViews","buffers"}
 need(set(g) <= KNOWN, "unknown top level keys %s" % (set(g) - KNOWN))
@@ -17,6 +26,8 @@ for k, v in g.items():
     if isinstance(v, list): need(len(v) > 0, "empty list " + k)
 bufs = []
 for b in g.get("buffers", []):
+    if blob is not None:
+        need("uri" not in b and 0 <= len(blob) - b["byteLength"] < 4, "glb buffer"); bufs.append(blob[:b["byteLength"]]); continue
     head, data = b["uri"].split(",", 1)
     need(head == "data:application/octet-stream;base64", "buffer uri")
     raw = base64.b64decode(data, validate=True)
@@ -90,10 +101,15 @@ for a in g.get("animations", []):
             for q in out: need(abs(sum(x * x for x in q) - 1) < 1e-4, "key rotation length")
         tracks[t] = (ti, out)
     clips[a["name"]] = tracks
-need(all(used), "a buffer view nobody uses")
 for im in g["images"]:
+    if blob is not None:
+        v = g["bufferViews"][im["bufferView"]]; used[im["bufferView"]] += 1
+        need("uri" not in im and "target" not in v and im["mimeType"] == "image/png", "glb image")
+        p = bufs[0][v["byteOffset"]:v["byteOffset"] + v["byteLength"]]
+        need(p[:8] == b"\x89PNG\r\n\x1a\n" and p[-8:-4] == b"IEND", "glb: not a PNG"); continue
     head, data = im["uri"].split(",", 1); need(head == "data:image/png;base64", "image uri")
     need(base64.b64decode(data, validate=True)[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG")
+need(all(used), "a buffer view nobody uses")
 need(g["samplers"][0]["magFilter"] == 9728, "nearest filter")
 
 def world(clip, time, i, p):

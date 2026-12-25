@@ -101,15 +101,15 @@ app.command.Undo(); app.command.Undo(); T.siteChange()
 -- export
 local function files(b, ...) for _, x in ipairs({...}) do os.remove(b..x) end end
 local base = OUT.."/exp model v1.2"
-files(base, ".obj", ".mtl", ".png", ".gltf", ".stl", ".ply")
+files(base, ".obj", ".mtl", ".png", ".glb", ".gltf", ".stl", ".ply")
 DLG.next = function(d) see("export")(d); d:set("path", base..".obj"); d:press("cancel") end; T.export(); check(not app.fs.isFile(base..".obj"), "export: cancel")
-for i, x in ipairs({ "gltf", "obj", "stl", "ply" }) do
+for i, x in ipairs({ "glb", "gltf", "obj", "stl", "ply" }) do
   DLG.next = function(d) d:set("fmt", d.byId.fmt.o.options[i]); d:set("path", base); d:press("ok") end; T.export()
   local e1 = err(); if e1 then print("     "..e1) end; check(app.fs.isFile(base.."."..x) and not e1, "export "..x.." (a dot in the name stays)")
 end
 local before = #alerts; answer = 2
 local mark = io.open(base..".png", "wb"); mark:write("mine"); mark:close(); X.exported = {}
-DLG.next = function(d) d:set("fmt", d.byId.fmt.o.options[2]); d:set("path", base..".obj"); d:press("ok") end; T.export()
+DLG.next = function(d) d:set("fmt", d.byId.fmt.o.options[3]); d:set("path", base..".obj"); d:press("ok") end; T.export()
 mark = io.open(base..".png", "rb"); check(mark:read("a") == "mine" and #alerts == before + 1, "asks before it replaces files: "..tostring(alerts[#alerts])); mark:close(); answer = 1
 DLG.next = function(d) d:set("path", base..".obj"); d:press("ok") end; T.export(); err()
 DLG.next = function(d) d:set("path", OUT.."/no such folder/x.obj"); d:press("ok") end; T.export(); e = err(); check(e and e:find("rite"), "folder that is not there: "..tostring(e))

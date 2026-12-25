@@ -2,16 +2,24 @@
 local H = dofile(app.params.src .. "/../tests/lib_rig.lua")
 local check, M, X, T = H.check, H.M, H.X, H.T
 local S = H.open("empty")
-local function run(file, expected)
+local run; function run(file, expected)
   local cmd = string.format("python3 '%s' '%s' %s 2>&1", app.params.src .. "/../tests/gltf_check.py", file, expected and ("'" .. expected .. "'") or "")
   local p = assert(io.popen(cmd)); local out = p:read("a"); p:close()
   check(out:match("^glTF ok"), out:gsub("%s+$", ""))
+  if file:find("%.gltf$") then
+    run(file:gsub("%.gltf$", ".glb"), expected)
+    local a, b = app.fs.fileSize(file), app.fs.fileSize((file:gsub("%.gltf$", ".glb")))
+    check(b < a, "the .glb is smaller: " .. b .. " / " .. a)
+  end
 end
 local function export(name, o)
-  local d = { ok = true, fmt = "glTF (one file, texture inside)", path = H.OUT .. "/" .. name, unit = "16", hidden = false, anim = true, pose = true }
+  local d = { ok = true, fmt = X.EXPORT[2], path = H.OUT .. "/" .. name, unit = "16", hidden = false, anim = true, pose = true }
   for k, v in pairs(o or {}) do d[k] = v end
   os.remove(d.path .. ".gltf")   -- (it would ask before replacing it)
   NEXT_DATA = d; T.export()
+  -- the same as .glb: everything the checker asks of the text file
+  local b = {}; for k, v in pairs(d) do b[k] = v end
+  b.fmt = X.EXPORT[1]; os.remove(d.path .. ".glb"); NEXT_DATA = b; T.export()
   return H.OUT .. "/" .. name .. ".gltf"
 end
 -- where the export must put sample points, from the panel's own poses
@@ -58,7 +66,7 @@ S.mesh.objects[H.obj("Body")].hidden = false; T.layerMap()[S.mesh.objects[H.obj(
 T.siteChange(); H.paint(); H.frame(1)
 -- the same model as OBJ on this frame, for blender_import.py
 for _, e in ipairs({ "obj", "mtl", "png" }) do os.remove(H.OUT .. "/g_obj." .. e) end
-NEXT_DATA = { ok = true, fmt = X.EXPORT[2], path = H.OUT .. "/g_obj.obj", unit = "16", hidden = false, pose = true }; T.export()
+NEXT_DATA = { ok = true, fmt = X.EXPORT[3], path = H.OUT .. "/g_obj.obj", unit = "16", hidden = false, pose = true }; T.export()
 local mtl = io.open(H.OUT .. "/g_obj.mtl"):read("a")
 check(mtl:find("map_Kd g_obj.png", 1, true) and app.fs.isFile(H.OUT .. "/g_obj.png"), "OBJ: texture next to the file")
 print("ALL DONE")
