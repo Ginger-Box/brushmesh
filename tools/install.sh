@@ -7,14 +7,8 @@ cd "$(dirname "$0")/.."
 tools/build.sh
 EXT="$HOME/Library/Application Support/Aseprite/extensions"
 DEST="$EXT/brushmesh"
-# before the release it was called pixel3d: the folder moves, its settings too.
-# Not while Aseprite runs, which has that folder in use
-if [ -d "$EXT/pixel3d" ] && [ ! -d "$DEST" ]; then
-  if pgrep -xq aseprite; then
-    echo "NOT installed: close Aseprite first (the folder pixel3d becomes brushmesh)"; exit 1
-  fi
-  mv "$EXT/pixel3d" "$DEST"
-fi
+# the copy installed before the release keeps its folder name and its settings
+[ -d "$DEST" ] || [ ! -d "$EXT/pixel3d" ] || DEST="$EXT/pixel3d"
 if [ -d "$DEST" ]; then
   # code first, build stamp last, so a reload never sees half-copied files
   rm -f "$DEST"/x_*.lua

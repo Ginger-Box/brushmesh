@@ -1270,9 +1270,14 @@ end
 -------------------------------------------------------------------------------
 -- measured on Aseprite's two built-in layouts so the panel's frame lands on
 -- Aseprite's own borders: the usual one (palette left, tools right) and the
--- mirrored one. The timeline at the bottom stays free
-X.MARGINS = { default = { l = 81, t = 38, r = 19, b = 100 }, mirrored = { l = 22, t = 49, r = 69, b = 132 } }
+-- mirrored one. b leaves the timeline free (timeline = its usual height more)
+X.MARGINS = { default = { l = 81, t = 38, r = 19, b = 18, timeline = 154 }, mirrored = { l = 22, t = 38, r = 80, b = 18, timeline = 154 } }
 local MARGINS_VERSION = 3
+
+function X.timelineOpen()
+  local ok, open = pcall(function() return app.preferences.general.visible_timeline end)
+  return not ok or open ~= false
+end
 
 local function margins()
   if prefs.marginsVersion ~= MARGINS_VERSION then
@@ -1281,8 +1286,8 @@ local function margins()
   end
   local ok, layout = pcall(function() return app.preferences.general.workspace_layout end)
   local d = X.MARGINS[ok and layout == "_mirrored_default_" and "mirrored" or "default"]
-  local m = type(prefs.margins) == "table" and prefs.margins or d
-  return { l = m.l or d.l, t = m.t or d.t, r = m.r or d.r, b = m.b or d.b }
+  local m = type(prefs.margins) == "table" and prefs.margins or {}
+  return { l = m.l or d.l, t = m.t or d.t, r = m.r or d.r, b = m.b or d.b + (X.timelineOpen() and d.timeline or 0) }
 end
 
 local function workspaceRect()
@@ -8577,6 +8582,15 @@ function X.drawChoices(gc, title, rows)
   end
 end
 
+-- the rendered sprite itself: big, from its first frame, with the timeline
+-- open, where each direction has its tag
+function X.showRendered()
+  Panel.close()
+  pcall(function() app.frame = app.sprite.frames[1] end)
+  pcall(function() if #app.sprite.frames > 1 then app.command.Timeline { open = true } end end)
+  pcall(function() app.command.FitScreen() end)
+end
+
 function X.drawEmpty(gc)
   local spr = app.sprite
   -- just rendered: the new sprite lies under the panel
@@ -8585,7 +8599,7 @@ function X.drawEmpty(gc)
     for _, other in ipairs(app.sprites) do
       if other.id == made.from then
         X.drawChoices(gc, "Your sprites are ready, in this new tab", {
-          { "Show Them", "closes the panel; Show / Hide 3D Panel opens it again", function() Panel.close() end },
+          { "Show Them", "closes the panel; Show / Hide 3D Panel opens it again", X.showRendered },
           { "Back to the Model", "the sprites stay open in their tab", function() app.sprite = other end },
         })
         return
@@ -10377,11 +10391,12 @@ function Panel.open()
   local dlg = Dialog {
     title = "Brushmesh",
     notitlebar = true,
+    resizeable = false,   -- by its own edges, which remember the size (see "resize")
     onclose = function()
       if S then local st = S; S = nil; cleanup(st) end
     end,
   }
-  S.dlg = dlg
+  S.dlg, S.timelineOpen = dlg, X.timelineOpen()
   dlg:canvas {
     id = "view", width = 320, height = 240, hexpand = true, vexpand = true, autoscaling = true,
     onpaint = safe(onPaint, true),
@@ -10419,6 +10434,9 @@ function Panel.open()
     S.layerTimer = Timer { interval = 0.5, ontick = safe(function()
       if not S then return end
       if S.sprite and S.sprite == app.sprite then X.pullLayers() end
+      -- the timeline was opened or closed: make room for it
+      local open = X.timelineOpen()
+      if open ~= S.timelineOpen and not S.drag then S.timelineOpen = open; applyBounds(); requestPaint() end
       -- a newer build in the extension folder: reload while open
       S.updTick = (S.updTick or 0) + 1
       if S.updTick % 4 == 0 and Panel._host and Panel._host.checkUpdate and not X.loading and not S.modal and not S.stroke and not S.drag and not S.slide and not S.menu then
