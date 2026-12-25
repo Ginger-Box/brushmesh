@@ -88,7 +88,7 @@ for _, v in ipairs({ "front", "side", "top" }) do
   X.refDialog(v); check(props().refs[v] and not err(), v.." reference kept"); paint("ref_"..v)
 end
 T.setView(180, 0); paint("ref_back"); T.setView(30, 20); paint(); check(not S.refNow, "no picture from an angle")
-DLG.next = function(d) d:set("path", bad); check(d.byId.info.o.text:find("not a picture") or d.byId.info.o.text:find("an't"), "wrong file: "..d.byId.info.o.text); paint(); d:press("cancel") end
+DLG.next = function(d) d:set("path", bad); check(d.byId.info.o.text:find("ot a picture") or d.byId.info.o.text:find("an't"), "wrong file: "..d.byId.info.o.text); paint(); d:press("cancel") end
 X.refDialog("front"); err(); paint(); check(props().refs.front.path == small and S.refNow == nil or S.refNow.ref.path == small, "cancel keeps the old picture")
 DLG.next = function(d) d:set("path", OUT.."/none.png"); im:saveAs(OUT.."/none.png"); d:set("path", OUT.."/none.png"); check(d.byId.info.o.text:find("48"), "a file that appeared later is found: "..d.byId.info.o.text); d:press("cancel") end; os.remove(OUT.."/none.png"); X.refDialog("front"); os.remove(OUT.."/none.png"); err()
 DLG.next = function(d) d:set("path", big); d:press("ok") end; X.refDialog("front"); T.setView(0, 0); paint("ref_big")

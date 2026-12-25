@@ -1344,6 +1344,7 @@ local function visiblePart(spr)
   return img
 end
 
+F.CLICK_MSG = "Click on the model to put the picture there"
 function F.setPicture(img, name)
   local s = S()
   if img.colorMode ~= ColorMode.RGB then
@@ -1373,7 +1374,7 @@ function F.setPicture(img, name)
   s.decal = { w = dw, h = dh, pix = out, name = name, scale = scale, rot = 0, flip = false }
   if s.mode ~= "paint" then E.setMode("paint") end
   E.setTool("picture")
-  E.say("Click on the model to put the picture there")
+  E.say(F.CLICK_MSG)
   E.requestPaint()
 end
 
@@ -1388,7 +1389,7 @@ end
 
 function F.loadFile(path)
   local model = app.sprite
-  F.making = true        -- (it is opened for a moment: palettes, layers and all)
+  F.making, X.loading = true, true   -- (it is opened for a moment: palettes, layers and all)
   local img
   local ok = pcall(function()
     local spr = Sprite { fromFile = path }
@@ -1397,7 +1398,8 @@ function F.loadFile(path)
     spr:close()
   end)
   if alive(model) and app.sprite ~= model then app.sprite = model end
-  F.making = false
+  F.making, X.loading = false, nil
+  if not S() then return end
   if not ok or not img then E.say("This picture could not be opened: " .. app.fs.fileName(path), true); return end
   F.setPicture(img, app.fs.fileName(path))
 end
@@ -1694,7 +1696,11 @@ X.onKey(function(k, shift, ctrl, alt)
     if k == "r" then F.turn(d); return true
     elseif k == "x" then d.flip = not d.flip; return true
     elseif k == "v" then prefs.decalView = not on("decalView", false); return true
-    elseif k == "escape" then s.paintTool = "draw"; return true end
+    elseif k == "escape" then
+      s.paintTool = "draw"
+      if s.msg == F.CLICK_MSG then s.msg = nil end
+      return true
+    end
   end
   if k == "d" then F.drawView(); return true end
   if s.mode == "paint" then

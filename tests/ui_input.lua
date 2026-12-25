@@ -167,7 +167,7 @@ local nu = #spr.layers
 T.X.refSave("front", { path=path, size=48, x=0, y=24, op=100, over=false })
 S.outlinerOpen=false; S.grid=false; S.objSel={}
 local function pix(px,py) local img=Image(CW,CH,ColorMode.RGB); T.onPaint({context=UI.wrap(img.context)}); return img:getPixel(math.floor(px),math.floor(py)) end
-key("Numpad1"); key("Home"); paint("in_ref_front")
+key("Numpad1"); key("Home"); paint(); check(not S.refNow, "the file is read after the repaint, not inside it"); T.X.runDeferred(); paint("in_ref_front")
 local red, green = app.pixelColor.rgba(200,0,0), app.pixelColor.rgba(0,200,0)
 local lx, ly = scr({-20,4,0}); local rx = scr({10,4,0})
 check(pix(lx,ly)==red and pix(rx,ly)==green, "picture shows behind the model in Front view")
@@ -176,7 +176,7 @@ key("Numpad1",{ctrlKey=true}); paint("in_ref_back"); lx = scr({-20,4,0}); rx = s
 key("Numpad3"); check(not S.refNow or pix(lx,ly)~=red, "not in Right view")
 key("Numpad1"); T.X.orbit(0.3,0.2); paint(); check(not S.refNow and (R.BG>>24)==255, "hidden when turned away")
 key("Numpad1"); T.X.refSave("front", { path=path, size=48, x=0, y=24, op=50, over=true }); paint("in_ref_over"); app.command.Undo(); paint(); check(T.X.refs().front.op==100, "undo restores the reference")
-T.X.refSave("front", { path="/nope/x.png", size=48 }); T.onPaint({context=UI.wrap(Image(CW,CH,ColorMode.RGB).context)}); check(S.msgError and S.msg:find("not found",1,true), "missing file does not break the view")
+T.X.refSave("front", { path="/nope/x.png", size=48 }); T.onPaint({context=UI.wrap(Image(CW,CH,ColorMode.RGB).context)}); T.X.runDeferred(); check(S.msgError and S.msg:find("not found",1,true), "missing file does not break the view")
 S.msg=nil; S.msgError=nil
 NEXT_DATA = { ok=true, path=path, size="20", x="1", y="10", op=40, over=true }; T.X.refDialog("top"); paint()
 check(T.X.refs().top and T.X.refs().top.size==20 and T.X.refs().top.over and not S.refEdit and S.refNow, "reference dialog saves and shows Top"); noErr("dialog without errors")

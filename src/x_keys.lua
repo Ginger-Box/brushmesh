@@ -52,10 +52,14 @@ function X.stolenKey(ev)
   if not X.mouseOnPanel() then return end
   -- Enter still plays and arrows step when the panel has no use for them
   local used = LETTER[code] ~= nil
-  E.onKeyDown { code = code, key = LETTER[code] or "", shiftKey = false, ctrlKey = false, altKey = false, metaKey = false, stopPropagation = function() used = true end }
+  -- an open list or tool takes every key. Stopped at once: Enter may open a
+  -- dialog from here, and whatever happens in it Aseprite must not play after
+  if used or S.find or S.menu or S.modal or S.slide then used = true; ev:stopPropagation() end
+  E.safe(E.onKeyDown) { code = code, key = LETTER[code] or "", shiftKey = false, ctrlKey = false, altKey = false, metaKey = false, stopPropagation = function() used = true end }
   -- (Aseprite's own step would take the keyboard away from the panel)
   if not used and S.sprite and ev.name:match("Frame$") and #S.sprite.frames > 1 then X.stepFrame(code == "ArrowRight" and 1 or -1); used = true end
   if used then ev:stopPropagation() end
+  if not E.S() then return end
   X.held[LETTER[code] or code:lower()] = nil
   E.requestPaint()
 end

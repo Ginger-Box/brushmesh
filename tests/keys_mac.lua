@@ -44,3 +44,11 @@ T.setMode("paint")
 app.frame = 1; L.paint(); L.check(cmd("GotoNextFrame") and app.frame.frameNumber == 2, "arrow: the panel steps, so it keeps the keyboard")
 L.check(cmd("GotoPreviousFrame") and app.frame.frameNumber == 1, "and back")
 for i = 1, 8 do L.check(l:cel(i).image:getPixel(3, 3) == 0xff0000ff, "painted once, seen on frame " .. i) end
+-- Enter in the command search: Aseprite does not play, even when the command fails
+T.key { code = "Slash", key = "/" }
+L.check(S.find ~= nil, "the search is open")
+local run = X.findRun
+X.findRun = function() S.find = nil; error("refused") end
+local ev = { name = "PlayAnimation", params = {}, stopPropagation = function(e) e.stopped = true end }
+X.stolenKey(ev); L.check(ev.stopped and S.msgError, "Enter stays here when the command fails")
+X.findRun = run; S.msg, S.msgError = nil, nil

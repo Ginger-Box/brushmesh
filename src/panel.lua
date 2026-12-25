@@ -1250,7 +1250,7 @@ function X.pushActiveLayer()
 end
 
 local function onSiteChange()
-  if not S then return end
+  if not S or X.loading then return end
   X.fire("site")
   if app.sprite ~= S.sprite then attachSprite(app.sprite)
   elseif S.busy then S.texDirty = true
@@ -4808,10 +4808,24 @@ function X.refView()
   if abs(math.cos(c.yaw)) < 0.02 then return "side" end
 end
 
+-- A picture from a file. Aseprite may ask the user for permission in the middle
+-- of it and opens the file as a tab for a moment: the panel stays on its model
+-- meanwhile, and a second reading never starts inside the first one
+function X.readImage(path)
+  if X.loading then return nil end
+  local keep = app.sprite
+  X.loading = true
+  local ok, img = pcall(function() return Image { fromFile = path } end)
+  X.loading = nil
+  if keep and app.sprite ~= keep then pcall(function() app.sprite = keep end) end
+  return ok and img or nil
+end
+
 function X.refImage(ref)
   S.refImgs = S.refImgs or {}
   local e = S.refImgs[ref.path]
   if e == nil then
+    if X.loading then return nil end
     local img, found
     local path = ref.path
     if not app.fs.isFile(path) and S.sprite.filename ~= "" then
@@ -4820,7 +4834,8 @@ function X.refImage(ref)
     end
     if app.fs.isFile(path) then
       found = true
-      pcall(function() img = Image { fromFile = path } end)
+      img = X.readImage(path)
+      if not S then return nil end   -- (closed while Aseprite was asking)
       local w, h = img and img.width or 0, img and img.height or 0
       if max(w, h) > 1024 and img.colorMode == ColorMode.RGB then
         -- a photo of many megapixels would make every repaint slow
@@ -4837,7 +4852,7 @@ function X.refImage(ref)
     e = img and { img = img, w = found.w, h = found.h } or false
     S.refImgs[ref.path] = e
     if not e then
-      say((found and "This file is not a picture: " or "Reference picture not found: ") .. app.fs.fileName(ref.path)
+      say((found and "Not a picture, or Aseprite may not read it: " or "Reference picture not found: ") .. app.fs.fileName(ref.path)
         .. (S.refEdit and "" or ". Pick it again in the View menu"), true)
     end
   end
@@ -4850,7 +4865,15 @@ function X.refActive()
   local ref = v and X.refs()[v]
   if S.refEdit and S.refEdit.view == v then ref = S.refEdit.ref end
   if not ref or not ref.path or ref.path == "" then return nil end
-  local e = X.refImage(ref)
+  local e = S.refImgs and S.refImgs[ref.path]
+  if e == nil then
+    -- never from inside a repaint: Aseprite may stop to ask for permission
+    if not X.loading and not S.refWait then
+      S.refWait = true
+      X.defer(function() S.refWait = nil; X.refImage(ref); sceneChanged() end)
+    end
+    return nil
+  end
   return e and { view = v, ref = ref, e = e } or nil
 end
 
@@ -4925,13 +4948,12 @@ function X.refDialog(view)
   local d = Dialog { title = "Reference: " .. def.label .. " View" }
   local function info(e)
     d:modify { id = "info", text = e and (e.w .. " x " .. e.h .. " px") or ref.path == "" and "No picture"
-      or app.fs.isFile(ref.path) and "This file is not a picture" or "Can't find this file" }
+      or app.fs.isFile(ref.path) and "Not a picture, or Aseprite may not read it" or "Can't find this file" }
   end
   local function live()
     if not S then return end
     local data = d.data
     ref.path = data.path or ref.path
-    if S.refImgs and not S.refImgs[ref.path] then S.refImgs[ref.path] = nil end    -- (it may exist by now)
     ref.size = max(1, tonumber(data.size) or ref.size)
     ref.x, ref.y = tonumber(data.x) or 0, tonumber(data.y) or 0
     ref.op, ref.over = data.op or ref.op, data.over == true
@@ -4942,12 +4964,14 @@ function X.refDialog(view)
       -- a small pixel-art picture is most likely drawn 1:1
       local first = ref.path == ""
       live()
+      if S and S.refImgs and not S.refImgs[ref.path] then S.refImgs[ref.path] = nil end   -- (it may exist by now)
       local e = S and ref.path ~= "" and X.refImage(ref)
       if first and e and e.h <= 256 then
         d:modify { id = "size", text = tostring(e.h) }
         if view ~= "top" then d:modify { id = "y", text = tostring(e.h / 2) } end
         live()
       end
+      if S then sceneChanged() end
       info(e)
     end }
   d:label { id = "info", text = "Pick a picture to draw over or model after." }
@@ -6186,6 +6210,68 @@ end
 
 X.EXPORT = { "glTF (one file, texture inside)", "OBJ (+ MTL + PNG)", "STL (shape only, 3D printing)", "PLY (+ PNG)" }
 X.EXPORT_EXT = { "gltf", "obj", "stl", "ply" }
+-- An RGB image as the bytes of a PNG file, made here: a detour over a file on
+-- the disk costs two more permission questions of Aseprite
+function X.pngBytes(img)
+  local w, h = img.width, img.height
+  local crcT = {}
+  for i = 0, 255 do
+    local c = i
+    for _ = 1, 8 do c = c & 1 == 1 and 0xEDB88320 ~ (c >> 1) or c >> 1 end
+    crcT[i] = c
+  end
+  local function chunk(kind, data)
+    local all, c = kind .. data, 0xFFFFFFFF
+    for i = 1, #all, 4096 do
+      for _, b in ipairs({ all:byte(i, i + 4095) }) do c = crcT[(c ~ b) & 0xFF] ~ (c >> 8) end
+    end
+    return string.pack(">I4", #data) .. all .. string.pack(">I4", c ~ 0xFFFFFFFF)
+  end
+  local bytes, stride = img.bytes, img.rowStride
+  -- up to 255 colors: one byte per pixel and a palette. Entry 0 is kept for
+  -- "nothing here": Aseprite shows it as transparent whatever its color
+  local none = "\0\0\0\0"
+  local index, colors, rows = { [none] = "\0" }, { none }, {}
+  for y = 0, h - 1 do
+    local out = {}
+    for x = 0, w - 1 do
+      local c = bytes:sub(y * stride + x * 4 + 1, y * stride + x * 4 + 4)
+      local i = index[c]
+      if not i then
+        colors[#colors+1] = c
+        if #colors > 256 then break end
+        i = string.char(#colors - 1); index[c] = i
+      end
+      out[x + 1] = i
+    end
+    if #colors > 256 then break end
+    rows[y + 1] = "\0" .. table.concat(out)
+  end
+  local indexed = #colors <= 256
+  if not indexed then
+    for y = 0, h - 1 do rows[y + 1] = "\0" .. bytes:sub(y * stride + 1, y * stride + w * 4) end
+  end
+  local raw = table.concat(rows)
+  local z, a, b = { "\x78\x01" }, 1, 0
+  for i = 1, #raw, 65535 do
+    local part = raw:sub(i, i + 65534)
+    z[#z+1] = string.pack("<I1I2I2", i + 65534 >= #raw and 1 or 0, #part, #part ~ 0xFFFF) .. part
+  end
+  for i = 1, #raw, 4096 do
+    for _, v in ipairs({ raw:byte(i, i + 4095) }) do a = a + v; b = b + a end
+    a, b = a % 65521, b % 65521
+  end
+  z[#z+1] = string.pack(">I4", b << 16 | a)
+  local head = string.pack(">I4I4I1I1I1I1I1", w, h, 8, indexed and 3 or 6, 0, 0, 0)
+  local pal = ""
+  if indexed then
+    local rgb, al = {}, {}
+    for i, c in ipairs(colors) do rgb[i], al[i] = c:sub(1, 3), c:sub(4, 4) end
+    pal = chunk("PLTE", table.concat(rgb)) .. chunk("tRNS", table.concat(al))
+  end
+  return "\x89PNG\r\n\x1a\n" .. chunk("IHDR", head) .. pal .. chunk("IDAT", table.concat(z)) .. chunk("IEND", "")
+end
+
 X.exported = {}      -- files written in this session: replaced without asking
 
 local function exportOBJ()
@@ -6198,6 +6284,12 @@ local function exportOBJ()
   local was = X.lastExport
   local start = was and was.sprite == spr.id and was.base
     or spr.filename ~= "" and app.fs.filePathAndTitle(spr.filename) or "model"
+  -- (a model that was never saved has a name without a folder)
+  if app.fs.filePath(start) == "" then
+    local home = app.fs.userDocsPath      -- (the home folder on a Mac)
+    local docs = app.fs.joinPath(home, "Documents")
+    start = app.fs.joinPath(app.fs.isDirectory(docs) and docs or home, app.fs.fileName(start))
+  end
   local function extOf(v) for i, t in ipairs(X.EXPORT) do if t == v then return X.EXPORT_EXT[i] end end return "gltf" end
   local function bare(p)
     local e = p:match("%.(%w+)$")
@@ -6257,7 +6349,7 @@ local function exportOBJ()
   local tex = X.exportTexture(mesh, X.frameNow())
   local bad
   local function write(p, text)
-    local ok, f = pcall(io.open, p, "wb")
+    local ok, f = pcall(function() return io.open(p, "wb") end)
     if not ok or not f then bad = bad or p; return end
     f:write(text); f:close()
     X.exported[p] = true
@@ -6275,12 +6367,7 @@ local function exportOBJ()
     writeTex()
     made = name .. ".obj, .mtl, .png (blurry in Blender? set the texture to Closest)"
   elseif ext == "gltf" then
-    local pngPath = app.fs.joinPath(app.fs.tempPath, "pixel3d_export.png")
-    tex:saveAs(pngPath)
-    local f = io.open(pngPath, "rb")
-    local png = f and f:read("a") or ""
-    if f then f:close() end
-    write(path, M.toGLTF(mesh, W, H, png, unit, useAnim and X.gltfAnim() or nil))
+    write(path, M.toGLTF(mesh, W, H, X.pngBytes(tex), unit, useAnim and X.gltfAnim() or nil))
     made = name .. ".gltf (texture inside)"
   elseif ext == "stl" then
     write(path, M.toSTL(mesh, name, unit))
@@ -6370,8 +6457,8 @@ local function findTexture(objPath, mtllib)
   end
   for _, p in ipairs(candidates) do
     if app.fs.isFile(p) then
-      local ok, img = pcall(function() return Image { fromFile = p } end)
-      if ok and img then return img, p end
+      local img = X.readImage(p)
+      if img then return img, p end
     end
   end
   return nil
@@ -10332,7 +10419,7 @@ function Panel.open()
       if S.sprite and S.sprite == app.sprite then X.pullLayers() end
       -- a newer build in the extension folder: reload while open
       S.updTick = (S.updTick or 0) + 1
-      if S.updTick % 4 == 0 and Panel._host and Panel._host.checkUpdate and not S.modal and not S.stroke and not S.drag and not S.slide and not S.menu then
+      if S.updTick % 4 == 0 and Panel._host and Panel._host.checkUpdate and not X.loading and not S.modal and not S.stroke and not S.drag and not S.slide and not S.menu then
         Panel._host.checkUpdate()
       end
     end) }
