@@ -10191,7 +10191,7 @@ local function onKeyDown(ev)
     else handled = not modKey and not ctrl end
   elseif S.mesh and X.keyHook(k, shift, ctrl, alt, ev) then -- a module's key
   elseif k == "f1" or (k == "slash" and shift) or (ev.key == "?" and not ctrl) then X.openHelp()
-  elseif ctrl and shift and not alt and k == "r" then X.renderSprites()
+  elseif (ctrl and shift and not alt and k == "r") or k == "f12" then X.renderSprites()
   elseif k == "f3" or (ctrl and k == "f") or (k == "slash" and not ctrl) or k == "numpaddivide" then X.openFind()
   elseif ctrl and k == "z" then if shift then redo() else undo() end
   elseif ctrl and k == "y" then redo()
@@ -10243,7 +10243,6 @@ local function onKeyDown(ev)
     elseif k == "n" and S.mode == "object" and ctrl and shift then opRename()
     elseif k == "n" and (alt or ctrl) and S.mode == "object" then X.newFrame()
     elseif k == "a" then selectAll()
-    elseif k == "f12" then X.renderSprites()
     elseif k == "n" then opFlip()
     elseif k == "z" then S.xray = not S.xray; sceneChanged()
     elseif S.mode == "object" then

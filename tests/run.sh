@@ -2,11 +2,23 @@
 # Headless test suite: tests/run.sh [test names...]   (tests the src/ next to it)
 # A test passes when Aseprite prints no error and the script reaches its end.
 # Tests run JOBS at a time (default 6), each with its own copy of the extension.
+# KEYS=win tests/run.sh ...  runs them with the keys of Windows and Linux: on a
+# copy of src/ where X.MAC is false. tests/all.sh runs both.
 # Tests named perf_* only print timings and run alone. Pictures land in tests/out/.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/../src" && pwd)"
 ASE="${ASEPRITE:-/Users/ginger/Library/Application Support/Steam/steamapps/common/Aseprite/Aseprite.app/Contents/MacOS/aseprite}"
 OUT="$HERE/out"; mkdir -p "$OUT"
+if [ "$KEYS" = "win" ]; then
+  if [ "$1" != "--one" ]; then   # once per run, not once per test
+    rm -rf "$HERE/out/win"; mkdir -p "$HERE/out/win/src" "$HERE/out/win/out"; cp "$SRC"/* "$HERE/out/win/src/"
+    for f in tests dist tools testfiles; do ln -s "$HERE/../$f" "$HERE/out/win/$f"; done
+    sed -i.bak 's/X\.MAC = ok and mac or false/X.MAC = false/' "$HERE/out/win/src/panel.lua"
+    if cmp -s "$HERE/out/win/src/panel.lua" "$SRC/panel.lua"; then echo "FAIL KEYS=win: the X.MAC line in panel.lua was not found"; exit 1; fi
+    rm -f "$HERE/out/win/src/"*.bak
+  fi
+  SRC="$HERE/out/win/src"; OUT="$HERE/out/win/out"
+fi
 
 if [ "$1" = "--one" ]; then
   t="$2"

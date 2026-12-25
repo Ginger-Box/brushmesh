@@ -158,6 +158,9 @@ for _, mode in ipairs({ "object", "edit", "paint", "uvedit" }) do
     local ev = event(c.key)
     if ev and not (c.key:find("^Alt%+Shift%+G/")) then
       tried = tried + 1
+      -- Redo needs something that was undone; then it must bring exactly that back
+      local full
+      if c.text == "Redo" then full = doc(app.sprite); T.key(event("Ctrl+Z")); if doc(app.sprite) == full then fail(mode .. ": Ctrl+Z undoes nothing") end end
       local s0, d0 = state(), DLG.shown
       S.msg = nil
       DLG.next = function(d) if d.byId.cancel then d:press("cancel") end end
@@ -165,11 +168,22 @@ for _, mode in ipairs({ "object", "edit", "paint", "uvedit" }) do
       T.key(ev)
       if not ev.stopped then fail(mode .. ": key " .. c.key .. " (" .. c.text .. ") is not taken by the panel")
       elseif state() == s0 and DLG.shown == d0 and not S.msg and doc(app.sprite) == b and not (c.check and c.check()) then fail(mode .. ": key " .. c.key .. " (" .. c.text .. ") does nothing") end
+      if full and doc(app.sprite) ~= full then fail(mode .. ": " .. c.key .. " does not bring back what was undone") end
       setup("sel", mode)
     end
   end
 end
 print("     " .. tried .. " keys tried")
+-- rendering sprites has its key in every mode, on every system
+for _, mode in ipairs({ "object", "edit", "paint", "uvedit" }) do
+  for _, k in ipairs({ "F12", "Ctrl+Shift+R" }) do
+    setup("sel", mode)
+    local called, real = 0, X.renderSprites
+    X.renderSprites = function() called = called + 1 end
+    local ev = event(k); T.key(ev); X.renderSprites = real
+    if called ~= 1 or not ev.stopped then fail(mode .. ": " .. k .. " does not open Render Sprites") end
+  end
+end
 -- a Space typed into the search stays there, also when it is let go
 setup("sel", "object")
 local function press(code, up) local ev = event("A"); ev.code, ev.stopped = code, nil; if up then X.keyUp(ev) else T.key(ev) end; return ev.stopped end
