@@ -502,11 +502,22 @@ end
 
 -- shows a dialog with a canvas: what is painted before it is on screen gets
 -- lost, so it is painted once more right after
+-- a dialog takes the keyboard, and a script cannot take it back: until a click
+-- in the view the status bar says how (S.noKeys)
+function X.keysLost()
+  if S then S.noKeys = true; requestPaint() end
+end
+function X.alert(...)
+  local res = app.alert(...)
+  X.keysLost()
+  return res
+end
+
 function X.showWithCanvas(d)
   local t
   t = Timer { interval = 0.05, ontick = function() t:stop(); pcall(function() d:repaint() end) end }
   t:start()
-  d:show()
+  d:show(); X.keysLost()
   t:stop()
 end
 
@@ -1270,7 +1281,9 @@ end
 -------------------------------------------------------------------------------
 -- measured on Aseprite's two built-in layouts so the panel's frame lands on
 -- Aseprite's own borders: the usual one (palette left, tools right) and the
--- mirrored one. b leaves the timeline free (timeline = its usual height more)
+-- mirrored one. b leaves the timeline free (timeline = its usual height more).
+-- Windows and Linux have Aseprite's menu bar inside its window: MENU_BAR more
+X.MENU_BAR = 11
 X.MARGINS = { default = { l = 81, t = 38, r = 19, b = 18, timeline = 154 }, mirrored = { l = 22, t = 38, r = 80, b = 18, timeline = 154 } }
 local MARGINS_VERSION = 3
 
@@ -1287,7 +1300,7 @@ local function margins()
   local ok, layout = pcall(function() return app.preferences.general.workspace_layout end)
   local d = X.MARGINS[ok and layout == "_mirrored_default_" and "mirrored" or "default"]
   local m = type(prefs.margins) == "table" and prefs.margins or {}
-  return { l = m.l or d.l, t = m.t or d.t, r = m.r or d.r, b = m.b or d.b + (X.timelineOpen() and d.timeline or 0) }
+  return { l = m.l or d.l, t = m.t or d.t + (X.MAC and 0 or X.MENU_BAR), r = m.r or d.r, b = m.b or d.b + (X.timelineOpen() and d.timeline or 0) }
 end
 
 local function workspaceRect()
@@ -1346,7 +1359,7 @@ function X.positionDialog()
   d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "reset", text = "Defaults" }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   local data = d.data
   if data.reset then
     resetPosition()
@@ -4601,7 +4614,7 @@ local function opRename(oi)
   d:entry { id = "name", label = "Name", text = o.name, focus = true }
   d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   local name = d.data.ok and d.data.name
   if name and name ~= "" and name ~= o.name and S then
     o.name = M.uniqueName(S.mesh, name)
@@ -4681,7 +4694,7 @@ function X.baseColorDialog()
   d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "fg", text = "Use Foreground" }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   local v
   if d.data.ok then v = d.data.color.rgbaPixel elseif d.data.fg then v = app.fgColor.rgbaPixel end
   if v and S and S.sprite then
@@ -4765,7 +4778,7 @@ function X.sceneDialog()
   X.note(d, "Sun with 2-4 steps gives flat pixel-art shading that stays put while you turn the view.")
   d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   if not S then return end
   S.scenePreview = nil
   if not d.data.ok or not S.sprite then
@@ -4990,7 +5003,7 @@ function X.refDialog(view)
   d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "remove", text = "Remove" }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   if not S then return end
   local data = d.data
   if data.ok then live() end
@@ -5049,6 +5062,13 @@ X.BAKE_PRESETS = {
   { "Side view, platformer", { views = 6, pitch = 0 } },
   { "Item, icon", { views = 3, pitch = 30 } },
 }
+
+-- the preview of the Render window gets lower in a low Aseprite window, so that
+-- the buttons below it stay on the screen (270 = everything but the preview)
+function X.bakePreviewHeight(H)
+  if not H then pcall(function() H = app.window.height end) end
+  return max(60, min(170, (H or 800) - 270))
+end
 
 -- textures of every object on a given frame
 function X.texturesAt(frame)
@@ -5415,7 +5435,7 @@ function X.withProgress(title, fn)
     if res or err then timer:stop(); d:close() elseif n % 2 == 0 then d:repaint() end
   end }
   timer:start()
-  d:show()
+  d:show(); X.keysLost()
   timer:stop()
   if stop then return nil, false end
   if not err and not res then step(math.huge) end
@@ -5439,7 +5459,7 @@ function X.renderSprites(preset)
       if worker then worker:stop() end
     end }
     local function pick(t, v) for _, x in ipairs(t) do if x == v then return v end end return t[1] end
-    local PW, PH = 260, 170
+    local PW, PH = 260, X.bakePreviewHeight()
     local function gather()
       local data = d.data
       local g = {}
@@ -5534,7 +5554,7 @@ function X.renderSprites(preset)
     d:combobox { id = "views", label = "Views", options = X.BAKE_VIEWS, option = pick(X.BAKE_VIEWS, last.views), onchange = refresh }
     d:slider { id = "pitch", label = "Camera height", min = 0, max = 89, value = last.pitch or 30, onchange = refresh }
     d:combobox { id = "size", label = "Size", options = X.BAKE_SIZE, option = pick(X.BAKE_SIZE, last.size), onchange = refresh }
-    d:number { id = "scale", label = "Pixels per unit", text = tostring(last.scale or 1), decimals = 2, onchange = refresh }
+    d:number { id = "scale", label = "Pixels per unit", text = string.format("%g", last.scale or 1), decimals = 2, onchange = refresh }
     d:number { id = "frames", label = "Turntable frames", text = tostring(last.frames or 8), decimals = 0, onchange = refresh }
     d:check { id = "start", label = "", text = "turntable starts at the current view", selected = last.start ~= false, onclick = refresh }
     d:tab { id = "tablook", text = "Look" }
@@ -6317,7 +6337,7 @@ local function exportOBJ()
   X.note(d, "GLB is the best choice for Godot, Unity and Blender: crisp pixels, parts, parents and animation.")
   d:button { id = "ok", text = "Export", focus = true }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   local data = d.data
   if not data.ok or not S or S.sprite ~= spr then return end
   if not data.path or data.path == "" then say("Export: pick a file first", true); return end
@@ -6332,7 +6352,7 @@ local function exportOBJ()
     local p = base .. "." .. x
     if app.fs.isFile(p) and not X.exported[p] then old[#old+1] = name .. "." .. x end
   end
-  if #old > 0 and app.alert { title = "Export Model", text = { "Already there: " .. table.concat(old, ", "), "Replace?" },
+  if #old > 0 and X.alert { title = "Export Model", text = { "Already there: " .. table.concat(old, ", "), "Replace?" },
       buttons = { "Replace", "Cancel" } } ~= 1 then
     say("Nothing was exported")
     return
@@ -6483,18 +6503,18 @@ function Panel.importOBJ()
     .. " In Blender: File > Export > Wavefront (.obj), with its default axes.")
   d:button { id = "ok", text = "Import", focus = true }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   local data = d.data
   if not data.ok then return end
-  if not data.path or data.path == "" then app.alert { title = "Import OBJ", text = { "No file was picked." } } return end
+  if not data.path or data.path == "" then X.alert { title = "Import OBJ", text = { "No file was picked." } } return end
   local text = readFile(data.path)
-  if not text then app.alert { title = "Brushmesh", text = { "Could not read " .. data.path, "If Aseprite asked for file access, allow it and import again." } } return end
+  if not text then X.alert { title = "Brushmesh", text = { "Could not read " .. data.path, "If Aseprite asked for file access, allow it and import again." } } return end
   local parsed = M.parseOBJ(text)
-  if #parsed.objects == 0 then app.alert { title = "Brushmesh", text = { "No faces found in that OBJ file.", "Export it again with the mesh selected (curves and empties have no faces)." } } return end
+  if #parsed.objects == 0 then X.alert { title = "Brushmesh", text = { "No faces found in that OBJ file.", "Export it again with the mesh selected (curves and empties have no faces)." } } return end
   local nfaces = 0
   for _, o in ipairs(parsed.objects) do nfaces = nfaces + #o.faces end
   if nfaces > 6000 then
-    if app.alert { title = "Brushmesh", text = { "This model has " .. nfaces .. " faces.",
+    if X.alert { title = "Brushmesh", text = { "This model has " .. nfaces .. " faces.",
         "Brushmesh is made for low-poly models; this may be slow." }, buttons = { "Import anyway", "Cancel" } } ~= 1 then
       return
     end
@@ -6526,7 +6546,7 @@ function Panel.importOBJ()
       p.rev = 1
     end)
   end
-  if spr.colorMode ~= ColorMode.RGB then app.alert("The model's sprite must be RGB.") return end
+  if spr.colorMode ~= ColorMode.RGB then X.alert("The model's sprite must be RGB.") return end
   Panel.open()
   if not S then return end
   attachSprite(spr, true)
@@ -6620,7 +6640,7 @@ local function convertSprite()
   if not spr then say("Open a sprite first"); return end
   if isModel(spr) then attachSprite(spr, true); return end
   local rgb = spr.colorMode == ColorMode.RGB
-  local res = app.alert {
+  local res = X.alert {
     title = "Brushmesh",
     text = { "Turn \"" .. app.fs.fileTitle(spr.filename) .. "\" into a 3D model?",
              "Its image becomes the texture. A cube is added; you can undo this.",
@@ -10307,6 +10327,12 @@ local function onKeyDown(ev)
   if not handled and S and S.sprite and k:match("^arrow") and not modKey then
     local d = k == "arrowright" and 1 or k == "arrowleft" and -1
     if d and #S.sprite.frames > 1 then X.stepFrame(d) end
+    handled = true
+  end
+  -- Enter with nothing to confirm plays, like in Aseprite; let through on Windows
+  -- and Linux, Aseprite plays instead and keeps the keyboard. (x_keys.lua on a Mac)
+  if not handled and not X.MAC and S and S.sprite and (k == "enter" or k == "numpadenter") and not ctrl and not alt then
+    if S.mesh and (S.playTimer or #S.sprite.frames > 1) then X.togglePlay() end
     handled = true
   end
   if handled then

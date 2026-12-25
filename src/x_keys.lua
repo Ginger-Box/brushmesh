@@ -22,7 +22,7 @@ function X.mouseOnPanel()
   return ok and on
 end
 
--- Cmd+C, X, V over the panel mean the panel too: Aseprite would copy, cut or
+-- Cmd+C, X, V over the panel (Ctrl on Windows, when a dialog took the keyboard) mean the panel too: Aseprite would copy, cut or
 -- paste on the flat texture, all of a layer when nothing is selected there
 local CLIP = { Copy = "c", Cut = "x", Paste = "v" }
 local function clipKey(S, ev)
@@ -42,11 +42,11 @@ end
 function X.stolenKey(ev)
   local S = E.S()
   if not S or X.clip.busy then return end
-  if X.MAC and CLIP[ev.name] and clipKey(S, ev) then return end
+  if CLIP[ev.name] and clipKey(S, ev) then return end
   if ev.name == "Copy" or ev.name == "Cut" or ev.name == "CopyMerged" then X.clip.outside = true end
   if not X.MAC then return end
   local code = X.MENU_KEYS[ev.name]
-  if not S or not code or S.busy or S.page or X.dialogOpen then return end
+  if not S or not code or S.busy or S.page then return end
   -- (a script's own call names its options, this plugin's too)
   if type(ev.params) == "table" and ev.params.ui ~= nil then return end
   if not X.mouseOnPanel() then return end

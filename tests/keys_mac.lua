@@ -21,6 +21,16 @@ L.check(cmd("Copy"), "Cmd+C taken"); L.check(cmd("Paste") and #S.mesh.objects ==
 if S.modal then T.key { code = "Enter" } end
 L.check(cmd("Cut") and #S.mesh.objects == 2 and S.msg:find("delete"), "Cmd+X in Object Mode never cuts the texture")
 T.setMode("edit"); L.check(cmd("Cut"), "nor in Edit Mode")
+X.MAC = false; L.check(cmd("Copy") and not cmd("Stroke"), "Windows: Ctrl+C is taken after a dialog, menu letters are not"); X.MAC = true
+do   -- Windows: a spare Enter stays in the panel, or Aseprite plays and keeps the keyboard
+  X.MAC = false; local stopped, n = false, #S.sprite.frames
+  local function enter() stopped = false; T.key { code = "Enter", key = "", stopPropagation = function() stopped = true end } end
+  enter(); L.check(stopped and not S.playTimer, "Windows: spare Enter, one frame: nothing happens")
+  S.sprite:newFrame(1); enter(); L.check(stopped and S.playTimer, "Windows: spare Enter plays"); enter(); L.check(not S.playTimer, "and stops")
+  while #S.sprite.frames > n do S.sprite:deleteFrame(#S.sprite.frames) end; X.MAC = true
+end
+S.noKeys = nil; X.renameObject(1); L.check(S.noKeys, "after a dialog the status bar says to click the view")
+T.down({ x = 200, y = 150, button = MouseButton.LEFT }); T.up({ x = 200, y = 150, button = MouseButton.LEFT }); L.check(not S.noKeys, "a click brings the keys back")
 T.setMode("paint"); on = false; X.clip.outside = nil; cmd("Copy"); L.check(X.clip.outside, "a copy on the canvas is noticed"); on = true
 T.setMode("paint"); S.find, S.help = nil, nil
 T.key { code = "NumpadDivide", key = "/" }; L.check(S.find, "/ finds"); S.find = nil

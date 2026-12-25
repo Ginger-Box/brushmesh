@@ -682,7 +682,7 @@ return function(X)
     d:button { id = "cancel", text = "Cancel" }
     timer = Timer { interval = 0.2, ontick = function() timer:stop(); E.safe(show)() end }
     E.safe(show)()
-    d:show()
+    d:show(); X.keysLost()
     timer:stop()
     timer = nil
     if st8() ~= S then return end

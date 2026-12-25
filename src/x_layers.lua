@@ -783,7 +783,7 @@ return function(X)
     d:entry { id = "name", label = "Name", text = l.name, focus = true }
     d:button { id = "ok", text = "OK", focus = true }
     d:button { id = "cancel", text = "Cancel" }
-    d:show()
+    d:show(); X.keysLost()
     local name = d.data.ok and d.data.name
     if name and name ~= "" and name ~= l.name and st8() then
       X.layerEdit("Rename Paint Layer", function() l.name = name end)

@@ -1383,7 +1383,7 @@ function F.pickFile()
   d:file { id = "file", label = "Picture", open = true, filetypes = { "png", "aseprite", "ase", "gif", "jpg", "jpeg", "bmp", "webp", "tga", "pcx", "qoi" } }
   d:button { id = "ok", text = "OK", focus = true }
   d:button { id = "cancel", text = "Cancel" }
-  d:show()
+  d:show(); X.keysLost()
   if d.data.ok and (d.data.file or "") ~= "" then F.loadFile(d.data.file) end
 end
 
