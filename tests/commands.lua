@@ -119,7 +119,7 @@ if n < 50 then fail("only " .. n .. " commands tried") end
 if COMMAND_MODES then if next(bad) then error("commands") end return end
 
 -- keys: what the menus, tools and help show
-local data; for _, d in ipairs({ "/Users/ginger/Library/Application Support/Steam/steamapps/common/Aseprite/Aseprite.app/Contents/Resources/data", "/Applications/Aseprite.app/Contents/Resources/data" }) do if app.fs.isDirectory(d) then data = data or d end end
+local data; for _, d in ipairs({ (os.getenv("HOME") or "") .. "/Library/Application Support/Steam/steamapps/common/Aseprite/Aseprite.app/Contents/Resources/data", "/Applications/Aseprite.app/Contents/Resources/data" }) do if app.fs.isDirectory(d) then data = data or d end end
 local taken = {}
 if X.MAC and data then
   local f = io.open(data .. "/gui.xml"); local xml = f:read("a"); f:close()

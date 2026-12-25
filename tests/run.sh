@@ -7,7 +7,7 @@
 # Tests named perf_* only print timings and run alone. Pictures land in tests/out/.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/../src" && pwd)"
-ASE="${ASEPRITE:-/Users/ginger/Library/Application Support/Steam/steamapps/common/Aseprite/Aseprite.app/Contents/MacOS/aseprite}"
+ASE="${ASEPRITE:-$HOME/Library/Application Support/Steam/steamapps/common/Aseprite/Aseprite.app/Contents/MacOS/aseprite}"
 OUT="$HERE/out"; mkdir -p "$OUT"
 if [ "$KEYS" = "win" ]; then
   if [ "$1" != "--one" ]; then   # once per run, not once per test
