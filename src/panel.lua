@@ -1268,9 +1268,10 @@ end
 -- window placement: margins around Aseprite's editor area, remembered.
 -- Drag the panel's outer edge to adjust them.
 -------------------------------------------------------------------------------
--- measured on the mirrored default layout (tools left, palette right,
--- timeline bottom) so the panel's frame lands on Aseprite's own borders
-local DEFAULT_MARGINS = { l = 22, t = 49, r = 69, b = 132 }
+-- measured on Aseprite's two built-in layouts so the panel's frame lands on
+-- Aseprite's own borders: the usual one (palette left, tools right) and the
+-- mirrored one. The timeline at the bottom stays free
+X.MARGINS = { default = { l = 81, t = 38, r = 19, b = 100 }, mirrored = { l = 22, t = 49, r = 69, b = 132 } }
 local MARGINS_VERSION = 3
 
 local function margins()
@@ -1278,10 +1279,10 @@ local function margins()
     prefs.margins = nil
     prefs.marginsVersion = MARGINS_VERSION
   end
-  local m = prefs.margins
-  if type(m) ~= "table" then return { l = DEFAULT_MARGINS.l, t = DEFAULT_MARGINS.t, r = DEFAULT_MARGINS.r, b = DEFAULT_MARGINS.b } end
-  return { l = m.l or DEFAULT_MARGINS.l, t = m.t or DEFAULT_MARGINS.t,
-           r = m.r or DEFAULT_MARGINS.r, b = m.b or DEFAULT_MARGINS.b }
+  local ok, layout = pcall(function() return app.preferences.general.workspace_layout end)
+  local d = X.MARGINS[ok and layout == "_mirrored_default_" and "mirrored" or "default"]
+  local m = type(prefs.margins) == "table" and prefs.margins or d
+  return { l = m.l or d.l, t = m.t or d.t, r = m.r or d.r, b = m.b or d.b }
 end
 
 local function workspaceRect()
@@ -5092,7 +5093,8 @@ function X.bakeColorsDefault(saved)
   return X.paintedFromPalette() and X.BAKE_COLORS[1] or X.BAKE_COLORS[3]
 end
 
--- is most of the painting made of colors the palette has?
+-- is the painting made of colors the palette has? A few strays may be there, but
+-- not a part of the model: the gold of a chest came out as skin color
 function X.paintedFromPalette()
   local P = S.sprite.palettes[1]
   if X.blankPalette(P) then return false end
@@ -5105,7 +5107,7 @@ function X.paintedFromPalette()
     local v = it()
     if v >> 24 > 0 then if has[v & 0xffffff] then yes = yes + 1 else no = no + 1 end end
   end
-  return yes >= no
+  return yes >= no * 50
 end
 
 -- a palette without any choice of colors (new sprites made by a script)
