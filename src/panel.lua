@@ -1,4 +1,4 @@
--- Pixel 3D: the 3D viewport.
+-- Brushmesh: the 3D viewport.
 --
 -- A title-less, non-modal dialog laid exactly over Aseprite's editor area, so
 -- the tool bar, palette, timeline and tabs stay usable around it. It holds a
@@ -6481,14 +6481,14 @@ function Panel.importOBJ()
   if not data.ok then return end
   if not data.path or data.path == "" then app.alert { title = "Import OBJ", text = { "No file was picked." } } return end
   local text = readFile(data.path)
-  if not text then app.alert { title = "Pixel 3D", text = { "Could not read " .. data.path, "If Aseprite asked for file access, allow it and import again." } } return end
+  if not text then app.alert { title = "Brushmesh", text = { "Could not read " .. data.path, "If Aseprite asked for file access, allow it and import again." } } return end
   local parsed = M.parseOBJ(text)
-  if #parsed.objects == 0 then app.alert { title = "Pixel 3D", text = { "No faces found in that OBJ file.", "Export it again with the mesh selected (curves and empties have no faces)." } } return end
+  if #parsed.objects == 0 then app.alert { title = "Brushmesh", text = { "No faces found in that OBJ file.", "Export it again with the mesh selected (curves and empties have no faces)." } } return end
   local nfaces = 0
   for _, o in ipairs(parsed.objects) do nfaces = nfaces + #o.faces end
   if nfaces > 6000 then
-    if app.alert { title = "Pixel 3D", text = { "This model has " .. nfaces .. " faces.",
-        "Pixel 3D is made for low-poly models; this may be slow." }, buttons = { "Import anyway", "Cancel" } } ~= 1 then
+    if app.alert { title = "Brushmesh", text = { "This model has " .. nfaces .. " faces.",
+        "Brushmesh is made for low-poly models; this may be slow." }, buttons = { "Import anyway", "Cancel" } } ~= 1 then
       return
     end
   end
@@ -6614,7 +6614,7 @@ local function convertSprite()
   if isModel(spr) then attachSprite(spr, true); return end
   local rgb = spr.colorMode == ColorMode.RGB
   local res = app.alert {
-    title = "Pixel 3D",
+    title = "Brushmesh",
     text = { "Turn \"" .. app.fs.fileTitle(spr.filename) .. "\" into a 3D model?",
              "Its image becomes the texture. A cube is added; you can undo this.",
              rgb and "" or "It will be converted to RGB colors first." },
@@ -7290,7 +7290,7 @@ local function drawHeader(gc)
   -- mode buttons (Aseprite button set)
   if not S.mesh then
     gc.color = T.menuText
-    gc:fillText("Pixel 3D", x + 6, (HEADER_H - textH(gc)) // 2)
+    gc:fillText("Brushmesh", x + 6, (HEADER_H - textH(gc)) // 2)
   end
   for _, md in ipairs(S.mesh and X.MODES or {}) do
     local mode = md[1]
@@ -8450,7 +8450,7 @@ function X.helpDraw(gc)
   local hAll = S.ch - y - STATUS_H - 4
   part(gc, "menu", x, y, w, hAll, T.menuFace)
   gc.color = T.menuText
-  gc:fillText("Pixel 3D: keys and help", x + 10, y + 6)
+  gc:fillText("Brushmesh: keys and help", x + 10, y + 6)
   hp.rect = { x = x, y = y, w = w, h = hAll }
   button(gc, x + w - 20, y + 3, 16, 14, { label = "x" })
   local clipY, clipH = y + 20, hAll - 24
@@ -10373,7 +10373,7 @@ function Panel.open()
   X.restoreView(S)
   X.held = {}
   local dlg = Dialog {
-    title = "Pixel 3D",
+    title = "Brushmesh",
     notitlebar = true,
     onclose = function()
       if S then local st = S; S = nil; cleanup(st) end
@@ -10471,7 +10471,7 @@ function Panel.init(meshLib, renderLib, plugin, host)
     for _, name in ipairs(files) do
       if name:match("^x_[%w_]+%.lua$") then
         local ok, err = pcall(function() dofile(app.fs.joinPath(dir, name))(X) end)
-        if not ok then print("Pixel 3D: " .. name .. " did not load: " .. tostring(err)) end
+        if not ok then print("Brushmesh: " .. name .. " did not load: " .. tostring(err)) end
       end
     end
   end

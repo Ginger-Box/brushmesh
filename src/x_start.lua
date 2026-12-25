@@ -1,4 +1,4 @@
--- Pixel 3D: from nothing to something paintable.
+-- Brushmesh: from nothing to something paintable.
 --   * Make 3D from This Sprite: a drawing gets a thickness (flat, rounded or puffy)
 --   * Ready Models: character, animal, tree, house, sword, chest, car, potion
 --   * the New 3D Model gallery, the empty page, the Add menu (Shift+A)
@@ -937,7 +937,7 @@ function X.spriteDialog()
   local pics = pictures()
   if pics[1].clip then pics[1].image = copied() end
   if pics[1].clip and not pics[1].image then
-    app.alert { title = "Pixel 3D", text = { "Open or draw a picture first, or copy one (" .. X.K.mod .. "+C).", "Then choose this again: it becomes a 3D object." } }
+    app.alert { title = "Brushmesh", text = { "Open or draw a picture first, or copy one (" .. X.K.mod .. "+C).", "Then choose this again: it becomes a 3D object." } }
     return
   end
   local targets = models()
@@ -1023,7 +1023,7 @@ function X.spriteDialog()
           if e.clip then e.image = copied() end
           if e.clip and not e.image then
             modify { id = "pic", option = cur.name }
-            app.alert { title = "Pixel 3D", text = "No picture was copied yet." }
+            app.alert { title = "Brushmesh", text = "No picture was copied yet." }
             return
           end
           load(e)
@@ -1079,7 +1079,7 @@ function X.spriteDialog()
   local data = d.data
   if not data.ok or not kit then return end
   prefs.startShape, prefs.startBack = o.shape, o.back
-  if #kit.mesh.faces > 6000 and app.alert { title = "Pixel 3D", text = { "This makes " .. #kit.mesh.faces .. " faces, which can be slow to work with.",
+  if #kit.mesh.faces > 6000 and app.alert { title = "Brushmesh", text = { "This makes " .. #kit.mesh.faces .. " faces, which can be slow to work with.",
       "Flat shape or a smaller picture makes fewer." }, buttons = { "Make It Anyway", "Cancel" } } ~= 1 then return end
   o.into = data.into and pick(targets, data.into)[2] or nil
   X.makeFromPicture(pic, o)
@@ -1121,7 +1121,7 @@ function X.plainModel(kind, size, tw, color)
   end
   if not ok then
     spr:close()
-    app.alert { title = "Pixel 3D", text = { "A shape of " .. size .. " px needs a texture bigger than 1024 px.", "Pick a smaller size." } }
+    app.alert { title = "Brushmesh", text = { "A shape of " .. size .. " px needs a texture bigger than 1024 px.", "Pick a smaller size." } }
     return
   end
   prefs.startModel = kind

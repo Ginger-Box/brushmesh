@@ -1,0 +1,15 @@
+Brushmesh for Aseprite
+Copyright (C) 2026 Ginger
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes WITHOUT ANY WARRANTY. The full text is in LICENSE.
+
+What you make with it is yours. Sprites, textures, models and animations made
+with Brushmesh are not covered by this license: use them and sell them as you
+like, no credit needed. That includes the built-in ready models and everything
+you make out of them; they are given to the public domain (CC0 1.0).
+
+The code was written with AI (Claude). The plugin was designed, directed and
+tested by Ginger. Not affiliated with Aseprite or its authors.

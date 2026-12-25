@@ -1,10 +1,10 @@
 {
-  "name": "pixel3d",
-  "displayName": "Pixel 3D",
-  "description": "A small 3D modeler inside Aseprite: build low-poly models and paint pixel-perfect textures on them.",
+  "name": "brushmesh",
+  "displayName": "Brushmesh",
+  "description": "Paint right on a low-poly model and get sprites in 4 or 8 directions, or export it as GLB.",
   "version": "0.9.0",
-  "author": { "name": "Pixel 3D" },
-  "license": "MIT",
+  "author": { "name": "Ginger" },
+  "license": "GPL-3.0-or-later",
   "categories": ["Scripts"],
   "contributes": {
     "scripts": [

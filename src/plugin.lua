@@ -1,9 +1,12 @@
--- Pixel 3D for Aseprite: entry point.
+-- Brushmesh for Aseprite: entry point.
 -- Only registers a few menu commands. Nothing runs until you open the panel,
 -- and closing the panel removes every event listener it added.
 --
+-- Copyright (C) 2026 Ginger. Free software under the GNU GPL, version 3 or
+-- later, without any warranty: see LICENSE. What you make with it is yours.
+--
 -- Updates: when the files in the extension folder change (their sizes;
--- build.txt is padded so every build differs), the code is reloaded the next time a Pixel 3D command runs, or
+-- build.txt is padded so every build differs), the code is reloaded the next time a Brushmesh command runs, or
 -- within a few seconds while the panel is open. No reinstall or restart.
 
 local Panel
@@ -36,7 +39,7 @@ local function loadModules()
   end)
   loadedBuild = readBuild()
   if not ok then
-    print("Pixel 3D failed to load: " .. tostring(err))
+    print("Brushmesh failed to load: " .. tostring(err))
   end
   return ok
 end
@@ -61,12 +64,42 @@ local function run(fnName)
     pcall(checkUpdate)
     if not Panel then return end
     local ok, e = pcall(Panel[fnName])
-    if not ok then app.alert("Pixel 3D: " .. tostring(e)) end
+    if not ok then app.alert("Brushmesh: " .. tostring(e)) end
   end
+end
+
+-- The oldest Aseprite it runs on: 1.3.16 (API 38). Since then showing and
+-- hiding a layer in a transaction is undone with it, and notes written into
+-- the sprite outside of one add no undo steps. Before 1.3.15 (API 35) there is
+-- no Sprite.undoHistory either: resizing a new shape could undo something else.
+local MIN_API, MIN_VERSION = 38, "1.3.16"
+
+-- nil, or the text for an Aseprite that is too old
+local function tooOld()
+  if (app.apiVersion or 0) >= MIN_API then return nil end
+  return { "Brushmesh needs Aseprite " .. MIN_VERSION .. " or newer.", "This is Aseprite " .. tostring(app.version or "?") .. ".",
+    "Update Aseprite and start it again. Nothing else is needed." }
 end
 
 function init(plugin)
   plugin_ = plugin
+  local old = tooOld()
+  if old then
+    -- nothing is loaded; the menu says why, and once it says so by itself
+    local function tell() app.alert { title = "Brushmesh", text = old } end
+    plugin:newCommand { id = "BrushmeshOpenPanel", title = "Brushmesh: needs Aseprite " .. MIN_VERSION .. "...",
+      group = "file_new", onclick = tell }
+    if plugin.preferences.toldOld ~= tostring(app.version) then
+      plugin.preferences.toldOld = tostring(app.version)
+      if Timer then
+        local t
+        t = Timer { interval = 1.0, ontick = function() t:stop(); tell() end }
+        reopenTimer = t
+        t:start()
+      else print(table.concat(old, "\n")) end
+    end
+    return
+  end
   loadModules()
 
   -- the panel was open when Aseprite closed (or a developer "autoopen" file
@@ -87,32 +120,32 @@ function init(plugin)
   end
 
   plugin:newMenuGroup {
-    id = "pixel3d_group",
-    title = "Pixel 3D",
+    id = "brushmesh_group",
+    title = "Brushmesh",
     group = "file_new",
   }
   plugin:newCommand {
-    id = "Pixel3DOpenPanel",
+    id = "BrushmeshOpenPanel",
     title = "Show / Hide 3D Panel",
-    group = "pixel3d_group",
+    group = "brushmesh_group",
     onclick = run("toggle"),
   }
   plugin:newCommand {
-    id = "Pixel3DImportOBJ",
+    id = "BrushmeshImportOBJ",
     title = "Import OBJ...",
-    group = "pixel3d_group",
+    group = "brushmesh_group",
     onclick = run("importOBJ"),
   }
   plugin:newCommand {
-    id = "Pixel3DNewModel",
+    id = "BrushmeshNewModel",
     title = "New 3D Model...",
-    group = "pixel3d_group",
+    group = "brushmesh_group",
     onclick = run("newModelDialog"),
   }
   plugin:newCommand {
-    id = "Pixel3DFromSprite",
+    id = "BrushmeshFromSprite",
     title = "Make 3D from This Sprite...",
-    group = "pixel3d_group",
+    group = "brushmesh_group",
     onclick = run("spriteDialog"),
     onenabled = function() return app.sprite ~= nil end,
   }

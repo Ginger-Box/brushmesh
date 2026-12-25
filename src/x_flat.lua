@@ -1,4 +1,4 @@
--- Pixel 3D: drawing on the model in 2D.
+-- Brushmesh: drawing on the model in 2D.
 --   * Draw This View / Draw This Surface Flat: a normal sprite with a picture
 --     of the model where every Aseprite tool works. The 3D panel moves aside
 --     and shows the drawing on the model while it is made; one button (or

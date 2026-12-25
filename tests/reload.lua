@@ -9,11 +9,11 @@ local plugin = { path = app.params.dir, preferences = {},
 dofile(app.params.dir .. "/plugin.lua")
 init(plugin)
 local spr = Sprite(32,32,ColorMode.RGB)
-cmds.Pixel3DOpenPanel()
+cmds.BrushmeshOpenPanel()
 print("opened")
 local f = io.open(app.params.dir .. "/build.txt", "w"); f:write("B"); f:close()
 -- the panel's timer would call this:
-cmds.Pixel3DNewModel()   -- also runs checkUpdate first
+cmds.BrushmeshNewModel()   -- also runs checkUpdate first
 print("after update cmd ok")
 exit(plugin)
 print("exit ok")

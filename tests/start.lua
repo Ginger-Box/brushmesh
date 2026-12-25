@@ -8,7 +8,7 @@ local function newDialog(o)
   local meta = { __index = function(t, k)
     if k == "bounds" then return Rectangle(0, 0, 10, 10) end
     return function(self, a)
-      if k == "show" then DLG = self; if ONSHOW and self.w.view and self.title ~= "Pixel 3D" then local f = ONSHOW; ONSHOW = nil; f(self) end return self end
+      if k == "show" then DLG = self; if ONSHOW and self.w.view and self.title ~= "Brushmesh" then local f = ONSHOW; ONSHOW = nil; f(self) end return self end
       if k == "close" then self.closed = true; return self end
       if k == "modify" then
         local w = self.w[a.id]; assert(w, "no widget " .. tostring(a.id))

@@ -1,4 +1,4 @@
--- Pixel 3D: mesh data and modeling operations.
+-- Brushmesh: mesh data and modeling operations.
 -- A mesh is { verts = { {x,y,z}, ... }, faces = { {v={i1,i2,...}, uv={{u,v},...} or nil}, ... } }
 -- 1 world unit = 1 texture pixel (this is what makes the UVs pixel-perfect).
 -- Y is up. Faces are wound counter-clockwise when seen from outside.
@@ -5055,7 +5055,7 @@ local function objName(s) return (tostring(s):gsub("%s", "_")) end
 
 function M.toOBJ(mesh, texW, texH, mtlName, unitScale)
   unitScale = unitScale or (1 / 16)
-  local out = { "# Pixel 3D export", "mtllib " .. mtlName .. ".mtl" }
+  local out = { "# Brushmesh export", "mtllib " .. mtlName .. ".mtl" }
   for _, v in ipairs(mesh.verts) do
     out[#out+1] = string.format("v %.5f %.5f %.5f", v[1]*unitScale, v[2]*unitScale, v[3]*unitScale)
   end
@@ -5133,7 +5133,7 @@ function M.toPLY(mesh, texW, texH, texName, unitScale)
     end
     faces[#faces+1] = #idx .. " " .. table.concat(idx, " ")
   end
-  local head = { "ply", "format ascii 1.0", "comment Pixel 3D export", "comment TextureFile " .. texName,
+  local head = { "ply", "format ascii 1.0", "comment Brushmesh export", "comment TextureFile " .. texName,
     "element vertex " .. #verts, "property float x", "property float y", "property float z",
     "property float s", "property float t",
     "element face " .. #faces, "property list uchar int vertex_indices", "end_header" }
@@ -5300,7 +5300,7 @@ function M.toGLTF(mesh, texW, texH, pngBytes, unitScale, anim, glb)
   local data = table.concat(bin)
   -- empty lists are not allowed in glTF: leave them out
   local function list(key, t) return #t > 0 and ('"' .. key .. '":[' .. table.concat(t, ",") .. '],') or "" end
-  local json = '{"asset":{"version":"2.0","generator":"Pixel 3D for Aseprite"},"scene":0,'
+  local json = '{"asset":{"version":"2.0","generator":"Brushmesh for Aseprite"},"scene":0,'
     .. '"scenes":[{' .. (#roots > 0 and '"nodes":[' .. table.concat(roots, ",") .. "]" or "") .. '}],'
     .. list("nodes", nodes) .. list("meshes", meshes)
     .. '"materials":[{"name":"texture","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"alphaMode":"MASK","alphaCutoff":0.5,"doubleSided":false}],'

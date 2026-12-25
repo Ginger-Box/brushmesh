@@ -1,4 +1,4 @@
--- Pixel 3D: the ready models (Add > Ready Models, New 3D Model). Each is a list
+-- Brushmesh: the ready models (Add > Ready Models, New 3D Model). Each is a list
 -- of parts = objects with names, parents and pivots, made of the plugin's own
 -- shapes; X.readyKit(id) builds it as a kit (see x_start.lua).
 --

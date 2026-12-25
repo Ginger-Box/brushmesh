@@ -1,4 +1,4 @@
--- Pixel 3D: software rasterizer.
+-- Brushmesh: software rasterizer.
 -- Draws the mesh into a small pixel buffer (canvas size / pixel scale) with a
 -- z-buffer, nearest-neighbour texture sampling and flat per-face shading.
 -- The buffer is then blown up with integer scaling, which is where the
