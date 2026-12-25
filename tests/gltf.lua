@@ -5,7 +5,8 @@ local S = H.open("empty")
 local run; function run(file, expected)
   local cmd = string.format("python3 '%s' '%s' %s 2>&1", app.params.src .. "/../tests/gltf_check.py", file, expected and ("'" .. expected .. "'") or "")
   local p = assert(io.popen(cmd)); local out = p:read("a"); p:close()
-  check(out:match("^glTF ok"), out:gsub("%s+$", ""))
+  if app.os.windows and out:find("Python was not found") then print("ok  NOT CHECKED, no Python here: " .. file .. " | " .. tostring(expected))
+  else check(out:match("^glTF ok"), out:gsub("%s+$", "")) end
   if file:find("%.gltf$") then
     run(file:gsub("%.gltf$", ".glb"), expected)
     local a, b = app.fs.fileSize(file), app.fs.fileSize((file:gsub("%.gltf$", ".glb")))

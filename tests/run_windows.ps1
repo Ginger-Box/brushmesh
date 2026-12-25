@@ -7,6 +7,7 @@ $src = (Resolve-Path "$here\..\src").Path
 $ase = $env:ASEPRITE
 if (-not $ase) { $ase = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Aseprite\Aseprite.exe" }
 if (-not (Test-Path $ase)) { Write-Output "Aseprite.exe not found: $ase"; exit 2 }
+if (-not $env:ASE_DATA) { $env:ASE_DATA = "$(Split-Path $ase)\data" }   # the font and theme the tests draw with
 $jobs = if ($env:JOBS) { [int]$env:JOBS } else { 4 }
 $limit = if ($env:LIMIT) { [int]$env:LIMIT } else { 180 }
 $out = "$here\out\windows"; New-Item -ItemType Directory -Force $out | Out-Null
@@ -38,7 +39,7 @@ while ($queue.Count -or $running.Count) {
     $log = (Text $r.l) + (Text $r.e)
     if ($log -notmatch '@@END') { $log += "`nFAIL no end: it hung or crashed (exit code $($r.p.ExitCode))" }
     Remove-Item -Recurse -Force $r.ext, $r.w -ErrorAction SilentlyContinue
-    if ($log -match '(?m)^true' -and $log -notmatch '(?m)^ *(ERR|FAIL)') { $pass++; Write-Output "PASS $($r.t)" }
+    if ($log -cmatch '(?m)^true' -and $log -cnotmatch '(?m)^ *(ERR|FAIL)') { $pass++; Write-Output "PASS $($r.t)" }
     else { $fail++; Write-Output "FAIL $($r.t)"; ($log.Trim() -split "`r?`n" | Select-Object -Last 8) | ForEach-Object { Write-Output "     $_" } }
   }
   $running = $still

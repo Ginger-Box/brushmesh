@@ -120,5 +120,5 @@ flat:close(); spr:close()
 model("sphere", 256, 64); T.frame(); view(30, 20); local im = Image(64, 64, ColorMode.RGB); im:clear(RED); F.setPicture(im, "Big"); S.decal.scale = 1
 for _, v in ipairs({ false, true }) do prefs.decalView = v; paint(); T.move(ev(400, 250)); paint()
   local t0 = os.clock(); for i = 1, 20 do T.move(ev(400 + i * 6, 250)); paint() end; local ms = (os.clock() - t0) * 50
-  print(string.format("  %.1f ms", ms)); check(ms < 40, (v and "from the view" or "sticker") .. string.format(": follows the mouse (%.0f ms, 64x64)", ms)) end
+  print(string.format("  %.1f ms", ms)); check(ms < (app.os.windows and 120 or 40), (v and "from the view" or "sticker") .. string.format(": follows the mouse (%.0f ms, 64x64)", ms)) end
 print("ALL DONE")

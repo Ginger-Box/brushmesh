@@ -1,7 +1,7 @@
 -- The sprite baker against the slower one it replaced (lib_bake_ref.lua):
 -- every pixel must be the same, with any options.
 local SRC = app.params.src .. "/"
-local HERE = app.params.test:match("^(.*/)")
+local HERE = app.params.test:match("^(.*[/\\])")
 local M = dofile(SRC.."mesh.lua"); local R = dofile(SRC.."render.lua"); local Ref = dofile(HERE.."lib_bake_ref.lua")
 math.randomseed(5)
 local TW, TH = 48, 48

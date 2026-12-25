@@ -7,7 +7,8 @@ local ASE = app.fs.filePath(app.fs.appPath or "")
 local DATA
 for _, d in ipairs({ os.getenv("ASE_DATA") or "",
   (os.getenv("HOME") or "") .. "/Library/Application Support/Steam/steamapps/common/Aseprite/Aseprite.app/Contents/Resources/data",
-  "/Applications/Aseprite.app/Contents/Resources/data" }) do
+  "/Applications/Aseprite.app/Contents/Resources/data",
+  app.fs.joinPath(app.fs.filePath(app.fs.appPath or ""), "data") }) do
   if d ~= "" and not DATA and app.fs.isDirectory(d) then DATA = d end
 end
 UI.ok = DATA ~= nil

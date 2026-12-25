@@ -1,5 +1,5 @@
 -- exact results of the modeling operations on known shapes
-local HERE = app.params.test:match("^(.*)/")
+local HERE = app.params.test:match("^(.*)[/\\]")
 local M = dofile(app.params.src .. "/mesh.lua")
 local C = dofile(HERE .. "/lib_meshcheck.lua")(M)
 local cnt, closed, volume = C.cnt, C.closed, C.volume

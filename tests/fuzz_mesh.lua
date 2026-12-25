@@ -1,5 +1,5 @@
 -- random sequences of all mesh operations on random selections of random shapes
-local HERE = app.params.test:match("^(.*)/")
+local HERE = app.params.test:match("^(.*)[/\\]")
 local M = dofile(app.params.src .. "/mesh.lua")
 local C = dofile(HERE .. "/lib_meshcheck.lua")(M)
 local SEEDS = tonumber(app.params.seeds) or 600

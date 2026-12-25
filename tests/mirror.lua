@@ -1,6 +1,6 @@
 -- Mirror: where it stands, twin objects, meeting in the middle, own pixels per
 -- side, painting, Copy to Other Side, Symmetrize, Object Mode. Pictures: mir_*.png
-local HERE = app.params.test:match("^(.*)/")
+local HERE = app.params.test:match("^(.*)[/\\]")
 local H = dofile(HERE .. "/lib_rig.lua")
 local M, T, X, P = H.M, H.T, H.X, H.P
 local C = dofile(HERE .. "/lib_meshcheck.lua")(M)

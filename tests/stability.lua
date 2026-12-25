@@ -1,3 +1,4 @@
+KEEP = nil   -- the image being drawn on: made on the spot, it can be freed in use, and Aseprite crashes on Windows
 -- tries to break the panel: odd sprites, undo at bad moments, tab switches in
 -- the middle of an edit, errors half way. After each case the model in memory
 -- must agree with the sprite.
@@ -202,7 +203,7 @@ case("open and close many times leaves no timers or listeners", function()
   for i = 1, 20 do P.open(); S = P._state(); paint(); P.close() end
   for _, t in ipairs(timers) do check(not t.isRunning, "a timer still runs") end
   -- events after closing are ignored
-  handlers.onmousemove(ev(10,10)); handlers.onpaint({context=Image(10,10).context}); for _, t in ipairs(timers) do t.ontick() end
+  handlers.onmousemove(ev(10,10)); handlers.onpaint({context=(function() KEEP=Image(10,10); return KEEP.context end)()}); for _, t in ipairs(timers) do t.ontick() end
   P.open(); S = P._state(); agree()
 end)
 

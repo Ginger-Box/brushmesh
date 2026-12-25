@@ -1,7 +1,7 @@
 -- The viewport rasterizer against the one it replaced (lib_render_ref.lua):
 -- the same faces, texels, depth and colors, except where the old one was wrong.
 local SRC = app.params.src .. "/"
-local HERE = app.params.test:match("^(.*/)")
+local HERE = app.params.test:match("^(.*[/\\])")
 local OUT = app.params.out or "/tmp"
 local M = dofile(SRC.."mesh.lua"); local R = dofile(SRC.."render.lua"); local Ref = dofile(HERE.."lib_render_ref.lua")
 local function check(c, m) if not c then error("FAIL: "..m, 2) end print("ok  "..m) end

@@ -1,3 +1,4 @@
+KEEP = nil   -- the image being drawn on: made on the spot, it can be freed in use, and Aseprite crashes on Windows
 -- The panel driven with mouse and keys: menus, submenus, search, right click,
 -- camera, reference pictures, messages. Pictures: tests/out/ui_in_*.png
 local SRC = app.params.src .. "/"
@@ -156,7 +157,7 @@ check(mnx >= 26 and mxx <= CW, string.format("Frame All fits a tall panel %.0f..
 
 -- messages: long ones wrap above the bar and go away
 S.msg="The outline needs at least 2 points, and this sentence is made longer so that it has to be wrapped into more lines"; S.msgError=true; S.msgAt=os.time()
-T.onPaint({context=UI.wrap(Image(CW,CH,ColorMode.RGB).context)}); local parts=0; for _,t in ipairs(UI.texts) do if S.msg:find(t.s,1,true) and #t.s>10 then parts=parts+1 end end
+T.onPaint({context=UI.wrap((function() KEEP=Image(CW,CH,ColorMode.RGB); return KEEP.context end)())}); local parts=0; for _,t in ipairs(UI.texts) do if S.msg:find(t.s,1,true) and #t.s>10 then parts=parts+1 end end
 check(parts>=2, "a long message is wrapped"); S.msgError=false; paint("in_message")
 S.msg="old"; S.msgError=false; S.msgAt=os.time()-60; paint(); local seen; for _,t in ipairs(UI.texts) do if t.s=="old" then seen=true end end; check(not seen, "old messages disappear"); S.msg=nil
 
@@ -176,11 +177,11 @@ key("Numpad1",{ctrlKey=true}); paint("in_ref_back"); lx = scr({-20,4,0}); rx = s
 key("Numpad3"); check(not S.refNow or pix(lx,ly)~=red, "not in Right view")
 key("Numpad1"); T.X.orbit(0.3,0.2); paint(); check(not S.refNow and (R.BG>>24)==255, "hidden when turned away")
 key("Numpad1"); T.X.refSave("front", { path=path, size=48, x=0, y=24, op=50, over=true }); paint("in_ref_over"); app.command.Undo(); paint(); check(T.X.refs().front.op==100, "undo restores the reference")
-T.X.refSave("front", { path="/nope/x.png", size=48 }); T.onPaint({context=UI.wrap(Image(CW,CH,ColorMode.RGB).context)}); T.X.runDeferred(); check(S.msgError and S.msg:find("not found",1,true), "missing file does not break the view")
+T.X.refSave("front", { path="/nope/x.png", size=48 }); T.onPaint({context=UI.wrap((function() KEEP=Image(CW,CH,ColorMode.RGB); return KEEP.context end)())}); T.X.runDeferred(); check(S.msgError and S.msg:find("not found",1,true), "missing file does not break the view")
 S.msg=nil; S.msgError=nil
 NEXT_DATA = { ok=true, path=path, size="20", x="1", y="10", op=40, over=true }; T.X.refDialog("top"); paint()
 check(T.X.refs().top and T.X.refs().top.size==20 and T.X.refs().top.over and not S.refEdit and S.refNow, "reference dialog saves and shows Top"); noErr("dialog without errors")
-local t0=os.clock(); for _=1,20 do S.sceneDirty=true; T.onPaint({context=Image(CW,CH,ColorMode.RGB).context}) end
+local t0=os.clock(); for _=1,20 do S.sceneDirty=true; T.onPaint({context=(function() KEEP=Image(CW,CH,ColorMode.RGB); return KEEP.context end)()}) end
 print(string.format("  20 frames %.0f ms", (os.clock()-t0)*1000))
 key("F1"); paint("in_help"); T.wheel(ev(300,200,nil,{deltaY=1})); check(S.help.scroll>0, "help scrolls"); key("Escape"); check(not S.help, "help closes")
 for _, h in ipairs(T.X.helpSections()) do local k={} for _, l in ipairs(h) do if k[l[1]] then error("FAIL key twice in "..h.title..": "..l[1]) end k[l[1]]=true end end

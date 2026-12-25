@@ -1,7 +1,7 @@
 -- random modeling with Mirror on, through the panel's own commands: the model
 -- stays exactly symmetric, closed shapes stay closed, no face twice, UVs fine,
 -- one undo step each. (longer: script params seeds, steps, seed, verbose)
-local HERE = app.params.test:match("^(.*)/")
+local HERE = app.params.test:match("^(.*)[/\\]")
 local H = dofile(HERE .. "/lib_rig.lua")
 local M, T, X, P = H.M, H.T, H.X, H.P
 local C = dofile(HERE .. "/lib_meshcheck.lua")(M)

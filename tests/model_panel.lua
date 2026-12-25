@@ -28,7 +28,7 @@ end
 local function ev(x,y,btn,extra) local e={x=x,y=y,button=btn or MouseButton.LEFT}; for k,v in pairs(extra or {}) do e[k]=v end; return e end
 local function key(code, extra) local e={code=code}; for k,v in pairs(extra or {}) do e[k]=v end; T.key(e); paint() end
 -- transforms by keyboard and the modeling operations through the panel
-local C = dofile(app.params.test:match("^(.*)/") .. "/lib_meshcheck.lua")(M)
+local C = dofile(app.params.test:match("^(.*)[/\\]") .. "/lib_meshcheck.lua")(M)
 local X = T.X
 local function near(a, b, e) return math.abs(a - b) < (e or 1e-6) end
 local function screenOf(p) local sx, sy = R.project(S.V, p); return 26 + sx * S.ps, 22 + sy * S.ps end
