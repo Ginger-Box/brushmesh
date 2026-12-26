@@ -14,7 +14,7 @@ Inspired by [Aseprite Model Maker 3D](https://puszke.itch.io/asepritemodelmaker)
 
 The ready extension is under **Releases** here and on itch.io: https://gingeribox.itch.io/brushmesh
 
-It is free. If you want to say thanks, you can pay any amount on the itch.io page.
+It is free, and there is no payment on GitHub. If you want to support it, pay any amount on the [itch.io page](https://gingeribox.itch.io/brushmesh).
 
 ## Take the model further
 
