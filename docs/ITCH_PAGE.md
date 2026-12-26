@@ -88,6 +88,6 @@ Made by Ginger.
 
 **(you) Pictures, all ready in `brushmesh-showcase/post/`:**
 
-1. Cover, 630x500: `cover.gif` (moves), or `cover.png` if you want it still.
+1. Cover: `cover.png`, 630x500.
 2. In the text: `gif1-painting.gif` and `gif2-directions.gif`.
 3. Screenshots, if you want more: the whole window with a model, and the Render window.
