@@ -16,6 +16,14 @@ The ready extension is under **Releases** here and on itch.io: https://gingeribo
 
 It is free. If you want to say thanks, you can pay any amount on the itch.io page.
 
+## Take the model further
+
+Export Model (the three-line menu, top right) saves GLB for Blender and game engines, with the texture, parts and animation inside, and OBJ for Blockbench, without the animation. Also glTF, PLY and STL.
+
+## Feedback
+
+Found a bug or miss something? Open an [issue](https://github.com/Ginger-Box/brushmesh/issues) or write a comment on the [itch.io page](https://gingeribox.itch.io/brushmesh). For a bug, add your system, your Aseprite version and what you clicked.
+
 ## Build and test
 
 ```

@@ -46,7 +46,7 @@ Need to change something? Fix it once on the model and render again. You don't r
 - Modeling with Blender-like keys: extrude, inset, loop cut, bevel, bridge, lathe, mirror
 - Texture layout made for you, one texture pixel per unit, with a UV editor when you want control
 - Animation of parts on Aseprite's own frames, rendered in every direction
-- Export to GLB, glTF, OBJ, PLY and STL
+- Export the model too: GLB for Blender and game engines, with the texture, parts and animation inside; OBJ for Blockbench, without the animation; also glTF, PLY and STL
 - The model is saved inside your `.aseprite` file
 
 **What you need**
@@ -80,7 +80,7 @@ Inspired by [Aseprite Model Maker 3D](https://puszke.itch.io/asepritemodelmaker)
 
 **Tell me in the comments**
 
-What did you make, and where did you get stuck? For a bug, add your system, your Aseprite version and what you clicked.
+What did you make, and where did you get stuck? For a bug, add your system, your Aseprite version and what you clicked. If you use GitHub, you can [open an issue](https://github.com/Ginger-Box/brushmesh/issues) instead.
 
 Made by Ginger.
 
