@@ -12,7 +12,7 @@ Inspired by [Aseprite Model Maker 3D](https://puszke.itch.io/asepritemodelmaker)
 
 ## Download and support
 
-The ready extension is under **Releases** here and on itch.io: ITCH_LINK
+The ready extension is under **Releases** here and on itch.io: https://gingeribox.itch.io/brushmesh
 
 It is free. If you want to say thanks, you can pay any amount on the itch.io page.
 

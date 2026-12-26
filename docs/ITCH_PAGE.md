@@ -68,7 +68,7 @@ Download the file. In Aseprite open Edit > Preferences > Extensions, click Add E
 
 **License**
 
-Free and open source, GPL-3.0-or-later: **[link to GitHub]**. Everything you make with it is yours, also in paid games.
+Free and open source, GPL-3.0-or-later: [the code is on GitHub](https://github.com/Ginger-Box/brushmesh). Everything you make with it is yours, also in paid games.
 
 **Support**
 
