@@ -10,6 +10,12 @@ Paint right on a low-poly 3D model inside [Aseprite](https://www.aseprite.org) a
 
 Inspired by [Aseprite Model Maker 3D](https://puszke.itch.io/asepritemodelmaker) by Puck. No code or assets from it were used. Not affiliated with Aseprite.
 
+## Download and support
+
+The ready extension is under **Releases** here and on itch.io: ITCH_LINK
+
+It is free. If you want to say thanks, you can pay any amount on the itch.io page.
+
 ## Build and test
 
 ```

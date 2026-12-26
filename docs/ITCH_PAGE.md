@@ -6,7 +6,7 @@ Everything in quotes or under a heading is ready to paste. Lines starting with *
 
 **Short description:** Paint right on a 3D model in Aseprite and get sprites in 4 or 8 directions. Free.
 
-**Kind of project:** Tool. **Pricing:** $0 or donate, or No payments. **Release status:** In development.
+**Kind of project:** Tool. **Pricing:** $0 or donate. **Release status:** In development.
 
 **Platforms:** tick **macOS** and **Windows**. Not Linux.
 
@@ -24,9 +24,9 @@ Everything in quotes or under a heading is ready to paste. Lines starting with *
 
 Brushmesh is a free Aseprite extension. You paint right on a low-poly 3D model with your own Aseprite brush, colors and layers. Then one button turns it into sprites in 4 or 8 directions, ready for your game.
 
-**[GIF 1: painting on the chest, then Render, then the 8 frames]**
+**[GIF 1: gif1-painting.gif, painting the butterfly, then its 8 directions]**
 
-> **Please read first: the code was written with AI (Claude).** I came up with the plugin, decided how it should work, and tested it. The built-in ready models were made in code by the AI too. If you avoid tools made this way, this one is not for you, and that's fine.
+> **Please read first: the code was written with AI (Claude).** I came up with the plugin, decided how it should work, and tested it. The built-in ready models, and the box and the butterfly in the pictures, were made in code by the AI too. If you avoid tools made this way, this one is not for you, and that's fine.
 
 **How it goes**
 
@@ -37,7 +37,7 @@ Brushmesh is a free Aseprite extension. You paint right on a low-poly 3D model w
 
 Need to change something? Fix it once on the model and render again. You don't redraw it eight times.
 
-**[GIF 2: the walking character in 8 directions]**
+**[GIF 2: gif2-directions.gif, the butterfly as sprites]**
 
 **What's inside**
 
@@ -68,7 +68,11 @@ Download the file. In Aseprite open Edit > Preferences > Extensions, click Add E
 
 **License**
 
-Free and open source, GPL-3.0-or-later. Everything you make with it is yours, also in paid games.
+Free and open source, GPL-3.0-or-later: **[link to GitHub]**. Everything you make with it is yours, also in paid games.
+
+**Support**
+
+Brushmesh is free, and nothing is locked. If it saved you time and you want to say thanks, you can pay any amount when you download it.
 
 **Credits**
 
@@ -78,15 +82,12 @@ Inspired by [Aseprite Model Maker 3D](https://puszke.itch.io/asepritemodelmaker)
 
 What did you make, and where did you get stuck? For a bug, add your system, your Aseprite version and what you clicked.
 
-Made by Ginger. I also make 3D worlds and videos: **[link to your profile]**
+Made by Ginger.
 
 ---
 
-**(you) Pictures to record, in this order.** The first one decides whether people stay.
+**(you) Pictures, all ready in `brushmesh-showcase/post/`:**
 
-1. Cover, 630x500: the painted model on the left, its 8 sprites on the right. Little text.
-2. GIF 1, 6 to 10 seconds, no intro: brush touches the model in the first second, then Render, then all directions turning.
-3. GIF 2: a character walking in 8 directions, best inside a small game scene.
-4. Screenshot of the whole window with the chest.
-5. Screenshot of the Render window.
-6. One of your own models from the 3D scenes, so the page shows your style and not only my chest.
+1. Cover: `cover.png`, 630x500.
+2. In the text: `gif1-painting.gif` and `gif2-directions.gif`.
+3. Screenshots, if you want more: the whole window with a model, and the Render window.
